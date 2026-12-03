@@ -33,11 +33,14 @@ fn call(server: &Server, listed: &[Tool], params: &Value) -> Value {
     let Some(tool) = listed.iter().find(|t| t.name == name) else {
         return content(&format!("no tool named {name}"), true);
     };
-    let mut given: Map<String, Value> = params
+    let given: Map<String, Value> = params
         .get("arguments")
         .and_then(Value::as_object)
         .cloned()
         .unwrap_or_default();
+    // Only the GUI host strips its context key from the arguments.
+    #[cfg(target_os = "linux")]
+    let mut given = given;
     #[cfg(target_os = "linux")]
     let gui_scope = if server.host["host"] == "antigravity-gui" {
         use crate::gui::{self, CONTEXT_KEY, SERVER};
@@ -115,13 +118,26 @@ pub fn handle(server: &Server, listed: &[Tool], request: &Value) -> Option<Value
     })
 }
 
+/// The tools this server lists: the GUI host lists only its own.
+fn listed_tools(server: &Server) -> Vec<Tool> {
+    #[cfg(target_os = "linux")]
+    {
+        let mut listed = tools();
+        if server.host["host"] == "antigravity-gui" {
+            listed.retain(|tool| crate::gui::TOOLS.contains(&tool.name));
+        }
+        listed
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = server;
+        tools()
+    }
+}
+
 /// Reads requests until the input ends and writes each response.
 pub fn serve(server: &Server, input: impl BufRead, output: &mut impl Write) -> std::io::Result<()> {
-    let mut listed = tools();
-    #[cfg(target_os = "linux")]
-    if server.host["host"] == "antigravity-gui" {
-        listed.retain(|tool| crate::gui::TOOLS.contains(&tool.name));
-    }
+    let listed = listed_tools(server);
     for line in input.lines() {
         let line = line?;
         if line.trim().is_empty() {

@@ -300,6 +300,7 @@ done
     }
 }
 
+#[cfg(unix)]
 fn held_fixture() -> Held {
     Held {
         claimed: Claimed {
