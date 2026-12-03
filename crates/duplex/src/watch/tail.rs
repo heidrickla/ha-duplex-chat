@@ -21,8 +21,7 @@ use std::path::{Path, PathBuf};
 
 /// The most one poll reads.
 pub const MAX_READ: usize = 8 * 1024 * 1024;
-/// How far back a Codex rollout is read for the turn state and the latest rate-limit
-/// snapshot when the adapter starts.
+/// How far back a transcript's bounded history check reads.
 pub const HISTORY_BYTES: u64 = 4 * 1024 * 1024;
 const CHUNK: usize = 1024 * 1024;
 /// How far back from the end of a file the starting place looks for the last line break.
@@ -31,9 +30,38 @@ const BEGIN_WINDOW: u64 = 64 * 1024;
 /// A line, and whether it came from a file the tail met after it began: that file may open
 /// with history, so the reader keeps only the events written since the adapter started.
 #[derive(Clone, Debug, PartialEq)]
-pub struct Read {
-    pub line: Value,
-    pub replayed: bool,
+pub enum Read {
+    /// A newly discovered file starts a complete reconstruction from its beginning.
+    Begin,
+    /// A rejected record may have held a lifecycle boundary.
+    Gap,
+    Line {
+        line: Value,
+        replayed: bool,
+    },
+}
+
+impl Read {
+    pub fn line(&self) -> Option<&Value> {
+        match self {
+            Self::Line { line, .. } => Some(line),
+            _ => None,
+        }
+    }
+
+    pub fn replayed(&self) -> Option<bool> {
+        match self {
+            Self::Line { replayed, .. } => Some(*replayed),
+            _ => None,
+        }
+    }
+
+    fn replay(self, replayed: bool) -> Self {
+        match self {
+            Self::Line { line, .. } => Self::Line { line, replayed },
+            other => other,
+        }
+    }
 }
 
 /// What tells one file from another that took its name; a rename keeps it.
@@ -84,6 +112,7 @@ pub struct Tail {
     locate: Locate,
     place: Option<Place>,
     next: Option<Place>,
+    reconstruct: bool,
 }
 
 fn reject(path: &Path, at: u64, length: usize, why: &str) {
@@ -105,7 +134,7 @@ fn scan(
     end: u64,
     mut drop_head: bool,
     keep: bool,
-) -> io::Result<(Vec<Value>, u64, Option<u64>)> {
+) -> io::Result<(Vec<Read>, u64, Option<u64>)> {
     let mut lines = Vec::new();
     let mut buf: Vec<u8> = Vec::new();
     let mut start = offset;
@@ -135,6 +164,7 @@ fn scan(
                 (stop - began) as usize,
                 "longer than the read limit",
             );
+            lines.push(Read::Gap);
             skipping = None;
             start = stop;
             data = &data[newline + 1..];
@@ -150,11 +180,26 @@ fn scan(
                 drop_head = false;
             } else if raw.len() >= MAX_READ {
                 reject(path, at, length, "longer than the read limit");
+                lines.push(Read::Gap);
             } else if keep && !raw.iter().all(u8::is_ascii_whitespace) {
                 match serde_json::from_slice::<Value>(raw) {
-                    Ok(parsed @ Value::Object(_)) => lines.push(parsed),
-                    Ok(_) => reject(path, at, length, "not a JSON object"),
-                    Err(_) => reject(path, at, length, "not JSON"),
+                    Ok(parsed @ Value::Object(_)) => lines.push(Read::Line {
+                        line: parsed,
+                        replayed: false,
+                    }),
+                    other => {
+                        reject(
+                            path,
+                            at,
+                            length,
+                            if other.is_ok() {
+                                "not a JSON object"
+                            } else {
+                                "not JSON"
+                            },
+                        );
+                        lines.push(Read::Gap);
+                    }
                 }
             }
             at += length as u64;
@@ -179,6 +224,7 @@ impl Tail {
             locate: Box::new(locate),
             place: None,
             next: None,
+            reconstruct: false,
         }
     }
 
@@ -186,7 +232,7 @@ impl Tail {
     /// the file. A file that cannot be read now leaves no place, and the file is read from
     /// its start when it can.
     pub fn begin(&mut self, history: u64) -> Vec<Value> {
-        let started = (|| -> io::Result<Option<(Vec<Value>, Place)>> {
+        let started = (|| -> io::Result<Option<(Vec<Read>, Place)>> {
             let Some(current) = (self.locate)() else {
                 return Ok(None);
             };
@@ -214,11 +260,63 @@ impl Tail {
                 self.next = Some(place.clone());
                 self.place = Some(place);
                 lines
+                    .into_iter()
+                    .filter_map(|r| match r {
+                        Read::Line { line, .. } => Some(line),
+                        _ => None,
+                    })
+                    .collect()
             }
             Ok(None) => Vec::new(),
             Err(err) => {
                 log::warn(format!("could not take the starting place: {err}"));
                 Vec::new()
+            }
+        }
+    }
+
+    /// Reconstructs state from the complete file, one bounded batch at a time. No event
+    /// history is retained. Gaps explicitly invalidate absence-based lifecycle evidence.
+    pub fn begin_fold(&mut self, mut fold: impl FnMut(Read)) {
+        self.reconstruct = true;
+        let started = (|| -> io::Result<Option<Place>> {
+            let Some(path) = (self.locate)() else {
+                return Ok(None);
+            };
+            let identity = identity_of(&path)?;
+            let end = std::fs::metadata(&path)?.len();
+            let mut offset = 0;
+            let mut skipping = None;
+            fold(Read::Begin);
+            while offset < end {
+                let (lines, next, skip) = scan(&path, offset, skipping, end, false, true)?;
+                for line in lines {
+                    fold(line);
+                }
+                if next == offset {
+                    break;
+                } // an unfinished final record waits for its newline
+                offset = next;
+                skipping = skip;
+            }
+            if identity_of(&path)? != identity || std::fs::metadata(&path)?.len() < end {
+                return Err(io::Error::other("file changed during reconstruction"));
+            }
+            Ok(Some(Place {
+                path,
+                identity,
+                offset,
+                skipping,
+            }))
+        })();
+        match started {
+            Ok(place) => {
+                self.next = place.clone();
+                self.place = place;
+            }
+            Err(err) => {
+                fold(Read::Gap);
+                log::warn(format!("could not reconstruct history: {err}"));
             }
         }
     }
@@ -269,10 +367,7 @@ impl Tail {
                         ..held.clone()
                     });
                 } else {
-                    out.extend(rest(held).into_iter().map(|line| Read {
-                        line,
-                        replayed: false,
-                    }));
+                    out.extend(rest(held));
                     place = None;
                 }
             }
@@ -281,6 +376,9 @@ impl Tail {
             _ => {}
         }
         let replayed = place.is_none();
+        if replayed && self.reconstruct {
+            out.push(Read::Begin);
+        }
         let held = place.unwrap_or(Place {
             path: current.clone(),
             identity,
@@ -289,7 +387,7 @@ impl Tail {
         });
         let (lines, offset, skipping) =
             scan(&current, held.offset, held.skipping, size, false, true)?;
-        out.extend(lines.into_iter().map(|line| Read { line, replayed }));
+        out.extend(lines.into_iter().map(|line| line.replay(replayed)));
         Ok((
             out,
             Some(Place {
@@ -303,8 +401,8 @@ impl Tail {
 }
 
 /// What is left unread in a file the tail has moved off, if still there.
-fn rest(place: &Place) -> Vec<Value> {
-    let read = || -> io::Result<Vec<Value>> {
+fn rest(place: &Place) -> Vec<Read> {
+    let read = || -> io::Result<Vec<Read>> {
         if identity_of(&place.path)? != place.identity {
             return Ok(Vec::new());
         }
@@ -357,7 +455,11 @@ mod tests {
     }
 
     fn texts(reads: &[Read]) -> Vec<String> {
-        reads.iter().map(|r| r.line["n"].to_string()).collect()
+        reads
+            .iter()
+            .filter_map(Read::line)
+            .map(|r| r["n"].to_string())
+            .collect()
     }
 
     #[test]
@@ -427,11 +529,11 @@ mod tests {
         append(&path, "{\"n\":1}\n");
         let reads = tail.poll();
         assert_eq!(texts(&reads), ["1"]);
-        assert!(reads[0].replayed);
+        assert_eq!(reads[0].replayed(), Some(true));
         tail.commit();
         append(&path, "{\"n\":2}\n");
         let more = tail.poll();
-        assert!(!more[0].replayed);
+        assert_eq!(more[0].replayed(), Some(false));
     }
 
     #[test]
@@ -449,7 +551,7 @@ mod tests {
         let reads = tail.poll();
         assert_eq!(texts(&reads), ["1", "10"]);
         assert_eq!(
-            reads.iter().map(|r| r.replayed).collect::<Vec<_>>(),
+            reads.iter().filter_map(Read::replayed).collect::<Vec<_>>(),
             [false, true],
             "the old file's tail is not replayed, the new file is"
         );
@@ -467,7 +569,7 @@ mod tests {
         append(&path, "{\"n\":5}\n{\"n\":6}\n");
         let reads = tail.poll();
         assert_eq!(texts(&reads), ["5", "6"]);
-        assert!(reads.iter().all(|r| r.replayed));
+        assert!(reads.iter().all(|r| r.replayed() == Some(true)));
     }
 
     #[test]
@@ -482,7 +584,7 @@ mod tests {
         std::fs::write(&path, "{\"n\":9}\n").unwrap();
         let reads = tail.poll();
         assert_eq!(texts(&reads), ["9"]);
-        assert!(reads[0].replayed);
+        assert_eq!(reads[0].replayed(), Some(true));
     }
 
     #[test]

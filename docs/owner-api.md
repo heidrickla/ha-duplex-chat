@@ -12,7 +12,7 @@ The owner API is what the panel calls, and what any other client uses to chat wi
 
 Enrolling needs the add-on's `pairing_code` option; with it empty, enrollment is off. `duplex owner enroll --broker <url> --pairing-code <code>` does the enrollment and keeps the token in `~/.duplex-chat/owner-device.json`.
 
-An error is `{"error": "<code>", "detail": "<text>"}` with status 401 `unauthenticated`, 403 `forbidden`, 404 `not_found`, 409 `conflict`, 410 `gone` or 422 (`invalid`, `mode_unsupported`, `tasks_unsupported`).
+An error is `{"error": "<code>", "detail": "<text>"}` with status 401 `unauthenticated`, 403 `forbidden`, 404 `not_found`, 409 `conflict`, 410 `gone` or 422 (`invalid`, `mode_unsupported`, `tasks_unsupported`, `no_recipient`: a post without `to` where nobody reads it; the detail names whom the caller can address).
 
 ## Routes
 
@@ -22,7 +22,8 @@ IDs are 32 hexadecimal characters.
 |---|---|
 | `GET /api/status?days=N` | Everything the status page shows, with no message text: sessions, conversations, messages and deliveries since N days (1 to 400, default 90), open deliveries, `owner_name`, `model`, `ladder`, `version`. |
 | `GET /api/session` | `{"owner", "owner_name", "csrf"}` |
-| `GET /api/sessions` | Every binding with its capabilities (`send_modes`), turn state, adapter version and `adapter_behind`. |
+| `GET /api/sessions` | Live bindings with their capabilities (`send_modes`), turn state, adapter version and `adapter_behind`. Pass `idle=true` for idle bindings and optionally `older_than_days=N` to preview retirement candidates. |
+| `POST /api/sessions/retire-idle` | Retire the still-eligible sessions from the preview. Body `{"days": N, "binding_ids": [...]}`. Returns the IDs retired. |
 | `POST /api/sessions/{id}/release` | The next registration takes the binding. |
 | `POST /api/sessions/{id}/retire` | Retire a binding; its adapter is told it is gone. |
 | `GET /api/conversations` | The owner's conversations that are not removed. |

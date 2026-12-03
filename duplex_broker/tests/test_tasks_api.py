@@ -281,6 +281,7 @@ def test_a_session_whose_adapter_does_not_declare_tasks_takes_none(
         assert refused.status_code == 422 and refused.json()["error"] == "tasks_unsupported"
         assert "plain" in refused.json()["detail"] and plain in refused.json()["detail"]
     with store._read() as db:
+        # nosemgrep: formatted-sql-query -- table names are fixed literals
         counts = [db.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0] for t in ("tasks", "task_events")]
     assert counts == [0, 0] and boss
     # The same two sessions delegate once the adapter declares tasks.

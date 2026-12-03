@@ -1,10 +1,11 @@
 //! The adapter's version, and the Claude Code and Codex releases it was built against.
 //!
 //! `duplex-compat.json` beside the crate is the one source. The adapter sends it to the broker
-//! at registration with the runtime versions it found, `bridge_status` warns when a runtime is
-//! newer than what the adapter was reviewed against, and `duplex compat check` reads the latest
-//! published releases and prints the changelog entries a review should read. Exit 0: nothing
-//! due; 1: a review is due; 2: a source could not be read.
+//! at registration with the runtime versions it found; each runtime names the version every
+//! clause of the runtime contract was last verified on (`clauses`). A newer runtime is never
+//! warned about on its version alone: the contract's checks decide. `duplex compat check`
+//! reads the latest published releases and prints the changelog entries a review should
+//! read. Exit 0: nothing due; 1: a review is due; 2: a source could not be read.
 
 use regex::Regex;
 use serde_json::{Value, json};
@@ -43,24 +44,6 @@ pub fn newer(candidate: &str, base: &str) -> bool {
         (Some(a), Some(b)) => a > b,
         _ => false,
     }
-}
-
-/// One line per runtime newer than the release the adapter was reviewed against.
-pub fn review_due(runtime: &HashMap<String, String>, built_against: &Value) -> Vec<String> {
-    let mut names: Vec<&String> = runtime.keys().collect();
-    names.sort();
-    names
-        .into_iter()
-        .filter_map(|name| {
-            let built = built_against.get(name)?.get("version")?.as_str().unwrap_or("");
-            newer(&runtime[name], built).then(|| {
-                format!(
-                    "{name} {} is newer than the {built} this adapter was built against: run `duplex compat check` and review it",
-                    runtime[name]
-                )
-            })
-        })
-        .collect()
 }
 
 /// What the adapter tells the broker about itself at registration. The commit is set when
@@ -289,7 +272,7 @@ mod tests {
     #[test]
     fn versions_compare_as_numbers_and_unknown_is_never_newer() {
         assert!(newer("2.1.322", "2.1.321"));
-        assert!(newer("0.167.1", "0.166.0"));
+        assert!(newer("0.172.0", "0.166.0"));
         assert!(newer("2.10.0", "2.9.9"));
         assert!(!newer("1.0", "1.0.0"));
         assert!(!newer("1.0.0-alpha.1", "1.0"));
@@ -300,29 +283,11 @@ mod tests {
     }
 
     #[test]
-    fn a_runtime_newer_than_the_review_is_named() {
-        let built = manifest()["built_against"].clone();
-        let runtime = |claude: &str| {
-            HashMap::from([
-                ("claude_code".to_owned(), claude.to_owned()),
-                ("codex".to_owned(), "0.167.1".to_owned()),
-            ])
-        };
-        assert!(review_due(&runtime("2.1.321"), &built).is_empty());
-        let due = review_due(&runtime("2.2.0"), &built);
-        assert_eq!(due.len(), 1);
-        assert!(due[0].starts_with(
-            "claude_code 2.2.0 is newer than the 2.1.321 this adapter was built against"
-        ));
-        assert!(review_due(&runtime(UNKNOWN), &built).is_empty());
-    }
-
-    #[test]
     fn registration_carries_the_version_the_releases_and_the_runtime() {
-        let info = adapter_info(&HashMap::from([("codex".to_owned(), "0.167.1".to_owned())]));
+        let info = adapter_info(&HashMap::from([("codex".to_owned(), "0.172.0".to_owned())]));
         assert_eq!(info["version"], env!("CARGO_PKG_VERSION"));
-        assert_eq!(info["built_against"]["claude_code"]["version"], "2.1.321");
-        assert_eq!(info["runtime"]["codex"], "0.167.1");
+        assert_eq!(info["built_against"]["claude_code"]["version"], "2.1.332");
+        assert_eq!(info["runtime"]["codex"], "0.172.0");
         assert!(info["commit"].is_string());
     }
 
@@ -342,15 +307,15 @@ mod tests {
             )
         );
         let releases = json!([
-            {"tag_name": "rust-v0.168.0", "body": "- queue now resumes\n* other\nplain"},
+            {"tag_name": "rust-v0.173.0", "body": "- queue now resumes\n* other\nplain"},
             {"tag_name": "rust-v0.169.0-alpha.1", "prerelease": true, "body": "- x"},
-            {"tag_name": "rust-v0.167.1", "draft": true, "body": "- y"},
+            {"tag_name": "rust-v0.172.0", "draft": true, "body": "- y"},
             {"tag_name": "not-a-release", "body": "- z"},
         ]);
         assert_eq!(
             codex_sections(&releases),
             [(
-                "0.168.0".to_owned(),
+                "0.173.0".to_owned(),
                 vec!["queue now resumes".to_owned(), "other".to_owned()]
             )]
         );
@@ -381,12 +346,12 @@ mod tests {
     #[test]
     fn the_check_exits_by_what_it_finds() {
         let manifest = manifest();
-        let changelog = "## 2.1.322\n- The inbox changed\n## 2.1.321\n- old\n";
-        let releases = r#"[{"tag_name": "rust-v0.168.0", "body": "- queue changed"}, {"tag_name": "rust-v0.167.1", "body": "- old"}]"#;
+        let changelog = "## 2.1.333\n- The inbox changed\n## 2.1.332\n- old\n";
+        let releases = r#"[{"tag_name": "rust-v0.173.0", "body": "- queue changed"}, {"tag_name": "rust-v0.172.0", "body": "- old"}]"#;
         let mut lines: Vec<String> = Vec::new();
         let same = feed(
-            r#"{"version": "2.1.321"}"#,
-            r#"{"version": "0.167.1"}"#,
+            r#"{"version": "2.1.332"}"#,
+            r#"{"version": "0.172.0"}"#,
             changelog,
             releases,
         );
@@ -397,8 +362,8 @@ mod tests {
         assert!(lines[0].ends_with("nothing to review"));
         lines.clear();
         let newer_both = feed(
-            r#"{"version": "2.1.322"}"#,
-            r#"{"version": "0.168.0"}"#,
+            r#"{"version": "2.1.333"}"#,
+            r#"{"version": "0.173.0"}"#,
             changelog,
             releases,
         );
@@ -421,8 +386,8 @@ mod tests {
         );
         lines.clear();
         let short = feed(
-            r#"{"version": "2.1.323"}"#,
-            r#"{"version": "0.167.1"}"#,
+            r#"{"version": "2.1.334"}"#,
+            r#"{"version": "0.172.0"}"#,
             changelog,
             releases,
         );
@@ -431,6 +396,6 @@ mod tests {
             2,
             "notes that stop short of the latest release"
         );
-        assert!(lines.iter().any(|l| l.contains("no entry for 2.1.323")));
+        assert!(lines.iter().any(|l| l.contains("no entry for 2.1.334")));
     }
 }

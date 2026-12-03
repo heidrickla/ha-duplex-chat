@@ -137,32 +137,38 @@ def dm_replies(assist: FakeAssist, chat: Any, texts: list[str]) -> list[str]:
         pairing_code=CODE, model_url="http://router.test/v1", model_assist=assist, model_tool_chat=chat
     )
     replies: list[str] = []
-    with TestClient(create_app(Store(":memory:"), settings)) as client:
-        csrf = {"x-csrf-token": client.post("/api/pair", json={"code": CODE}).json()["csrf"]}
-        model = ""
-        for _ in range(100):
-            found = [s for s in client.get("/api/sessions").json() if s["provider"] == "model"]
-            if found:
-                model = found[0]["id"]
-                break
-            time.sleep(0.05)
-        dm = client.post("/api/direct-conversations", json={"binding_id": model}, headers=csrf).json()["id"]
-        for count, text in enumerate(texts, 1):
-            r = client.post(
-                f"/api/conversations/{dm}/messages",
-                json={"client_message_id": uuid.uuid4().hex, "text": text},
-                headers=csrf,
-            )
-            assert r.status_code == 201
-            end = time.monotonic() + 8
-            while time.monotonic() < end and len(replies) < count:
-                events = client.get(f"/api/conversations/{dm}/events").json()
-                replies = [
-                    e["payload"]["text"]
-                    for e in events
-                    if e["type"] == "message.accepted" and e["actor"]["kind"] == "binding"
-                ]
+    store = Store(":memory:")
+    try:
+        with TestClient(create_app(store, settings)) as client:
+            csrf = {"x-csrf-token": client.post("/api/pair", json={"code": CODE}).json()["csrf"]}
+            model = ""
+            for _ in range(100):
+                found = [s for s in client.get("/api/sessions").json() if s["provider"] == "model"]
+                if found:
+                    model = found[0]["id"]
+                    break
                 time.sleep(0.05)
+            dm = client.post("/api/direct-conversations", json={"binding_id": model}, headers=csrf).json()[
+                "id"
+            ]
+            for count, text in enumerate(texts, 1):
+                r = client.post(
+                    f"/api/conversations/{dm}/messages",
+                    json={"client_message_id": uuid.uuid4().hex, "text": text},
+                    headers=csrf,
+                )
+                assert r.status_code == 201
+                end = time.monotonic() + 8
+                while time.monotonic() < end and len(replies) < count:
+                    events = client.get(f"/api/conversations/{dm}/events").json()
+                    replies = [
+                        e["payload"]["text"]
+                        for e in events
+                        if e["type"] == "message.accepted" and e["actor"]["kind"] == "binding"
+                    ]
+                    time.sleep(0.05)
+    finally:
+        store.close()
     return replies
 
 

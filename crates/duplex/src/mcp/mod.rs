@@ -10,7 +10,10 @@ use serde_json::{Map, Value, json};
 use std::io::{BufRead, Write};
 use tools::{Server, Tool, ToolError, tools};
 
-const PROTOCOLS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
+// The MCP revisions this server implements, newest first; initialize is the only reader (stdio has no
+// version header and this server has no discovery). 2025-03-26 is not here: it requires receiving
+// JSON-RPC batches, and this server takes one request per line.
+const PROTOCOLS: [&str; 2] = ["2025-06-18", "2024-11-05"];
 
 fn reply(id: &Value, result: Value) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "result": result})
@@ -30,11 +33,42 @@ fn call(server: &Server, listed: &[Tool], params: &Value) -> Value {
     let Some(tool) = listed.iter().find(|t| t.name == name) else {
         return content(&format!("no tool named {name}"), true);
     };
-    let given: Map<String, Value> = params
+    let mut given: Map<String, Value> = params
         .get("arguments")
         .and_then(Value::as_object)
         .cloned()
         .unwrap_or_default();
+    #[cfg(target_os = "linux")]
+    let gui_scope = if server.host["host"] == "antigravity-gui" {
+        use crate::gui::{self, CONTEXT_KEY, SERVER};
+        let context = given.remove(CONTEXT_KEY);
+        let Some(state) = server.host["state"].as_str() else {
+            return content("GUI MCP receipt state is missing", true);
+        };
+        let receipt = match gui::receipt::consume(
+            std::path::Path::new(state),
+            context.as_ref(),
+            SERVER,
+            name,
+            &given,
+            gui::now_secs(),
+        ) {
+            Ok(receipt) => receipt,
+            Err(reason) => {
+                return content(&format!("GUI identity refused: {}", reason.code()), true);
+            }
+        };
+        match server.gui_scope(&receipt.conversation_id) {
+            Ok(scope) => Some(scope),
+            Err(ToolError::Refusal(why) | ToolError::Failed(why)) => {
+                return content(&redact(&why), true);
+            }
+        }
+    } else {
+        None
+    };
+    #[cfg(target_os = "linux")]
+    let server = gui_scope.as_ref().unwrap_or(server);
     let outcome = tool
         .table
         .normalized(&given)
@@ -83,14 +117,19 @@ pub fn handle(server: &Server, listed: &[Tool], request: &Value) -> Option<Value
 
 /// Reads requests until the input ends and writes each response.
 pub fn serve(server: &Server, input: impl BufRead, output: &mut impl Write) -> std::io::Result<()> {
-    let listed = tools();
+    let mut listed = tools();
+    #[cfg(target_os = "linux")]
+    if server.host["host"] == "antigravity-gui" {
+        listed.retain(|tool| crate::gui::TOOLS.contains(&tool.name));
+    }
     for line in input.lines() {
         let line = line?;
         if line.trim().is_empty() {
             continue;
         }
         let response = match serde_json::from_str::<Value>(&line) {
-            Ok(request) => handle(server, &listed, &request),
+            Ok(request) if request.is_object() => handle(server, &listed, &request),
+            Ok(_) => Some(failure(&Value::Null, -32600, "one request per line")),
             Err(_) => Some(failure(&Value::Null, -32700, "parse error")),
         };
         if let Some(response) = response {
@@ -122,7 +161,7 @@ mod tests {
 
     #[test]
     fn the_handshake_lists_the_tools_and_ignores_notifications() {
-        let server = Server::new(json!({"host": "other"}));
+        let server = Server::new(json!({"host": "codex"}));
         let out = run(
             &server,
             &[
@@ -136,14 +175,14 @@ mod tests {
         assert_eq!(out.len(), 4, "a notification gets no answer");
         assert_eq!(out[0]["result"]["protocolVersion"], "2024-11-05");
         assert_eq!(out[0]["result"]["serverInfo"]["name"], "duplex");
-        assert_eq!(out[1]["result"]["tools"].as_array().unwrap().len(), 14);
+        assert_eq!(out[1]["result"]["tools"].as_array().unwrap().len(), 15);
         assert_eq!(out[2]["result"], json!({}));
         assert_eq!(out[3]["error"]["code"], -32601);
     }
 
     #[test]
     fn an_unknown_protocol_gets_the_newest_this_server_speaks() {
-        let server = Server::new(json!({"host": "other"}));
+        let server = Server::new(json!({"host": "codex"}));
         let out = run(
             &server,
             &[
@@ -155,8 +194,24 @@ mod tests {
     }
 
     #[test]
+    fn a_revision_that_needs_batches_is_not_agreed_and_a_batch_line_is_refused() {
+        let server = Server::new(json!({"host": "codex"}));
+        let out = run(
+            &server,
+            &[
+                json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}}),
+                json!([{"jsonrpc": "2.0", "id": 2, "method": "ping"}]),
+            ],
+        );
+        assert_eq!(out.len(), 2, "a batch line gets an answer, not silence");
+        assert_eq!(out[0]["result"]["protocolVersion"], PROTOCOLS[0]);
+        assert_eq!(out[1]["error"]["code"], -32600);
+        assert_eq!(out[1]["id"], Value::Null);
+    }
+
+    #[test]
     fn a_tool_call_returns_redacted_text_and_refusals_are_errors_for_the_model() {
-        let server = Server::new(json!({"host": "other"}));
+        let server = Server::new(json!({"host": "codex"}));
         let out = run(
             &server,
             &[
@@ -171,7 +226,7 @@ mod tests {
         assert_eq!(out[0]["result"]["isError"], false);
         let status: Value =
             serde_json::from_str(out[0]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
-        assert_eq!(status, json!({"active": false, "host": {"host": "other"}}));
+        assert_eq!(status, json!({"active": false, "host": {"host": "codex"}}));
         assert_eq!(out[1]["result"]["isError"], true);
         assert!(
             out[1]["result"]["content"][0]["text"]
@@ -201,7 +256,7 @@ mod tests {
 
     #[test]
     fn a_line_that_is_not_json_is_a_parse_error_and_the_loop_goes_on() {
-        let server = Server::new(json!({"host": "other"}));
+        let server = Server::new(json!({"host": "codex"}));
         let mut out = Vec::new();
         serve(
             &server,

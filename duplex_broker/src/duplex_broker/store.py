@@ -9,6 +9,8 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import logging
+import math
 import re
 import secrets
 import sqlite3
@@ -17,17 +19,20 @@ import time
 import uuid
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal, cast, get_args
 
-from .ids import reply_id
+from .ids import match_sessions, reply_id, stored_id, title_problem, uses_name
+from .providers import ADAPTER_PROVIDERS as ADAPTER_PROVIDERS
+from .providers import PROVIDER_SQL
+from .providers import Provider as Provider
 
-Kind = Literal["group", "direct"]
+Kind = Literal["group", "direct", "notices"]
 Mode = Literal["user_directed", "consult", "collaborate"]
-Provider = Literal["claude", "codex", "mock", "model", "broker", "chatgpt", "opencode"]
-ActorKind = Literal["user", "binding"]
+BindingState = Literal["live", "idle", "retired"]
+ActorKind = Literal["user", "binding", "service"]  # user: the owner; service: a named service
 DeliveryState = Literal[
     "queued", "dispatching", "accepted", "consumed", "responded", "cancelled", "failed", "uncertain"
 ]
@@ -57,7 +62,29 @@ INFLIGHT: tuple[DeliveryState, ...] = ("dispatching", "accepted")
 INFLIGHT_BY_BINDING = (
     f"SELECT id FROM deliveries WHERE binding_id = ? AND state IN ({', '.join('?' * len(INFLIGHT))})"
 )
-INFLIGHT_STATES_BY_BINDING = INFLIGHT_BY_BINDING.replace("SELECT id", "SELECT DISTINCT state")
+# A service request: a delivered message from a service outside a notices conversation. This one test, in SQL
+# on `messages m` (IS_REQUEST) or on a stored message (`is_request`, which runs it), names every request;
+# schema 17 moved each request stored before it to the kind. A notice is a service's message too, and those
+# delivered before schema 16 were, so the test names the conversation kind as well: no reader can take a
+# notice's delivery for a request, and schema 19 ended every such delivery still open.
+REQUEST_ACTOR = "service"
+IS_REQUEST = (
+    f"(m.actor_kind = '{REQUEST_ACTOR}' AND NOT EXISTS (SELECT 1 FROM conversations rq"
+    " WHERE rq.id = m.conversation_id AND rq.kind = 'notices'))"
+)
+# Whether delivery `d` holds a message of a notices conversation, which delivers nothing.
+IN_NOTICES = (
+    "EXISTS (SELECT 1 FROM messages n JOIN conversations c ON c.id = n.conversation_id"
+    " WHERE n.id = d.message_id AND c.kind = 'notices')"
+)
+# A request its session read and has not answered: out of flight, so no ladder ends it, and still open. In SQL
+# on `deliveries d` joined to `messages m`; its deadline and a retire end it.
+UNANSWERED_READ = f"(d.state = 'consumed' AND {IS_REQUEST})"
+# Each in-flight state of a binding's deliveries, and whether any delivery in it is a request.
+INFLIGHT_STATES_BY_BINDING = (
+    f"SELECT d.state, MAX({IS_REQUEST}) AS request FROM deliveries d JOIN messages m ON m.id = d.message_id"
+    f" WHERE d.binding_id = ? AND d.state IN ({', '.join('?' * len(INFLIGHT))}) GROUP BY d.state"
+)
 TRANSITIONS: dict[DeliveryState, frozenset[DeliveryState]] = {
     "queued": frozenset({"dispatching", "cancelled"}),
     "dispatching": frozenset({"accepted", "failed", "uncertain"}),
@@ -81,10 +108,11 @@ FAILED_STATES: frozenset[DeliveryState] = frozenset({"failed", "uncertain"})
 ENVELOPE = ("from", "to", "sent_at", "notice")
 # The broker's own notices member: an inactive binding with a fixed id, so it is never offered as a
 # recipient, and its direct conversation with the owner carries escalations the phone already shows.
+log = logging.getLogger(__name__)
 BROKER_BINDING_ID = "broker"
 BROKER_TITLE = "Duplex broker"
 
-SCHEMA_VERSION = 14
+SCHEMA_VERSION = 22
 SCHEMA = """
 CREATE TABLE session_bindings (
   id TEXT PRIMARY KEY,
@@ -409,6 +437,131 @@ V13_PROVIDERS = "('claude', 'codex', 'mock', 'model', 'broker', 'chatgpt')"
 # version 5. No table or row changes.
 SCHEMA_V14 = ""
 V14_PROVIDERS = "('claude', 'codex', 'mock', 'model', 'broker', 'chatgpt', 'opencode')"
+# Version 15: the runtime contract (runtime.py). A breach is one clause failing on one runtime version, as
+# one check saw it (`check`: start for registration probes and unbound adapters, run for wake and watch
+# reports); at most one is live (open or fixed) per (runtime, version, clause, check). `source` is what
+# showed it, and only an adapter's own verdict ('adapter', 'probe') holds sessions: first the sessions that
+# reported it (`reporters`), then the whole version once two did. `transitions` counts its lifecycle
+# changes, each announced once. A breach that comes back after a fix starts a new `episode`, which
+# confirms afresh. A fix sets an adapter floor: a session on that version whose adapter is
+# below it is held whatever the breach's state, until the owner drops the floor. A delivery keeps the
+# runtime version of the session that last claimed it (null before 15, or for other runtimes);
+# `deliveries_by_end` serves the sweep's scans of recent ends and reads, and covers the reads. A Codex
+# adapter sends one wake line, its notice, at a time: `notice_at` is when the broker first heard of the
+# one outstanding for a session (null when none is), and the wake ladder asks for no re-wake meanwhile.
+SCHEMA_V15 = """
+CREATE TABLE runtime_breaches (
+  id TEXT PRIMARY KEY,
+  runtime TEXT NOT NULL,
+  runtime_version TEXT NOT NULL,
+  clause TEXT NOT NULL,
+  "check" TEXT NOT NULL CHECK ("check" IN ('start', 'run')),
+  source TEXT NOT NULL CHECK (source IN ('adapter', 'probe', 'faults', 'correlation', 'stale_busy')),
+  adapter_version TEXT NOT NULL,
+  fixed_in TEXT,
+  state TEXT NOT NULL CHECK (state IN ('open', 'fixed', 'closed')),
+  transitions INTEGER NOT NULL,
+  episode INTEGER NOT NULL DEFAULT 1,
+  evidence TEXT NOT NULL,
+  first_seen REAL NOT NULL,
+  last_seen REAL NOT NULL,
+  count INTEGER NOT NULL,
+  bindings TEXT NOT NULL,
+  reporters TEXT NOT NULL,
+  closed_at REAL,
+  closed_by TEXT,
+  flags TEXT NOT NULL,
+  CHECK (state != 'fixed' OR fixed_in IS NOT NULL),
+  CHECK ((state = 'closed') = (closed_at IS NOT NULL))
+);
+CREATE UNIQUE INDEX one_live_breach ON runtime_breaches (runtime, runtime_version, clause, "check")
+  WHERE state != 'closed';
+CREATE TABLE adapter_floors (
+  id TEXT PRIMARY KEY,
+  runtime TEXT NOT NULL,
+  runtime_version TEXT NOT NULL,
+  clause TEXT NOT NULL,
+  min_adapter TEXT NOT NULL,
+  breach_id TEXT NOT NULL REFERENCES runtime_breaches (id),
+  set_at REAL NOT NULL,
+  UNIQUE (runtime, runtime_version, clause)
+);
+ALTER TABLE deliveries ADD COLUMN runtime_version TEXT;
+ALTER TABLE session_bindings ADD COLUMN notice_at REAL;
+CREATE INDEX deliveries_by_end ON deliveries (state, updated_at, runtime_version, binding_id)
+"""
+# Schema 16: a notices conversation (kind `notices`) holds one sender's status notices to one session: owner
+# the sender (a named service), `dm_binding_id` the session, no delivery, so nothing in it wakes the session,
+# which reads it on demand up to `read_seq` (the conversation event sequence it has read through). Every
+# direct conversation a service owned becomes its notices conversation (`_notices_from_services`).
+SCHEMA_V16 = """
+ALTER TABLE conversations ADD COLUMN read_seq INTEGER NOT NULL DEFAULT 0;
+CREATE UNIQUE INDEX one_notices ON conversations (owner, dm_binding_id) WHERE kind = 'notices'
+"""
+# Schema 17: a named service is an actor of its own kind, `service`, never `user` (the owner). The kind CHECKs
+# widen in place, and every row and envelope that named a user other than the owner names a service
+# (`_services_as_actors`).
+SCHEMA_V17 = ""
+# A service request's answer deadline: set once when the request is admitted (`deliveries.answer_by`), never
+# moved by a state change, so no requeue, re-registration or held queue keeps a request open past it. 24
+# hours, the broker's delivery window (DEFAULT_DELIVERY_GONE_HOURS) but fixed, not that option: the longest a
+# turn legitimately holds a delivery anywhere in the broker is the ladder's 12-hour grace for a Codex task
+# whose line is still in a turn (NOTICE_GRACE), the Codex app-server adapter ends a turn at 30 minutes
+# (duplex_codex.TURN_TIMEOUT) and the ladder closes an unread delivery at 20 minutes; a request also waits in
+# the queue behind the session's own turns, so the deadline allows one longest turn ahead of it and one for
+# it. A hung request blocks its session's requests behind it for a day at most, never the weeks a delivery
+# window set to 720 hours would. A turn that needs longer says so for that one request (`extend_request`).
+REQUEST_ANSWER_HOURS = 24
+REQUEST_ANSWER_WINDOW = REQUEST_ANSWER_HOURS * 3600
+# The longest a request stays open, extensions included: three answer windows from its admission. No turn the
+# broker knows holds a delivery past 12 hours (above), so one still extending after three days is a loop, not
+# work, and this bounds how long it holds its session's requests behind it.
+REQUEST_MAX_OPEN_HOURS = 3 * REQUEST_ANSWER_HOURS
+REQUEST_MAX_OPEN = REQUEST_MAX_OPEN_HOURS * 3600
+# Schema 18: a service request's answer deadline (REQUEST_ANSWER_WINDOW). Each request stored before it gets
+# its admission time, the message's, plus the window.
+SCHEMA_V18 = f"""
+ALTER TABLE deliveries ADD COLUMN answer_by REAL;
+UPDATE deliveries SET answer_by = (SELECT m.created_at FROM messages m WHERE m.id = deliveries.message_id)
+  + {REQUEST_ANSWER_WINDOW}
+  WHERE message_id IN (SELECT id FROM messages WHERE actor_kind = 'service');
+CREATE INDEX deliveries_by_answer ON deliveries (answer_by) WHERE answer_by IS NOT NULL
+"""
+# Schema 19: schema 16 left in flight the deliveries a service's notices had before notices stopped being
+# delivered, schema 18 gave each a deadline, and its sweep failed them as unanswered requests. Each one still
+# open ends (NOTICE_ENDS_AS), each the sweep failed takes the notice reason instead, and none keeps a deadline
+# (`_end_delivered_notices`).
+SCHEMA_V19 = ""
+# Schema 20: a request's turn. A request goes out only to a session that reads neither busy nor waiting, so
+# its hand-over starts its turn: `session_bindings.turn_request` is the request last handed over, set by the
+# claim that hands it out and cleared only by an idle reading after busy or waiting, the turn's end (an idle
+# read before the turn began leaves it). A busy reading never sets it, a registration of the same session
+# keeps it, and a turn the session starts after that idle is its own. A
+# request's turn holds the session's queue until it reads idle or that request's deadline passes
+# (`_turn_released`, by `request_deadline`). At the upgrade, a session busy or waiting since after the last
+# request handed to it is in that request's turn, ended or not (`_turns_of_requests`); every other binding
+# starts null.
+SCHEMA_V20 = """
+ALTER TABLE session_bindings ADD COLUMN turn_request TEXT
+"""
+# Schema 21: when the request's turn was first seen running (`session_bindings.turn_request_began_at`), set
+# by the first busy or waiting reading after the hand-over. Once it is set, an idle reading ends the turn
+# whatever came between, so a registration or an `unknown` reading between busy and idle no longer leaves
+# the request owning the session's next turn. Every binding starts null.
+SCHEMA_V21 = """
+ALTER TABLE session_bindings ADD COLUMN turn_request_began_at REAL
+"""
+# Schema 22 enrolls native Antigravity sessions through the shared provider registry. The
+# existing constraint-widening migration preserves every binding, conversation and delivery.
+SCHEMA_V22 = ""
+# A delivery `d` some path ended because it took the delivery for a request: the deadline sweep (failed or
+# uncertain), the delivery window's end of a read, unanswered one, or a retire's end of one (both failed).
+# Other ends, such as REREGISTERED, are any delivery's. Its arguments: REQUEST_EXPIRED, READ_UNANSWERED,
+# OWNER_RETIRED.
+ENDED_AS_REQUEST = (
+    "((d.state IN ('failed', 'uncertain') AND instr(d.reason, ?) = 1)"
+    " OR (d.state = 'failed' AND (instr(d.reason, ?) = 1 OR d.reason = ?)))"
+)
 REFUSAL_TTL = 24 * 3600.0
 REFUSAL_CAP = 1000
 WIDEN = {
@@ -417,6 +570,35 @@ WIDEN = {
     7: (V6_PROVIDERS, V7_PROVIDERS),
     13: (V7_PROVIDERS, V13_PROVIDERS),
     14: (V13_PROVIDERS, V14_PROVIDERS),
+    22: (V14_PROVIDERS, PROVIDER_SQL),
+}
+# CHECK constraints a step widens in place, as (table, before, after): SQLite cannot alter a CHECK, and a
+# rebuild would rewrite every foreign key that names the table.
+RECHECK = {
+    16: (
+        (
+            "conversations",
+            "CHECK (kind IN ('group', 'direct'))",
+            "CHECK (kind IN ('group', 'direct', 'notices'))",
+        ),
+        (
+            "conversations",
+            "CHECK ((kind = 'direct') = (dm_binding_id IS NOT NULL))",
+            "CHECK ((kind IN ('direct', 'notices')) = (dm_binding_id IS NOT NULL))",
+        ),
+    ),
+    17: (
+        (
+            "conversation_members",
+            "CHECK (member_kind IN ('user', 'binding'))",
+            "CHECK (member_kind IN ('user', 'binding', 'service'))",
+        ),
+        (
+            "messages",
+            "CHECK (actor_kind IN ('user', 'binding'))",
+            "CHECK (actor_kind IN ('user', 'binding', 'service'))",
+        ),
+    ),
 }
 
 MIGRATIONS = {
@@ -434,13 +616,140 @@ MIGRATIONS = {
     12: SCHEMA_V12,
     13: SCHEMA_V13,
     14: SCHEMA_V14,
+    15: SCHEMA_V15,
+    16: SCHEMA_V16,
+    17: SCHEMA_V17,
+    18: SCHEMA_V18,
+    19: SCHEMA_V19,
+    20: SCHEMA_V20,
+    21: SCHEMA_V21,
+    22: SCHEMA_V22,
 }
 # Steps that rewrite existing rows after their schema change: the Store method to run.
-REWRITES = {10: "_add_envelopes", 13: "_adopt_owner_and_model"}
+REWRITES = {
+    10: "_add_envelopes",
+    13: "_adopt_owner_and_model",
+    16: "_notices_from_services",
+    17: "_services_as_actors",
+    19: "_end_delivered_notices",
+    20: "_turns_of_requests",
+}
 REMOVED = "the owner removed this group"
+# Why a status notice queued before schema 16 was never handed over.
+NOTICE_NOT_DELIVERED = "a status notice is read on demand (bridge_notices), never delivered"
+# Why a delivery of a notice from before schema 16 ended: it was never a request and takes no answer.
+NOTICE_DELIVERED_BEFORE = (
+    "a status notice delivered before notices stopped being delivered; it takes no answer"
+)
+# How such a delivery ends from each open state: never handed over, handed over and not known read, read.
+NOTICE_ENDS_AS: dict[DeliveryState, DeliveryState] = {
+    "queued": "cancelled",
+    "dispatching": "uncertain",
+    "accepted": "uncertain",
+    "consumed": "responded",
+}
+# Notices a session reads in one call at most.
+NOTICES_LIMIT = 200
+# A service request's delivery is answerable while handed to the session and not yet answered; only the
+# broker moves it to responded, when the answer is stored.
+ANSWERABLE: tuple[DeliveryState, ...] = ("accepted", "consumed")
+# A request's state as its service reads it, from its delivery's: `delivered` is exactly ANSWERABLE, so a
+# refusal that names the state never contradicts what the record shows. A delivery being handed over
+# (dispatching) is not with the session yet and takes no answer, so it still reads queued.
+REQUEST_STATE: dict[str, str] = {
+    "queued": "queued",
+    "dispatching": "queued",
+    "accepted": "delivered",
+    "consumed": "delivered",
+    "responded": "answered",
+    "cancelled": "cancelled",
+    "failed": "failed",
+    "uncertain": "failed",
+}
+# What a request's delivery reads as it ends at its deadline; its record then reads `expired`.
+REQUEST_EXPIRED = "no answer by its deadline"
+# How the delivery window ended a request its session read and never answered, from 0.15.6 to 0.15.8; a
+# request now ends by its deadline alone. Schema 19 reads it (ENDED_AS_REQUEST).
+READ_UNANSWERED = "the session read it and gave no answer"
+# Why every open delivery to a retired session ends; a read, unanswered request ends `failed` with it.
+OWNER_RETIRED = "the owner retired the session"
+# A request not yet ended, and what each such state says of where it was stuck when its deadline came.
+REQUEST_STUCK: dict[str, str] = {
+    "queued": "still queued, never handed to the session",
+    "dispatching": "being handed to the session",
+    "accepted": "with the session, unread or in a turn that did not end",
+    "consumed": "read by the session and not answered",
+}
+# How each request state ends at its deadline: in flight it may have run (uncertain), else it failed.
+REQUEST_EXPIRES_AS: dict[str, DeliveryState] = {
+    "queued": "failed",
+    "dispatching": "uncertain",
+    "accepted": "uncertain",
+    "consumed": "failed",
+}
+# The requests past their deadline and not yet ended.
+_DUE_REQUESTS = (
+    "FROM deliveries d JOIN messages m ON m.id = d.message_id"
+    f" WHERE d.state IN ({', '.join('?' * len(REQUEST_STUCK))}) AND d.answer_by <= ? AND {IS_REQUEST}"
+)
+
+
+def request_state(state: str, reason: str | None, answer_by: float | None, now: float) -> str:
+    """A request's state as its service reads it: REQUEST_STATE, except `expired` once its deadline has
+    passed unanswered, whether or not a sweep has ended its delivery yet. It is what `_open_requests`
+    answers, so the record never shows answerable a request that takes no answer."""
+    if reason is not None and reason.startswith(REQUEST_EXPIRED):
+        return "expired"
+    if state in REQUEST_STUCK and answer_by is not None and now >= answer_by:
+        return "expired"
+    return REQUEST_STATE[state]
+
+
+# The wake ladder (ladder.py) runs on the in-flight deliveries to a session that declares `rewake: verified`
+# and closes each at a time it fixes when the delivery joins it: hand-over plus its window, 20 minutes with
+# the default options. While the adapter says its wake line is still outstanding (a Codex line in the
+# thread's queue or in a running turn) it waits NOTICE_GRACE past that, since a turn can run for hours.
+REWAKE_CAPABILITY = "rewake"
+NOTICE_GRACE = 12 * 3600.0
+# The ladder's window with its default options (ladder.Policy().window); the app gives the Store the window
+# of the options it runs with.
+DEFAULT_LADDER_WINDOW = 300.0 + 3 * 300.0
+
+
+def ladder_closes_at(close_at: float, notice_at: float | None) -> float:
+    """When the wake ladder closes a delivery it fixed `close_at` for, given the adapter's outstanding
+    notice (`session_bindings.notice_at`). The ladder's sweep and a request's deadline both read it."""
+    return close_at if notice_at is None else close_at + NOTICE_GRACE
+
+
+@dataclass(frozen=True)
+class RequestDeadline:
+    """When a request ends unanswered by the clocks that run on it, and which clock that is: `answer`, its
+    answer deadline (`answer_by`, the deadline sweep's), or `ladder`, the wake ladder's close of a request
+    handed to a session that declares `rewake` and not yet read. Every other end is something that happens
+    (an answer, a stop, a retire, a re-registration, its session gone the delivery window), not a clock."""
+
+    at: float
+    clock: Literal["answer", "ladder"]
+
+
+def request_deadline(answer_by: float, ladder_close: float | None) -> RequestDeadline:
+    """The clock that ends a request first: the ladder's close when it has one and that comes first, else
+    its answer deadline."""
+    if ladder_close is not None and ladder_close < answer_by:
+        return RequestDeadline(ladder_close, "ladder")
+    return RequestDeadline(answer_by, "answer")
+
+
+# Requests one service may send one session in any window of REQUEST_WINDOW seconds: each one wakes it once.
+REQUEST_WAKES = 20
+REQUEST_WINDOW = 3600
 GROUP_REMOVED = "group removed"
 MAX_COLLABORATION_TURNS = 12
 MAX_COLLABORATION_MINUTES = 60
+SESSION_OBJECTIVE_CHARS = (
+    120  # of a peer message's first line, as the objective of the collaboration it starts
+)
 
 
 class BrokerError(Exception):
@@ -475,6 +784,28 @@ class TasksUnsupported(Invalid):
     code = "tasks_unsupported"
 
 
+class NoRecipient(Invalid):
+    """A post would reach nobody; the detail names who the caller can address."""
+
+    code = "no_recipient"
+
+
+class Stopped(BrokerError):
+    """The owner stopped this service's requests to the session."""
+
+    code = "stopped"
+
+
+class TooManyRequests(BrokerError):
+    """A service has woken a session as often as it may for now; `retry_after` is when it may again."""
+
+    code = "too_many_requests"
+
+    def __init__(self, detail: str, retry_after: int) -> None:
+        super().__init__(detail)
+        self.retry_after = retry_after
+
+
 class Gone(BrokerError):
     """The token belongs to a session the owner retired: its adapter should stop, not re-register."""
 
@@ -494,6 +825,10 @@ class Actor:
     def binding(binding_id: str) -> Actor:
         return Actor("binding", binding_id)
 
+    @staticmethod
+    def service(name: str) -> Actor:
+        return Actor("service", name)
+
 
 @dataclass(frozen=True)
 class Binding:
@@ -507,6 +842,7 @@ class Binding:
     lease_generation: int
     active: bool
     heartbeat_at: float | None
+    created_at: float
     expiries: int = 0  # deliveries closed unread in a row since the session last read
     held_at: float | None = None  # nothing is handed out while set
     adapter: dict[str, Any] | None = None  # what its adapter reported at registration
@@ -516,9 +852,21 @@ class Binding:
     turn_seq: int = 0  # the newest reading applied under this lease; registration resets it
 
     @property
+    def last_contact(self) -> float:
+        return max(self.created_at, self.heartbeat_at if self.heartbeat_at is not None else self.created_at)
+
+    @property
     def takes_tasks(self) -> bool:
         """Whether its adapter declared tools that act on task notices."""
         return self.capabilities.get("tasks") is True
+
+    @property
+    def proxy_only(self) -> bool:
+        return self.capabilities.get("proxy_only") is True
+
+    @property
+    def on_demand(self) -> bool:
+        return self.capabilities.get("delivery") == "on_demand"
 
     @property
     def send_modes(self) -> tuple[str, ...]:
@@ -576,6 +924,8 @@ class Member:
     active: bool
     adapter: dict[str, Any] | None = None
     adapter_behind: bool | None = None
+    idle: bool = False
+    send_modes: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -621,6 +971,19 @@ class PostResult:
     message: Message
     deliveries: tuple[Delivery, ...]
     created: bool
+    # A session's group post that went to no session: the owner alone reads it, in the panel.
+    owner_only: bool = False
+
+
+# What a session is told when its post reached the owner alone; `{owner}` is the owner's name.
+OWNER_ONLY = (
+    "Only {owner}, in the panel: no session received this."
+    " To reach a session, send again with to=[its title]."
+)
+
+
+def _owner_only(conversation: Conversation, actor: Actor, deliveries: tuple[Delivery, ...]) -> bool:
+    return conversation.kind == "group" and actor.kind == "binding" and not deliveries
 
 
 @dataclass(frozen=True)
@@ -685,11 +1048,6 @@ def _token_sha(token: str) -> str:
     return hashlib.sha256(token.encode()).hexdigest()
 
 
-# The providers whose bindings run the session adapter, and so report a version. The ChatGPT connector,
-# the model member and the broker's own member are built in and have none.
-ADAPTER_PROVIDERS = ("claude", "codex", "opencode")
-
-
 def version_key(version: str) -> tuple[int, ...]:
     """A release number as integers, trailing zeros dropped (1.0 equals 1.0.0); anything else is 0."""
     found = re.match(r"v?(\d+(?:\.\d+)*)", version.strip())
@@ -697,6 +1055,57 @@ def version_key(version: str) -> tuple[int, ...]:
     while len(parts) > 1 and parts[-1] == 0:
         parts.pop()
     return tuple(parts)
+
+
+# Each runtime's key in what an adapter reports at registration (`adapter.runtime`).
+RUNTIME_KEYS = {"claude": "claude_code", "codex": "codex"}
+
+
+def runtime_of(binding: Binding) -> tuple[str, str] | None:
+    """The (runtime, version) a Claude Code or Codex session runs, from what its adapter reported at
+    registration; None for any other session, or one whose runtime version is not known."""
+    key = RUNTIME_KEYS.get(binding.provider)
+    found = (binding.adapter or {}).get("runtime")
+    version = found.get(key) if key is not None and isinstance(found, dict) else None
+    if not isinstance(version, str) or not version or version == "unknown":
+        return None
+    return binding.provider, version
+
+
+CONFIRMATIONS = 2  # reporting sessions that make a breach hold its whole runtime version
+
+
+def runtime_hold(db: sqlite3.Connection, binding: Binding) -> dict[str, str] | None:
+    """What holds a session on its runtime version (runtime.py), or None. An adapter floor its adapter is
+    below; or an open breach that the session reported, or that two sessions reported, while its adapter is
+    no newer than the newest that showed it. Only an adapter's own verdict makes a reporter, so a guess holds
+    nothing. The ladder's hold is `held_at`."""
+    found = runtime_of(binding)
+    if found is None:
+        return None
+    mine = version_key(adapter_version(binding))
+    for row in db.execute(
+        "SELECT id, clause, min_adapter FROM adapter_floors WHERE runtime = ? AND runtime_version = ?"
+        " ORDER BY clause",
+        found,
+    ):
+        if mine < version_key(row["min_adapter"]):
+            return {
+                "kind": "floor",
+                "floor_id": row["id"],
+                "clause": row["clause"],
+                "min_adapter": row["min_adapter"],
+            }
+    for row in db.execute(
+        "SELECT id, clause, adapter_version, reporters FROM runtime_breaches WHERE runtime = ?"
+        " AND runtime_version = ? AND state = 'open' ORDER BY first_seen",
+        found,
+    ):
+        reporters = json.loads(row["reporters"])
+        scope = binding.id in reporters or len(reporters) >= CONFIRMATIONS
+        if scope and mine <= version_key(row["adapter_version"]):
+            return {"kind": "breach", "breach_id": row["id"], "clause": row["clause"]}
+    return None
 
 
 def adapter_version(binding: Binding) -> str:
@@ -714,30 +1123,65 @@ def adapter_behind(binding: Binding, highest: str) -> bool | None:
 # A binding's token_sha after the owner releases it: no token hashes to it, and the next
 # registration of that session takes the binding.
 RELEASED = "released:"
+HEARTBEAT_EVERY = 300.0  # seconds between persisted contacts
+DEFAULT_BINDING_IDLE_HOURS = 6
+DEFAULT_DELIVERY_GONE_HOURS = 24  # an open delivery to a session gone this long ends with the reason
 
 
 Listener = Callable[[Sequence["Event"]], None]
 
 
-def may_claim(mode: str, in_flight: set[str] | frozenset[str], binding: Binding) -> bool:
+def may_claim(
+    mode: str,
+    in_flight: set[str] | frozenset[str],
+    binding: Binding,
+    *,
+    request: bool = False,
+    request_in_flight: bool = False,
+    turn_released: bool = False,
+) -> bool:
     """Whether the head of a session's queue, in this mode, may be handed to its adapter now. Every rule
     about when a delivery goes out is here, so no path can apply one and miss another.
 
-    A delivery handed over and not yet confirmed (`dispatching`) blocks everything behind it. One taken into
-    a running turn (`accepted`) blocks the queue unless the head is auto, steer or restart and the adapter
-    declares `steer`, which is how it joins or interrupts that turn. A queue-mode head waits for the end of
-    a busy or waiting turn."""
-    if "dispatching" in in_flight:
+    A delivery handed over and not yet confirmed (`dispatching`) blocks everything behind it. A service
+    request is a turn of its own: as head it goes out as a queue-mode one does, whatever its stored mode,
+    only with nothing in flight and no busy or waiting turn, and while one is in flight nothing goes out,
+    so nothing is steered into its turn and it is never steered into another. One taken into a running turn
+    (`accepted`) blocks the queue unless the head is auto, steer or restart and the adapter declares
+    `steer`, which is how it joins or interrupts that turn. A queue-mode head waits for the end of a busy or
+    waiting turn, unless that turn is a request's and the request's deadline has passed (`turn_released`)."""
+    if "dispatching" in in_flight or request_in_flight:
         return False
+    if request:
+        mode = "queue"
     if in_flight and (mode == "queue" or "steer" not in binding.send_modes):
         return False
-    return not (mode == "queue" and binding.turn_state in HOLDS_QUEUE)
+    return not (mode == "queue" and binding.turn_state in HOLDS_QUEUE and not turn_released)
+
+
+def is_request(db: sqlite3.Connection, message_id: str) -> bool:
+    """Whether a stored message is a service's request: IS_REQUEST, run on it."""
+    row = db.execute(f"SELECT {IS_REQUEST} FROM messages m WHERE m.id = ?", (message_id,)).fetchone()
+    return row is not None and bool(row[0])
 
 
 class Store:
-    def __init__(self, path: Path | str, now: Callable[[], float] = time.time, owner: str = "owner") -> None:
+    def __init__(
+        self,
+        path: Path | str,
+        now: Callable[[], float] = time.time,
+        owner: str = "owner",
+        *,
+        binding_idle_hours: int = DEFAULT_BINDING_IDLE_HOURS,
+        delivery_gone_hours: int = DEFAULT_DELIVERY_GONE_HOURS,
+    ) -> None:
         self._now = now
+        self._binding_idle_seconds = binding_idle_hours * 3600
+        self._delivery_gone_seconds = delivery_gone_hours * 3600
+        # The wake ladder's window from hand-over to close; the app sets it from its options.
+        self.ladder_window = DEFAULT_LADDER_WINDOW
         self.owner = owner  # gets the broker's notices, in its direct conversation `Duplex broker`
+        self.owner_name = "the owner"  # how a refusal names the owner to a session; the app sets it
         self.connector_title = "ChatGPT"
         self._lock = threading.Lock()
         self._listeners: list[Listener] = []
@@ -809,6 +1253,8 @@ class Store:
             for step in range(version + 1, SCHEMA_VERSION + 1):
                 if step in WIDEN:
                     self._widen_providers(db, *WIDEN[step])
+                for table, before, after in RECHECK.get(step, ()):
+                    self._rewrite_table_sql(db, table, before, after)
                 for statement in MIGRATIONS[step].split(";"):
                     if statement.strip():
                         db.execute(statement)
@@ -817,6 +1263,142 @@ class Store:
             if version < SCHEMA_VERSION:
                 db.execute("DELETE FROM schema_version")
                 db.execute("INSERT INTO schema_version (version) VALUES (?)", (SCHEMA_VERSION,))
+
+    def _notices_from_services(self, db: sqlite3.Connection) -> None:
+        """Schema 16: a direct conversation a service owns held its status notices and woke the session for
+        each. It becomes that service's notices conversation, read on demand; what it still had queued is
+        cancelled, since a notice is never a wake-up, and what was in flight ends as it would have."""
+        row = db.execute("SELECT value FROM meta WHERE key = 'owner_id'").fetchone()
+        owner = cast(str, row["value"]) if row is not None else self.owner
+        converted = [
+            cast(str, r["id"])
+            for r in db.execute(
+                "SELECT id FROM conversations WHERE kind = 'direct' AND owner != ?", (owner,)
+            ).fetchall()
+        ]
+        for conversation_id in converted:
+            db.execute(
+                "UPDATE conversations SET kind = 'notices', title = 'Notices from ' || owner,"
+                " read_seq = COALESCE((SELECT MAX(seq) FROM events WHERE conversation_id = ?), 0)"
+                " WHERE id = ?",
+                (conversation_id, conversation_id),
+            )
+            queued = db.execute(
+                "SELECT d.id, d.binding_id FROM deliveries d JOIN messages m ON m.id = d.message_id"
+                " WHERE m.conversation_id = ? AND d.state = 'queued'",
+                (conversation_id,),
+            ).fetchall()
+            for delivery in queued:
+                self._set_state(
+                    db,
+                    delivery["id"],
+                    "cancelled",
+                    None,
+                    Actor.binding(BROKER_BINDING_ID),
+                    reason=NOTICE_NOT_DELIVERED,
+                )
+
+    def _services_as_actors(self, db: sqlite3.Connection) -> None:
+        """Schema 17: before it, a service was stored as a user other than the owner. Each such member,
+        message, event and envelope party becomes a `service`."""
+        row = db.execute("SELECT value FROM meta WHERE key = 'owner_id'").fetchone()
+        owner = cast(str, row["value"]) if row is not None else self.owner
+        db.execute(
+            "UPDATE conversation_members SET member_kind = 'service'"
+            " WHERE member_kind = 'user' AND member_id != ?",
+            (owner,),
+        )
+        db.execute(
+            "UPDATE messages SET actor_kind = 'service' WHERE actor_kind = 'user' AND actor_id != ?", (owner,)
+        )
+        db.execute(
+            "UPDATE events SET actor_kind = 'service' WHERE actor_kind = 'user' AND actor_id != ?", (owner,)
+        )
+        for event in db.execute(
+            'SELECT conversation_id, seq, payload FROM events WHERE payload LIKE \'%"kind": "user"%\''
+        ).fetchall():
+            payload = json.loads(event["payload"])
+            parties = [payload.get("from"), *(payload.get("to") or [])]
+            changed = False
+            for party in parties:
+                if isinstance(party, dict) and party.get("kind") == "user" and party.get("id") != owner:
+                    party["kind"] = "service"
+                    changed = True
+            if changed:
+                db.execute(
+                    "UPDATE events SET payload = ? WHERE conversation_id = ? AND seq = ?",
+                    (json.dumps(payload), event["conversation_id"], event["seq"]),
+                )
+
+    def _end_delivered_notices(self, db: sqlite3.Connection) -> None:
+        """Schema 19: a notices conversation's delivery is never a request. Each that ended as one (past its
+        deadline, read and unanswered for the delivery window, or read when its session was retired) keeps its
+        end state and its time and takes the notice reason; each still open ends as NOTICE_ENDS_AS says; and
+        none keeps a deadline. Each change has its delivery.changed event; the service is told of none."""
+        db.execute(
+            "UPDATE deliveries SET answer_by = NULL"
+            f" WHERE id IN (SELECT d.id FROM deliveries d WHERE {IN_NOTICES})"
+        )
+        broker = Actor.binding(BROKER_BINDING_ID)
+        for row in db.execute(
+            "SELECT d.id, d.message_id, d.binding_id, d.state, d.native_turn_id, m.conversation_id"
+            " FROM deliveries d JOIN messages m ON m.id = d.message_id"
+            f" WHERE {IN_NOTICES} AND {ENDED_AS_REQUEST} ORDER BY d.seq",
+            (REQUEST_EXPIRED, READ_UNANSWERED, OWNER_RETIRED),
+        ).fetchall():
+            # Only the reason changes: the end stays when it happened.
+            db.execute("UPDATE deliveries SET reason = ? WHERE id = ?", (NOTICE_DELIVERED_BEFORE, row["id"]))
+            payload = {
+                "delivery_id": row["id"],
+                "binding_id": row["binding_id"],
+                "state": row["state"],
+                "native_turn_id": row["native_turn_id"],
+                "reason": NOTICE_DELIVERED_BEFORE,
+            }
+            self._append(db, row["conversation_id"], "delivery.changed", broker, row["message_id"], payload)
+        marks = ", ".join("?" * len(NOTICE_ENDS_AS))
+        for row in db.execute(
+            f"SELECT d.id, d.state FROM deliveries d WHERE {IN_NOTICES} AND d.state IN ({marks})"
+            " ORDER BY d.seq",
+            tuple(NOTICE_ENDS_AS),
+        ).fetchall():
+            self._end_notice_delivery(db, row["id"], row["state"])
+
+    def _turns_of_requests(self, db: sqlite3.Connection) -> None:
+        marks = ", ".join("?" * len(HOLDS_QUEUE))
+        for row in db.execute(
+            f"SELECT id, turn_state_at FROM session_bindings WHERE turn_state IN ({marks})", HOLDS_QUEUE
+        ).fetchall():
+            # The last request handed to the session, by its hand-over (the claim's `dispatching` event).
+            handed = db.execute(
+                "SELECT d.id, MAX(e.created_at) AS at FROM deliveries d"
+                " JOIN messages m ON m.id = d.message_id"
+                " JOIN events e ON e.message_id = d.message_id AND e.type = 'delivery.changed'"
+                " AND json_extract(e.payload, '$.delivery_id') = d.id"
+                " AND json_extract(e.payload, '$.state') = 'dispatching'"
+                f" WHERE d.binding_id = ? AND {IS_REQUEST} GROUP BY d.id ORDER BY at DESC LIMIT 1",
+                (row["id"],),
+            ).fetchone()
+            if (
+                handed is not None
+                and row["turn_state_at"] is not None
+                and row["turn_state_at"] >= handed["at"]
+            ):
+                db.execute(
+                    "UPDATE session_bindings SET turn_request = ? WHERE id = ?", (handed["id"], row["id"])
+                )
+
+    def _end_notice_delivery(self, db: sqlite3.Connection, delivery_id: str, state: DeliveryState) -> None:
+        """End one open delivery of a notice (NOTICE_ENDS_AS); one already ended is left as it is."""
+        if state in NOTICE_ENDS_AS:
+            self._set_state(
+                db,
+                delivery_id,
+                NOTICE_ENDS_AS[state],
+                None,
+                Actor.binding(BROKER_BINDING_ID),
+                reason=NOTICE_DELIVERED_BEFORE,
+            )
 
     def _adopt_owner_and_model(self, db: sqlite3.Connection) -> None:
         db.execute(
@@ -879,21 +1461,25 @@ class Store:
             (REFUSAL_CAP,),
         )
 
+    @classmethod
+    def _widen_providers(cls, db: sqlite3.Connection, before: str, after: str) -> None:
+        cls._rewrite_table_sql(db, "session_bindings", before, after)
+
     @staticmethod
-    def _widen_providers(db: sqlite3.Connection, before: str, after: str) -> None:
+    def _rewrite_table_sql(db: sqlite3.Connection, table: str, before: str, after: str) -> None:
+        """Replace one constraint's text in a table's stored definition, in place."""
         row = db.execute(
-            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'session_bindings'"
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?", (table,)
         ).fetchone()
         old = cast(str, row["sql"])
+        if old.count(before) != 1:
+            raise BrokerError(f"{table} has an unexpected constraint: {before} not found once")
         new = old.replace(before, after)
-        if new == old:
-            raise BrokerError("session_bindings has an unexpected provider constraint")
         schema_version = db.execute("PRAGMA schema_version").fetchone()[0]
         db.execute("PRAGMA writable_schema = ON")
         try:
-            db.execute(
-                "UPDATE sqlite_master SET sql = ? WHERE type = 'table' AND name = 'session_bindings'", (new,)
-            )
+            db.execute("UPDATE sqlite_master SET sql = ? WHERE type = 'table' AND name = ?", (new, table))
+            # nosemgrep: formatted-sql-query -- an int; PRAGMA takes no bound parameters
             db.execute(f"PRAGMA schema_version = {int(schema_version) + 1}")
         finally:
             db.execute("PRAGMA writable_schema = OFF")
@@ -911,6 +1497,7 @@ class Store:
         *,
         current_token: str | None = None,
         adapter: dict[str, Any] | None = None,
+        then: Callable[[sqlite3.Connection, Binding | None, Binding], None] | None = None,
     ) -> tuple[Binding, str]:
         """Attach a native session and return its binding with a fresh adapter token.
 
@@ -918,17 +1505,21 @@ class Store:
         generation and a new token, and invalidates everything carrying the old ones. An adapter
         re-registers an active session only with that binding's current token, or after the owner
         released it; the API always passes `current_token`, and None is the broker's own member.
+        `then(db, previous, binding)` runs inside the registration's transaction (the runtime contract's
+        step): it commits with the registration, and a failure in it is logged and rolled back alone.
         """
-        if provider != "chatgpt" and re.search(
-            rf"\b{re.escape(self.connector_title)}\b", title, re.IGNORECASE
-        ):
-            raise Invalid("only the configured ChatGPT connector title may use that name")
         declared = capabilities.get("send_modes")
         if "send_modes" in capabilities and not (isinstance(declared, list) and "auto" in declared):
             # Admission treats auto as always takeable; this is what makes that true.
             raise Invalid("send_modes must be a list that includes auto")
+        delivery = capabilities.get("delivery", "wake")
+        if delivery not in ("wake", "on_demand") or (delivery == "on_demand" and provider != "antigravity"):
+            raise Invalid("delivery must be wake, or on_demand for Antigravity")
+        if delivery == "on_demand" and capabilities.get(REWAKE_CAPABILITY) == "verified":
+            raise Invalid("an on_demand binding cannot declare a re-wake route")
         token = secrets.token_urlsafe(32)
         with self._write() as db:
+            self._check_title(db, provider, title)
             row = db.execute(
                 "SELECT * FROM session_bindings WHERE provider = ? AND native_id = ? AND active = 1",
                 (provider, native_id),
@@ -944,12 +1535,13 @@ class Store:
                         "this session is already registered: present its current adapter token,"
                         " or the owner releases it first"
                     )
+            previous = self._binding(db, row["id"]) if row else None
             if row:
                 db.execute(
                     "UPDATE session_bindings SET title = ?, workspace = ?, endpoint_ref = ?,"
                     " capabilities = ?, lease_generation = lease_generation + 1, token_sha = ?,"
                     " heartbeat_at = ?, adapter = ?, turn_state = 'unknown', turn_waiting_for = NULL,"
-                    " turn_state_at = NULL, turn_seq = 0 WHERE id = ?",
+                    " turn_state_at = NULL, turn_seq = 0, notice_at = NULL WHERE id = ?",
                     (
                         title,
                         workspace,
@@ -962,6 +1554,7 @@ class Store:
                     ),
                 )
                 binding_id = cast(str, row["id"])
+                self._name_direct_conversations(db, binding_id, title)
                 # What the old lease had in flight may or may not have run: never resend it silently.
                 stale = db.execute(
                     INFLIGHT_BY_BINDING,
@@ -998,7 +1591,71 @@ class Store:
                         reported,
                     ),
                 )
+            if then is not None:
+                binding = self._binding(db, binding_id)
+                self._isolated(
+                    db, lambda: then(db, previous, binding), "a registration's runtime-contract step"
+                )
             return self._binding(db, binding_id), token
+
+    def _check_title(self, db: sqlite3.Connection, provider: str, title: str) -> None:
+        """The one rule a session title meets wherever it is set, registration and rename alike: its
+        normal form (`ids.title_problem`), free of the ChatGPT connector's name unless the session is the
+        connector, and not an active session's id in either form, which would make that session
+        unreachable by id. A title is refused, never normalized."""
+        problem = title_problem(title)
+        if problem is not None:
+            raise Invalid(problem)
+        if provider != "chatgpt" and uses_name(title, self.connector_title):
+            raise Invalid("only the configured ChatGPT connector title may use that name")
+        if db.execute(
+            "SELECT 1 FROM session_bindings WHERE active = 1 AND id = ?", (stored_id(title),)
+        ).fetchone():
+            raise Invalid("a session title cannot be an active session's id")
+
+    @staticmethod
+    def _name_direct_conversations(db: sqlite3.Connection, binding_id: str, title: str) -> None:
+        """A direct conversation is called by its session's title, copied when it was opened."""
+        db.execute(
+            "UPDATE conversations SET title = ? WHERE kind = 'direct' AND dm_binding_id = ?",
+            (title, binding_id),
+        )
+
+    def retitle_binding(self, binding: Binding, title: str) -> tuple[Binding, list[str]]:
+        """Rename a session under its current lease, as its runtime now names it. Only the title changes,
+        with the direct conversations named after it: the lease, token, turn reading and deliveries stay,
+        and messages already sent keep the envelopes they were written with. A title another active session
+        also has is taken, as a registration takes it. Returns the binding and the ids of the other active
+        sessions whose title is the same without case."""
+        if binding.provider not in (*ADAPTER_PROVIDERS, "mock"):
+            raise Invalid(f"the {binding.provider} member's title is set by the add-on's options")
+        with self._write() as db:
+            self._check_title(db, binding.provider, title)
+            renamed = db.execute(
+                "UPDATE session_bindings SET title = ?"
+                " WHERE id = ? AND active = 1 AND lease_generation = ? AND token_sha NOT LIKE ?",
+                (title, binding.id, binding.lease_generation, f"{RELEASED}%"),
+            ).rowcount
+            if not renamed:
+                raise Forbidden("unknown or superseded adapter token")
+            self._name_direct_conversations(db, binding.id, title)
+            # The title is no active session's id, so this is the same title without case.
+            others = [b for b in self._active_bindings(db) if b.id != binding.id]
+            shared = [b.id for b in match_sessions(others, title, fold=True)]
+            return self._binding(db, binding.id), shared
+
+    def _isolated(self, db: sqlite3.Connection, step: Callable[[], None], what: str) -> None:
+        """Run a step inside the current transaction behind a savepoint: it commits with the transaction, and
+        if it fails only its own writes and events are undone, the failure is logged and the rest stands."""
+        pending = len(self._pending)
+        db.execute("SAVEPOINT isolated")
+        try:
+            step()
+        except Exception:
+            db.execute("ROLLBACK TO isolated")
+            del self._pending[pending:]
+            log.exception("%s failed; the rest of its transaction stands", what)
+        db.execute("RELEASE isolated")
 
     def _enqueue(
         self,
@@ -1015,9 +1672,24 @@ class Store:
         now. A new delivery that fails raises; an existing one ends `failed` with the reason and whatever
         produced it (a task, a scheduled send) records that. Returns whether it is queued."""
         message = self._message(db, message_id)
+        conversation = self._conversation(db, message.conversation_id)
+        if conversation.kind == "notices":
+            # A notices conversation is read on demand: nothing in it is delivered, so nothing in it is a
+            # request. A delivery of one from before schema 16 that comes back here ends instead.
+            if delivery_id is None:
+                raise AssertionError("a notices conversation delivers nothing")
+            self._end_notice_delivery(db, delivery_id, self._delivery(db, delivery_id).state)
+            return False
         notice = self.notice_of(db, message_id)
         binding = self._binding(db, binding_id)
+        direct_problem = (
+            self._owner_direct_problem(conversation.owner, binding) if conversation.kind == "direct" else None
+        )
         problem = self.admission_problem(binding, message.mode, notice.get("kind"))
+        if direct_problem is not None:
+            if delivery_id is None:
+                raise Forbidden(direct_problem)
+            problem = ("proxy", direct_problem)
         if problem is not None:
             if delivery_id is None:
                 raise (TasksUnsupported if problem[0] == "tasks" else ModeUnsupported)(problem[1])
@@ -1033,6 +1705,12 @@ class Store:
                 " lease_generation, seq, updated_at) VALUES (?, ?, ?, 'queued', 0, NULL, ?, ?, ?)",
                 (delivery_id, message_id, binding_id, binding.lease_generation, seq, self._now()),
             )
+            if is_request(db, message_id):
+                # A request's deadline is set here, once: no later change of state moves it.
+                db.execute(
+                    "UPDATE deliveries SET answer_by = ? WHERE id = ?",
+                    (self._now() + REQUEST_ANSWER_WINDOW, delivery_id),
+                )
             self._append(
                 db,
                 message.conversation_id,
@@ -1056,10 +1734,12 @@ class Store:
         taken into a turn, read, or closed uncertain only because its session registered again. The next
         claim, under whatever lease the session holds then, gets it again (at least once), if the session
         still declares what the message needs. One already answered, cancelled, failed or queued is left as
-        it is."""
+        it is, and so is every ended request: its service reads each end as final (REQUEST_STATE) and may
+        have sent it again under a new key."""
         delivery = self._delivery(db, delivery_id)
         reregistered = delivery.state == "uncertain" and delivery.reason == REREGISTERED
-        if delivery.state not in ("dispatching", "accepted", "consumed") and not reregistered:
+        provisional = reregistered and not is_request(db, delivery.message_id)
+        if delivery.state not in ("dispatching", "accepted", "consumed") and not provisional:
             return False
         return self._enqueue(
             db,
@@ -1151,34 +1831,81 @@ class Store:
             ).fetchone()[0]
             return open_, int(queued)
 
-    def list_bindings(self) -> list[Binding]:
-        with self._read() as db:
-            return self._active_bindings(db)
-
-    def _active_bindings(self, db: sqlite3.Connection) -> list[Binding]:
-        rows = db.execute(
-            "SELECT id FROM session_bindings WHERE active = 1 ORDER BY created_at, id"
+    @staticmethod
+    def _live_connector_subscriptions(db: sqlite3.Connection, now: float) -> list[sqlite3.Row]:
+        return db.execute(
+            "SELECT id, url, secret FROM connector_subscriptions WHERE refresh_before > ?", (now,)
         ).fetchall()
-        return [self._binding(db, row["id"]) for row in rows]
+
+    def binding_state(self, db: sqlite3.Connection, binding: Binding, now: float) -> BindingState:
+        if not binding.active:
+            return "retired"
+        if now - binding.last_contact < self._binding_idle_seconds:
+            return "live"
+        # A subscription can receive messages between authenticated connector calls.
+        if binding.provider == "chatgpt" and self._live_connector_subscriptions(db, now):
+            return "live"
+        return "idle"
+
+    def list_bindings(
+        self, *, state: Literal["live", "idle"] | None = None, older_than_days: int | None = None
+    ) -> list[Binding]:
+        """Registered bindings, with an optional discovery or cleanup view."""
+        with self._read() as db:
+            return self._active_bindings(db, state=state, older_than_days=older_than_days)
+
+    def _active_bindings(
+        self,
+        db: sqlite3.Connection,
+        *,
+        state: Literal["live", "idle"] | None = None,
+        older_than_days: int | None = None,
+    ) -> list[Binding]:
+        rows = db.execute("SELECT * FROM session_bindings WHERE active = 1 ORDER BY created_at, id")
+        bindings = [self._binding_row(row) for row in rows]
+        now = self._now()
+        return [
+            binding
+            for binding in bindings
+            if (state is None or self.binding_state(db, binding, now) == state)
+            and (older_than_days is None or now - binding.last_contact > older_than_days * 86400)
+        ]
 
     def highest_adapter_version(self) -> str:
-        """The newest adapter version among active sessions: the one every other adapter is behind."""
+        """The newest adapter version among live sessions."""
         with self._read() as db:
             return self._highest_adapter_version(db)
 
     def _highest_adapter_version(self, db: sqlite3.Connection) -> str:
-        versions = [adapter_version(b) for b in self._active_bindings(db) if b.provider in ADAPTER_PROVIDERS]
+        versions = [
+            adapter_version(b)
+            for b in self._active_bindings(db, state="live")
+            if b.provider in ADAPTER_PROVIDERS
+        ]
         return max(versions, key=version_key, default="0")
 
     def heartbeat(self, binding_id: str) -> None:
         with self._write() as db:
             db.execute("UPDATE session_bindings SET heartbeat_at = ? WHERE id = ?", (self._now(), binding_id))
 
-    def deactivate_binding(self, binding_id: str) -> Binding:
-        with self._write() as db:
-            self._binding(db, binding_id)
-            db.execute("UPDATE session_bindings SET active = 0 WHERE id = ?", (binding_id,))
-            return self._binding(db, binding_id)
+    def note_binding_contact(self, binding: Binding) -> Binding:
+        """Persist contact across restarts, with at most one write per interval."""
+        now = self._now()
+        due = now - HEARTBEAT_EVERY
+        if binding.heartbeat_at is None or binding.heartbeat_at <= due:
+            with self._write() as db:
+                db.execute(
+                    "UPDATE session_bindings SET heartbeat_at = ?"
+                    " WHERE id = ? AND active = 1 AND lease_generation = ?"
+                    " AND token_sha NOT LIKE ?"
+                    " AND (heartbeat_at IS NULL OR heartbeat_at <= ?)",
+                    (now, binding.id, binding.lease_generation, f"{RELEASED}%", due),
+                )
+                row = db.execute(
+                    "SELECT heartbeat_at FROM session_bindings WHERE id = ?", (binding.id,)
+                ).fetchone()
+                return replace(binding, heartbeat_at=row["heartbeat_at"])
+        return binding
 
     def release_binding(self, actor: Actor, binding_id: str) -> Binding:
         """The owner lets the next registration of this session take its binding. The adapter
@@ -1197,6 +1924,55 @@ class Store:
             )
             return self._binding(db, binding_id)
 
+    def request_recovery(
+        self, provider: Provider, native_id: str, live: Callable[[str], bool]
+    ) -> dict[str, Any]:
+        """An adapter that lost its session's token (its registration answered 409) asks for the binding back.
+        Nothing about the binding changes here: no token, lease, membership or delivery moves, so no caller
+        can take a binding by asking. The owner is told once per lease generation in the `Duplex broker`
+        conversation, with whether a holder of the current token is still live; the owner's release is what
+        lets the session's next registration take the binding. `live(binding_id)` is the API's view of an
+        adapter in contact under the current token."""
+        with self._write() as db:
+            row = db.execute(
+                "SELECT id, token_sha, lease_generation FROM session_bindings"
+                " WHERE provider = ? AND native_id = ? AND active = 1",
+                (provider, native_id),
+            ).fetchone()
+            if row is None:
+                raise NotFound("this session has no active binding: register")
+            binding = self._binding(db, row["id"])
+            shown = reply_id(binding.id)
+            if cast(str, row["token_sha"]).startswith(RELEASED):
+                return {"binding_id": binding.id, "state": "released", "notified": False}
+            held = live(binding.id)
+            text = (
+                f"{binding.title} ({shown}) lost its adapter token and cannot register again. Its adapter is"
+                f" waiting: release the session (Release on the panel's Sessions view, or"
+                f" `duplex owner release {shown}`) and it registers by itself, keeping its conversations and"
+                f" queued messages. The next registration of this session takes the binding, so release it"
+                f" only if you expect this session to come back."
+            )
+            if held:
+                text += (
+                    " An adapter holding its current token is still in contact: another copy may serve it."
+                )
+            notices = self._conversation(db, self._open_notices(db, self.owner))
+            posted = self._post_broker(
+                db,
+                notices,
+                f"recover:{binding.id}:{row['lease_generation']}",
+                text,
+                (),
+                {"kind": "recovery", "binding_id": binding.id},
+            )
+            return {
+                "binding_id": binding.id,
+                "state": "requested",
+                "notified": posted.created,
+                "holder_live": held,
+            }
+
     def retire_binding(self, actor: Actor, binding_id: str) -> Binding:
         """The owner removes a session from the chat. Its queued messages are cancelled, anything in
         flight becomes uncertain, and its adapter's token answers Gone from now on."""
@@ -1204,16 +1980,217 @@ class Store:
             raise Forbidden("only the owner retires a session")
         with self._write() as db:
             self._binding(db, binding_id)
+            self._retire_binding(db, actor, binding_id)
+            return self._binding(db, binding_id)
+
+    def retire_idle_bindings(self, actor: Actor, binding_ids: Sequence[str], days: int) -> list[str]:
+        if actor != Actor.user(self.owner):
+            raise Forbidden("only the owner retires idle sessions")
+        with self._write() as db:
+            selected = set(binding_ids)
+            retired = []
+            for binding in self._active_bindings(db, state="idle", older_than_days=days):
+                if binding.id in selected:
+                    self._retire_binding(db, actor, binding.id)
+                    retired.append(binding.id)
+            return retired
+
+    def expire_requests(self) -> int:
+        """End every service request past its answer deadline (`answer_by`), whatever its state and whether
+        or not its session is live, with a reason that names where it was stuck, then tell each session whose
+        request's turn has outlived that request's deadline that its queue moves (`_release_turns`). Returns
+        how many requests it ended."""
+        now = self._now()
+        with self._read() as db:
+            due = db.execute(f"SELECT 1 {_DUE_REQUESTS} LIMIT 1", (*REQUEST_STUCK, now)).fetchone()
+            if due is None and not self._held_turns(db):
+                return 0
+        with self._write() as db:
+            now = self._now()
+            ended = self._expire_requests(db, now)
+            self._release_turns(db, now)
+            return ended
+
+    def _expire_requests(self, db: sqlite3.Connection, now: float, binding_id: str | None = None) -> int:
+        """The deadline guard: every request past `answer_by` and not yet ended, for one session or all."""
+        query = f"SELECT d.id, d.state, d.answer_by {_DUE_REQUESTS}"
+        args: tuple[Any, ...] = (*REQUEST_STUCK, now)
+        if binding_id is not None:
+            query += " AND d.binding_id = ?"
+            args += (binding_id,)
+        rows = db.execute(query + " ORDER BY d.seq", args).fetchall()
+        broker = Actor.binding(BROKER_BINDING_ID)
+        for row in rows:
+            state = row["state"]
+            reason = f"{REQUEST_EXPIRED} ({utc_iso(row['answer_by'])}): it was {REQUEST_STUCK[state]}"
+            self._set_state(db, row["id"], REQUEST_EXPIRES_AS[state], None, broker, reason=reason)
+        return len(rows)
+
+    @staticmethod
+    def _held_turns(db: sqlite3.Connection) -> list[sqlite3.Row]:
+        """The active sessions in a request's turn: busy or waiting with `turn_request` set."""
+        marks = ", ".join("?" * len(HOLDS_QUEUE))
+        return cast(
+            list[sqlite3.Row],
+            db.execute(
+                "SELECT * FROM session_bindings"
+                f" WHERE active = 1 AND turn_request IS NOT NULL AND turn_state IN ({marks})",
+                HOLDS_QUEUE,
+            ).fetchall(),
+        )
+
+    def _release_turns(self, db: sqlite3.Connection, now: float) -> None:
+        """Every request's turn past that request's deadline holds its queue no longer: its session's adapter
+        is told once per turn (`delivery.released` naming the request), when a head is waiting for it."""
+        for row in self._held_turns(db):
+            binding = self._binding_row(row)
+            request = cast(str, row["turn_request"])
+            head = self._next_queued(db, binding.id)
+            if head is None or not self._turn_released(db, binding, now):
+                continue
+            told = db.execute(
+                "SELECT 1 FROM events WHERE message_id = ? AND type = 'delivery.released'"
+                " AND json_extract(payload, '$.turn_request') = ?",
+                (head["message_id"], request),
+            ).fetchone()
+            if told is None:
+                self._announce_release(
+                    db,
+                    binding.id,
+                    {"turn_request": request, "reason": "the deadline of the request in its turn"},
+                )
+
+    def extend_request(self, delivery_id: str, binding_id: str, lease_generation: int) -> float:
+        """A session's turn that is still working on a request it was handed moves that one request's
+        deadline to REQUEST_ANSWER_WINDOW from now, never past REQUEST_MAX_OPEN from its admission; no other
+        request's changes, and no state change does this. A request queued, ended, already past its deadline
+        or at its last one is refused, and so is one the wake ladder still closes first, since its session
+        has not read it. Returns the deadline that holds now (`_request_deadline`)."""
+        with self._write() as db:
+            self._require_lease(db, binding_id, lease_generation)
+            delivery = self._delivery(db, delivery_id)
+            if delivery.binding_id != binding_id:
+                raise Forbidden("delivery belongs to another session")
+            if not is_request(db, delivery.message_id):
+                raise Invalid("only a service's request has an answer deadline")
+            answer_by = cast(
+                float,
+                db.execute("SELECT answer_by FROM deliveries WHERE id = ?", (delivery_id,)).fetchone()[0],
+            )
+            now = self._now()
+            shown = request_state(delivery.state, delivery.reason, answer_by, now)
+            request = reply_id(delivery.message_id)
+            if delivery.state not in ANSWERABLE or shown == "expired":
+                raise Conflict(f"request {request} is {shown}, so its deadline stays")
+            ladder = self._request_deadline(db, delivery_id)
+            if ladder.clock == "ladder":
+                raise Conflict(
+                    f"request {request} is not read yet: the wake ladder closes it at {utc_iso(ladder.at)}"
+                    " unless its session reads it, so its deadline stays"
+                )
+            message = self._message(db, delivery.message_id)
+            last = message.created_at + REQUEST_MAX_OPEN
+            if answer_by >= last:
+                raise Conflict(
+                    f"request {request} is at its last deadline ({utc_iso(last)}): a request stays open"
+                    f" at the longest {REQUEST_MAX_OPEN_HOURS} hours from when it was sent"
+                )
+            db.execute(
+                "UPDATE deliveries SET answer_by = ? WHERE id = ?",
+                (min(max(answer_by, now + REQUEST_ANSWER_WINDOW), last), delivery_id),
+            )
+            extended = self._request_deadline(db, delivery_id).at
+            self._append(
+                db,
+                message.conversation_id,
+                "delivery.extended",
+                Actor.binding(binding_id),
+                message.id,
+                {"delivery_id": delivery_id, "binding_id": binding_id, "answer_by": utc_iso(extended)},
+            )
+            return extended
+
+    def _request_deadline(self, db: sqlite3.Connection, delivery_id: str) -> RequestDeadline:
+        """A request's deadline from every clock that runs on it (`request_deadline`): its answer deadline,
+        and while it is in flight to a session that declares `rewake`, the ladder's close, as the ladder
+        fixed it or, before its first pass, as it will (hand-over plus `ladder_window`); once the ladder has
+        closed it, the time it did. What extend answers
+        and a request's record shows; the deadline sweep and the ladder end it by the same clocks."""
+        row = db.execute(
+            "SELECT d.state, d.answer_by, d.updated_at, d.close_at, b.active, b.capabilities, b.notice_at"
+            " FROM deliveries d JOIN session_bindings b ON b.id = d.binding_id WHERE d.id = ?",
+            (delivery_id,),
+        ).fetchone()
+        ladder = None
+        laddered = json.loads(row["capabilities"]).get(REWAKE_CAPABILITY) == "verified"
+        if row["state"] in INFLIGHT and row["active"] and laddered:
+            close = row["close_at"] if row["close_at"] is not None else row["updated_at"] + self.ladder_window
+            ladder = ladder_closes_at(close, row["notice_at"])
+        elif row["state"] not in INFLIGHT and row["close_at"] is not None:
+            ladder = row["close_at"]  # the ladder closed it then (ladder._expire keeps the time)
+        return request_deadline(row["answer_by"], ladder)
+
+    def close_gone_deliveries(self) -> int:
+        """End every open delivery past the delivery window. A queued or in-flight one ends when its session
+        has been gone that long too: no contact from the session, and no change to the delivery; a queued one
+        ends `failed`, one in flight `uncertain`. Each end has its reason, so the sender hears of it and a
+        task assignment settles. Measuring from the delivery too gives a new message to a long-idle session
+        the whole window to be claimed. A service request the session read and never answered ends at its
+        deadline (`expire_requests`), which an extension moves, not by how long ago it was read. Returns
+        how many it closed."""
+        window = self._delivery_gone_seconds
+        marks = ", ".join("?" * (1 + len(INFLIGHT)))
+        joined = "FROM deliveries d"
+        past = f"WHERE d.state IN ({marks}) AND d.updated_at <= ?"
+        with self._read() as db:
+            cutoff = self._now() - window
+            if (
+                db.execute(f"SELECT 1 {joined} {past} LIMIT 1", ("queued", *INFLIGHT, cutoff)).fetchone()
+                is None
+            ):
+                return 0
+        closed = 0
+        hours = round(window / 3600)
+        broker = Actor.binding(BROKER_BINDING_ID)
+        with self._write() as db:
+            now = self._now()
             rows = db.execute(
-                "SELECT id, state FROM deliveries WHERE binding_id = ? AND state IN"
-                " ('queued', 'dispatching', 'accepted')",
-                (binding_id,),
+                "SELECT d.id AS gone_delivery, d.state AS gone_state, d.message_id AS gone_message,"
+                f" b.* {joined}"
+                f" JOIN session_bindings b ON b.id = d.binding_id {past} ORDER BY d.seq",
+                ("queued", *INFLIGHT, now - window),
             ).fetchall()
             for row in rows:
-                to_state: DeliveryState = "cancelled" if row["state"] == "queued" else "uncertain"
-                self._set_state(db, row["id"], to_state, None, actor, reason="the owner retired the session")
-            db.execute("UPDATE session_bindings SET active = 0 WHERE id = ?", (binding_id,))
-            return self._binding(db, binding_id)
+                binding = self._binding_row(row)
+                if now - binding.last_contact < window:
+                    continue
+                if binding.active and self.binding_state(db, binding, now) == "live":
+                    continue
+                seen = utc_iso(binding.last_contact)
+                reason = f"the session has not been seen for {hours} hours (last seen {seen})"
+                to_state: DeliveryState = "failed" if row["gone_state"] == "queued" else "uncertain"
+                self._set_state(db, row["gone_delivery"], to_state, None, broker, reason=reason)
+                if to_state == "failed":
+                    message_id = row["gone_message"]
+                    notice = self.notice_of(db, message_id)
+                    self.record_notice_refusal(db, message_id, notice, binding, reason)
+                closed += 1
+        return closed
+
+    def _retire_binding(self, db: sqlite3.Connection, actor: Actor, binding_id: str) -> None:
+        """Every open delivery to a retired session ends: queued is cancelled, in flight uncertain, and a
+        request it read and never answered failed, since no answer can come now."""
+        rows = db.execute(
+            "SELECT d.id, d.state FROM deliveries d JOIN messages m ON m.id = d.message_id"
+            " WHERE d.binding_id = ?"
+            f" AND (d.state IN ('queued', 'dispatching', 'accepted') OR {UNANSWERED_READ})",
+            (binding_id,),
+        ).fetchall()
+        ends: dict[str, DeliveryState] = {"queued": "cancelled", "consumed": "failed"}
+        for row in rows:
+            to_state = ends.get(row["state"], "uncertain")
+            self._set_state(db, row["id"], to_state, None, actor, reason=OWNER_RETIRED)
+        db.execute("UPDATE session_bindings SET active = 0 WHERE id = ?", (binding_id,))
 
     def get_binding(self, binding_id: str) -> Binding:
         with self._read() as db:
@@ -1223,6 +2200,10 @@ class Store:
         row = db.execute("SELECT * FROM session_bindings WHERE id = ?", (binding_id,)).fetchone()
         if row is None:
             raise NotFound(f"binding {binding_id}")
+        return self._binding_row(row)
+
+    @staticmethod
+    def _binding_row(row: sqlite3.Row) -> Binding:
         return Binding(
             id=row["id"],
             provider=row["provider"],
@@ -1234,6 +2215,7 @@ class Store:
             lease_generation=row["lease_generation"],
             active=bool(row["active"]),
             heartbeat_at=row["heartbeat_at"],
+            created_at=row["created_at"],
             expiries=row["expiries"],
             held_at=row["held_at"],
             adapter=json.loads(row["adapter"]) if row["adapter"] else None,
@@ -1242,6 +2224,17 @@ class Store:
             turn_state_at=row["turn_state_at"],
             turn_seq=row["turn_seq"],
         )
+
+    def set_notice(self, binding_id: str, lease_generation: int, pending: bool) -> None:
+        """What an adapter says of its one wake line: unread and queued in its session (`pending`), or not.
+        The time kept is when the broker first heard of it; a repeat changes nothing."""
+        with self._write() as db:
+            self._require_lease(db, binding_id, lease_generation)
+            db.execute(
+                "UPDATE session_bindings SET notice_at = CASE WHEN ? THEN COALESCE(notice_at, ?) END"
+                " WHERE id = ?",
+                (pending, self._now(), binding_id),
+            )
 
     def set_turn_state(self, binding_id: str, state: str, waiting_for: str | None) -> Binding:
         """The broker's own write of a turn state, with no reading order to keep."""
@@ -1270,9 +2263,11 @@ class Store:
 
         A reading with `seq` applies only under the lease it was sent from and only when newer than the one
         applied before, so a late reading cannot replace a newer one or outlive a registration. `waiting_for`
-        is a kind of wait, kept only for `waiting`; a reading that changes nothing writes nothing. A binding
-        leaving busy or waiting wakes its adapter's claim when the head of its queue is a queue-mode message
-        held for that turn."""
+        is a kind of wait, kept only for `waiting`; a reading that changes nothing writes nothing. A busy or
+        waiting reading marks a request's turn (`turn_request`) as seen running, and an idle reading ends one
+        seen running; an idle before then (the session not yet woken), `unknown` and a registration keep it. A
+        binding leaving busy or waiting wakes its adapter's claim when the head of its queue is a queue-mode
+        message held for that turn."""
         self.check_turn(state, waiting_for)
         before = self._binding(db, binding_id)
         if seq is not None:
@@ -1286,21 +2281,54 @@ class Store:
                 " WHERE id = ?",
                 (state, kept, self._now(), binding_id),
             )
-        if before.turn_state in HOLDS_QUEUE and state not in HOLDS_QUEUE:
-            head = self._next_queued(db, binding_id)
-            if head is not None and head["mode"] == "queue":
-                self._append(
-                    db,
-                    head["conversation_id"],
-                    "delivery.released",
-                    Actor.binding(BROKER_BINDING_ID),
-                    head["message_id"],
-                    {"delivery_id": head["id"], "binding_id": binding_id, "turn_state": state},
-                )
+        holding, held = state in HOLDS_QUEUE, before.turn_state in HOLDS_QUEUE
+        if holding:
+            db.execute(
+                "UPDATE session_bindings SET turn_request_began_at = COALESCE(turn_request_began_at, ?)"
+                " WHERE id = ? AND turn_request IS NOT NULL",
+                (self._now(), binding_id),
+            )
+        elif state == "idle":
+            db.execute(
+                "UPDATE session_bindings SET turn_request = NULL, turn_request_began_at = NULL"
+                " WHERE id = ? AND turn_request_began_at IS NOT NULL",
+                (binding_id,),
+            )
+        if held and not holding:
+            self._announce_release(db, binding_id, {"turn_state": state})
         return self._binding(db, binding_id), True
 
+    def _turn_released(self, db: sqlite3.Connection, binding: Binding, now: float) -> bool:
+        """Whether the session's busy or waiting turn no longer holds its queue: it is a request's turn
+        (`turn_request`) and that request's deadline has passed, the one its record shows
+        (`_request_deadline`). The deadline allows one longest turn for the request, so a turn still running
+        then has outlived anything it could answer; however the request ended, its turn holds the queue no
+        later than that. An answer does not release it sooner, so the next request never goes into the turn
+        still finishing it."""
+        if binding.turn_state not in HOLDS_QUEUE:
+            return False
+        row = db.execute("SELECT turn_request FROM session_bindings WHERE id = ?", (binding.id,)).fetchone()
+        if row is None or row["turn_request"] is None:
+            return False
+        return now >= self._request_deadline(db, row["turn_request"]).at
+
+    def _announce_release(self, db: sqlite3.Connection, binding_id: str, why: dict[str, str]) -> None:
+        """The session's turn no longer holds its queue: wake its adapter's claim when the head of the queue
+        is a queue-mode message, or a request, held for that turn."""
+        head = self._next_queued(db, binding_id)
+        if head is not None and (head["mode"] == "queue" or head["request"]):
+            self._append(
+                db,
+                head["conversation_id"],
+                "delivery.released",
+                Actor.binding(BROKER_BINDING_ID),
+                head["message_id"],
+                {"delivery_id": head["id"], "binding_id": binding_id, **why},
+            )
+
     def _resume(self, db: sqlite3.Connection, binding_id: str, why: str) -> None:
-        """The session showed it reads: its expiry count restarts and a hold ends."""
+        """The session showed it reads: its expiry count restarts and the ladder's hold ends. It is announced
+        as resumed only when no runtime hold remains either."""
         row = db.execute(
             "SELECT expiries, held_at FROM session_bindings WHERE id = ?", (binding_id,)
         ).fetchone()
@@ -1308,7 +2336,8 @@ class Store:
             return
         db.execute("UPDATE session_bindings SET expiries = 0, held_at = NULL WHERE id = ?", (binding_id,))
         notices = self._notices_conversation(db)
-        if row["held_at"] is not None and notices is not None:
+        free = runtime_hold(db, self._binding(db, binding_id)) is None
+        if row["held_at"] is not None and free and notices is not None:
             self._append(
                 db,
                 notices,
@@ -1433,6 +2462,7 @@ class Store:
                 "SELECT binding_id, state, COUNT(*) AS n FROM deliveries GROUP BY binding_id, state"
             ):
                 by_state.setdefault(row["binding_id"], {})[row["state"]] = row["n"]
+            now = self._now()
             sessions = [
                 {
                     "id": row["id"],
@@ -1440,6 +2470,7 @@ class Store:
                     "title": row["title"],
                     "workspace": row["workspace"],
                     "active": bool(row["active"]),
+                    "idle": self.binding_state(db, self._binding_row(row), now) == "idle",
                     "heartbeat_at": row["heartbeat_at"],
                     "created_at": row["created_at"],
                     "expiries": row["expiries"],
@@ -1452,7 +2483,11 @@ class Store:
             ]
             members: dict[str, list[str]] = {}
             for row in db.execute("SELECT conversation_id, member_kind, member_id FROM conversation_members"):
-                kind = "user" if row["member_kind"] == "user" else providers.get(row["member_id"], "unknown")
+                kind = (
+                    row["member_kind"]
+                    if row["member_kind"] != "binding"
+                    else providers.get(row["member_id"], "unknown")
+                )
                 members.setdefault(row["conversation_id"], []).append(kind)
             conversations = [
                 {
@@ -1483,8 +2518,8 @@ class Store:
                 {
                     "at": row["created_at"],
                     "conversation_id": row["conversation_id"],
-                    "sender": "user"
-                    if row["actor_kind"] == "user"
+                    "sender": row["actor_kind"]
+                    if row["actor_kind"] != "binding"
                     else providers.get(row["actor_id"], "unknown"),
                     "depth": row["depth"],
                 }
@@ -1592,8 +2627,15 @@ class Store:
         with self._write() as db:
             return self._open_direct(db, owner, binding_id)
 
+    def _owner_direct_problem(self, owner: str, binding: Binding) -> str | None:
+        if owner == self.owner and binding.proxy_only:
+            return f"{binding.title!r} is a proxy endpoint. Send it a group post or a service request."
+        return None
+
     def _open_direct(self, db: sqlite3.Connection, owner: str, binding_id: str) -> Conversation:
         binding = self._binding(db, binding_id)
+        if problem := self._owner_direct_problem(owner, binding):
+            raise Forbidden(problem)
         if not binding.active:
             raise Invalid(f"binding {binding_id} is not active")
         row = db.execute(
@@ -1611,18 +2653,409 @@ class Store:
         db.executemany(
             "INSERT INTO conversation_members VALUES (?, ?, ?, ?)",
             [
-                (conversation_id, "user", owner, "owner"),
+                (conversation_id, self._owner_actor(owner).kind, owner, "owner"),
                 (conversation_id, "binding", binding_id, "session"),
             ],
         )
         return self._conversation(db, conversation_id)
 
+    # Service requests
+
+    def owner_of(self, conversation: Conversation) -> Actor:
+        """The actor that owns a conversation: the broker's owner, or the service whose conversation it is."""
+        return self._owner_actor(conversation.owner)
+
+    def _owner_actor(self, owner: str) -> Actor:
+        return Actor.user(owner) if owner == self.owner else Actor.service(owner)
+
+    def service_owned(self, conversation: Conversation) -> bool:
+        """A service's direct conversation with one session: its owner is a service, not the broker's owner.
+        It holds the service's requests and the session's answers."""
+        return conversation.kind == "direct" and conversation.owner != self.owner
+
+    def post_request(
+        self, sender: str, to: str, client_message_id: str, text: str
+    ) -> tuple[dict[str, Any], bool]:
+        """One request from a named service to the session `to` names (its id or title), in the service's
+        direct conversation with it: one queued delivery, one wake. A request is identified by (service,
+        client_message_id): a repeat is looked up by that first and answers with the original, wherever `to`
+        points now, and wakes nobody. Returns (the request's record, created)."""
+        with self._write() as db:
+            existing = db.execute(
+                "SELECT * FROM messages"
+                " WHERE actor_kind = 'service' AND actor_id = ? AND client_message_id = ?",
+                (sender, client_message_id),
+            ).fetchone()
+            if existing is not None:
+                conversation = self._conversation(db, existing["conversation_id"])
+                if not self.service_owned(conversation):
+                    raise Conflict(f"client_message_id {client_message_id} was used for a notice")
+                if existing["text"] != text:
+                    raise Conflict(f"client_message_id {client_message_id} was used for different content")
+                return self._request_record(db, self._message_row(existing)), False
+            binding = self._addressed(db, sender, to)
+            conversation = self._open_direct(db, sender, binding.id)
+            if conversation.paused:
+                raise Stopped(
+                    f"{self.owner_name} stopped {sender}'s requests to {binding.title!r}; none is taken until"
+                    f" {self.owner_name} resumes them"
+                )
+            self._check_request_rate(db, sender, conversation, binding)
+            # A turn of its own (may_claim): stored in queue mode, so an adapter that reads the mode never
+            # steers it into a running turn either. Every adapter that takes requests declares queue.
+            result = self._post(
+                db,
+                Actor.service(sender),
+                conversation.id,
+                client_message_id,
+                text,
+                None,
+                None,
+                mode="queue" if "queue" in binding.send_modes else "auto",
+            )
+            return self._request_record(db, result.message), True
+
+    def request(self, sender: str, client_message_id: str) -> dict[str, Any]:
+        """A service's request by its key: its state, where it went and the session's answer."""
+        with self._read() as db:
+            row = db.execute(
+                "SELECT m.* FROM messages m JOIN conversations c ON c.id = m.conversation_id"
+                f" WHERE {IS_REQUEST} AND m.actor_id = ? AND m.client_message_id = ?"
+                " AND c.kind = 'direct'",
+                (sender, client_message_id),
+            ).fetchone()
+            if row is None:
+                raise NotFound(f"{sender} has no request {client_message_id}")
+            return self._request_record(db, self._message_row(row))
+
+    def _request_record(self, db: sqlite3.Connection, message: Message) -> dict[str, Any]:
+        [delivery] = self._deliveries_for(db, message.id)
+        answer = db.execute(
+            "SELECT id, text, created_at FROM messages WHERE parent_id = ? AND actor_kind = 'binding'",
+            (message.id,),
+        ).fetchone()
+        answer_by = db.execute("SELECT answer_by FROM deliveries WHERE id = ?", (delivery.id,)).fetchone()[
+            "answer_by"
+        ]
+        # The deadline that holds, which the ladder can bring forward; `expired` is the answer deadline's.
+        shown_by = None if answer_by is None else self._request_deadline(db, delivery.id).at
+        return {
+            "client_message_id": message.client_message_id,
+            "conversation_id": message.conversation_id,
+            "message_id": message.id,
+            "kind": "direct",
+            "binding_id": delivery.binding_id,
+            "state": request_state(delivery.state, delivery.reason, answer_by, self._now()),
+            "answer_by": utc_iso(shown_by) if shown_by is not None else None,
+            "delivery": {"id": delivery.id, "state": delivery.state, "reason": delivery.reason},
+            "answer": None
+            if answer is None
+            else {
+                "message_id": answer["id"],
+                "text": answer["text"],
+                "sent_at": utc_iso(answer["created_at"]),
+            },
+        }
+
+    def _addressed(self, db: sqlite3.Connection, sender: str, to: str) -> Binding:
+        """The one active session a request names, by id in either form or by title as typed."""
+        sessions = [b for b in self._active_bindings(db) if b.provider in ADAPTER_PROVIDERS]
+        found = match_sessions(sessions, to)
+        listed = f"GET /api/service/{sender}/sessions lists the sessions"
+        if not found:
+            raise NoRecipient(
+                f"no active session is named {to!r}, so this request would reach nobody; {listed}"
+            )
+        if len(found) > 1:
+            raise NoRecipient(f"{to!r} names {len(found)} active sessions; address one by its id ({listed})")
+        return found[0]
+
+    def _check_request_rate(
+        self, db: sqlite3.Connection, sender: str, conversation: Conversation, binding: Binding
+    ) -> None:
+        """A request is one wake (the ladder asks no re-wake for it), so a service may wake one session at
+        most REQUEST_WAKES times in any REQUEST_WINDOW seconds, counted from the requests stored, whatever
+        became of them."""
+        since = self._now() - REQUEST_WINDOW
+        count, oldest = db.execute(
+            "SELECT COUNT(*), MIN(m.created_at) FROM messages m"
+            f" WHERE m.conversation_id = ? AND {IS_REQUEST} AND m.actor_id = ? AND m.created_at > ?",
+            (conversation.id, sender, since),
+        ).fetchone()
+        if count >= REQUEST_WAKES:
+            retry_after = max(1, math.ceil(oldest - since))
+            raise TooManyRequests(
+                f"{sender} has sent {count} requests to {binding.title!r} in the last"
+                f" {REQUEST_WINDOW // 60} minutes; the limit is {REQUEST_WAKES}",
+                retry_after,
+            )
+
+    def _open_requests(self, db: sqlite3.Connection, conversation_id: str, binding_id: str) -> list[str]:
+        """The requests in a service's conversation that were handed to this session and not answered,
+        cancelled, failed or past their deadline: the ones it can answer now. Oldest first."""
+        marks = ", ".join("?" * len(ANSWERABLE))
+        return [
+            str(row["id"])
+            for row in db.execute(
+                "SELECT m.id FROM messages m JOIN deliveries d ON d.message_id = m.id"
+                f" WHERE m.conversation_id = ? AND {IS_REQUEST} AND d.binding_id = ?"
+                f" AND d.state IN ({marks}) AND (d.answer_by IS NULL OR d.answer_by > ?) ORDER BY d.seq",
+                (conversation_id, binding_id, *ANSWERABLE, self._now()),
+            ).fetchall()
+        ]
+
+    def _take_answer(
+        self, db: sqlite3.Connection, conversation: Conversation, actor: Actor, parent_id: str | None
+    ) -> str:
+        """The request a session's post in a service's conversation answers: the one its reply_to names, which
+        must be handed to it and still open, or without reply_to the only open one. Two open is refused with
+        their ids, none with the reason. Returns the request's id."""
+        if conversation.paused:
+            raise Stopped(
+                f"{self.owner_name} stopped {conversation.owner}'s requests here; nothing is answered"
+            )
+        open_ids = self._open_requests(db, conversation.id, actor.id)
+        if parent_id is not None:
+            if parent_id in open_ids:
+                return parent_id
+            row = db.execute(
+                "SELECT d.state, d.reason, d.answer_by FROM messages m"
+                " JOIN deliveries d ON d.message_id = m.id"
+                f" WHERE m.id = ? AND m.conversation_id = ? AND {IS_REQUEST} AND d.binding_id = ?",
+                (parent_id, conversation.id, actor.id),
+            ).fetchone()
+            if row is None:
+                raise Invalid(
+                    f"{reply_id(parent_id)} is not a request from {conversation.owner} to this session"
+                )
+            raise Invalid(self._no_answer(parent_id, row))
+        if len(open_ids) == 1:
+            return open_ids[0]
+        if open_ids:
+            raise Invalid(
+                f"{len(open_ids)} requests from {conversation.owner} are open here: answer each with reply_to"
+                f" its id ({', '.join(reply_id(i) for i in open_ids)})"
+            )
+        marks = ", ".join("?" * len(ANSWERABLE))
+        overdue = db.execute(
+            "SELECT m.id, d.state, d.reason, d.answer_by FROM messages m JOIN deliveries d"
+            f" ON d.message_id = m.id WHERE m.conversation_id = ? AND {IS_REQUEST} AND d.binding_id = ?"
+            f" AND d.state IN ({marks}) ORDER BY d.seq LIMIT 1",
+            (conversation.id, actor.id, *ANSWERABLE),
+        ).fetchone()
+        if overdue is not None:
+            # Handed to it and not open: past its deadline, though no sweep has ended it yet.
+            raise Invalid(self._no_answer(overdue["id"], overdue))
+        raise NoRecipient(
+            f"{conversation.owner} has no open request handed to this session here, so this message would"
+            " reach nobody: a post in this conversation answers one of its requests."
+            f" {self._where_owner(db, actor)}"
+        )
+
+    def _no_answer(self, request_id: str, row: sqlite3.Row) -> str:
+        """Why a request takes no answer, by the state its record reads."""
+        shown = request_state(row["state"], row["reason"], row["answer_by"], self._now())
+        why = f"request {reply_id(request_id)} is {shown}, so it takes no answer"
+        if shown == "expired":
+            return f"{why} (its deadline was {utc_iso(row['answer_by'])})"
+        return why + (" (the first answer stands)" if row["state"] == "responded" else "")
+
+    @staticmethod
+    def _take_proxy_group_answer(
+        db: sqlite3.Connection, conversation: Conversation, actor: Actor, parent_id: str
+    ) -> str:
+        row = db.execute(
+            "SELECT d.state FROM messages m JOIN deliveries d ON d.message_id = m.id"
+            " WHERE m.id = ? AND m.conversation_id = ? AND d.binding_id = ?",
+            (parent_id, conversation.id, actor.id),
+        ).fetchone()
+        if row is None or row["state"] != "accepted":
+            raise Invalid("the parent has no open delivery accepted by this proxy endpoint")
+        return parent_id
+
+    def _answered(self, db: sqlite3.Connection, request_id: str, binding_id: str) -> None:
+        """Store the delivery outcome in the same transaction as its answer."""
+        row = db.execute(
+            "SELECT id, state FROM deliveries WHERE message_id = ? AND binding_id = ?",
+            (request_id, binding_id),
+        ).fetchone()
+        assert row is not None and row["state"] in ANSWERABLE, "an answer is taken only for an open request"
+        self._set_state(db, row["id"], "responded", None, Actor.binding(binding_id))
+        if row["state"] not in READ_STATES:
+            self._resume(db, binding_id, "the session read a message")
+
+    def stop_requests(self, actor: Actor, conversation_id: str, stopped: bool) -> Conversation:
+        """The owner stops a service's requests to a session, or resumes them. While stopped, a new request
+        is refused and nothing is answered; stopping ends what is queued (cancelled) and in flight (failed),
+        with the reason."""
+        if actor != Actor.user(self.owner):
+            raise Forbidden("only the owner stops a service's requests")
+        with self._write() as db:
+            conversation = self._conversation(db, conversation_id)
+            if not self.service_owned(conversation):
+                raise Invalid("only a service's conversation is stopped this way")
+            db.execute("UPDATE conversations SET paused = ? WHERE id = ?", (int(stopped), conversation_id))
+            self._append(
+                db,
+                conversation_id,
+                "requests.stopped" if stopped else "requests.resumed",
+                actor,
+                None,
+                {},
+            )
+            if stopped:
+                reason = f"{self.owner_name} stopped {conversation.owner}'s requests"
+                for row in db.execute(
+                    "SELECT d.id, d.state FROM deliveries d JOIN messages m ON m.id = d.message_id"
+                    " WHERE m.conversation_id = ?"
+                    " AND d.state IN ('queued', 'dispatching', 'accepted', 'consumed')"
+                    " ORDER BY d.seq",
+                    (conversation_id,),
+                ).fetchall():
+                    end: DeliveryState = "cancelled" if row["state"] == "queued" else "failed"
+                    self._set_state(db, row["id"], end, None, actor, reason=reason)
+            return self._conversation(db, conversation_id)
+
+    # Notices
+
+    def post_notice(
+        self, sender: str, binding_id: str, client_message_id: str, text: str
+    ) -> tuple[Conversation, PostResult]:
+        """One status notice from a named sender into its notices conversation with a session, created once.
+        It makes no delivery: the session is never woken by it, and reads it with `read_notices`."""
+        with self._write() as db:
+            conversation = self._notices_with(db, sender, binding_id)
+            result = self._post(
+                db, Actor.service(sender), conversation.id, client_message_id, text, None, None
+            )
+            return conversation, result
+
+    def _notices_with(self, db: sqlite3.Connection, sender: str, binding_id: str) -> Conversation:
+        binding = self._binding(db, binding_id)
+        if not binding.active:
+            raise Invalid(f"binding {binding_id} is not active")
+        row = db.execute(
+            "SELECT id FROM conversations WHERE kind = 'notices' AND owner = ? AND dm_binding_id = ?",
+            (sender, binding_id),
+        ).fetchone()
+        if row:
+            return self._conversation(db, row["id"])
+        conversation_id = _new_id()
+        db.execute(
+            "INSERT INTO conversations (id, kind, title, owner, mode, dm_binding_id, created_at)"
+            " VALUES (?, 'notices', ?, ?, 'user_directed', ?, ?)",
+            (conversation_id, f"Notices from {sender}", sender, binding_id, self._now()),
+        )
+        db.executemany(
+            "INSERT INTO conversation_members VALUES (?, ?, ?, ?)",
+            [
+                (conversation_id, "service", sender, "owner"),
+                (conversation_id, "binding", binding_id, "session"),
+            ],
+        )
+        return self._conversation(db, conversation_id)
+
+    # One notices conversation's accepted messages from its sender; parameters (conversation, sender, ...).
+    _NOTICE_STATS = (
+        "SELECT COUNT(*), MAX(e.created_at)"
+        " FROM events e JOIN messages m ON m.id = e.message_id"
+        " WHERE e.conversation_id = ? AND e.type = 'message.accepted'"
+        " AND m.actor_kind = 'service' AND m.actor_id = ?"
+    )
+    _NOTICE_UNREAD = (
+        "SELECT COUNT(*)"
+        " FROM events e JOIN messages m ON m.id = e.message_id"
+        " WHERE e.conversation_id = ? AND e.type = 'message.accepted'"
+        " AND m.actor_kind = 'service' AND m.actor_id = ? AND e.seq > ?"
+    )
+    _NOTICE_PAGE = (
+        "SELECT e.seq, e.message_id, e.created_at, m.text"
+        " FROM events e JOIN messages m ON m.id = e.message_id"
+        " WHERE e.conversation_id = ? AND e.type = 'message.accepted'"
+        " AND m.actor_kind = 'service' AND m.actor_id = ? AND e.seq > ?"
+        " ORDER BY e.seq LIMIT ?"
+    )
+
+    def notice_senders(self, binding_id: str) -> list[dict[str, Any]]:
+        """Each sender with a notices conversation for this session: how many notices it holds, how many
+        are unread, and when the newest came. Newest first."""
+        with self._read() as db:
+            rows = db.execute(
+                "SELECT id, owner, read_seq FROM conversations WHERE kind = 'notices' AND dm_binding_id = ?",
+                (binding_id,),
+            ).fetchall()
+            out = []
+            for row in rows:
+                total, latest = db.execute(self._NOTICE_STATS, (row["id"], row["owner"])).fetchone()
+                unread = db.execute(
+                    self._NOTICE_UNREAD,
+                    (row["id"], row["owner"], row["read_seq"]),
+                ).fetchone()[0]
+                out.append(
+                    {
+                        "sender": row["owner"],
+                        "conversation_id": row["id"],
+                        "notices": int(total),
+                        "unread": int(unread),
+                        "latest_at": None if latest is None else utc_iso(latest),
+                        "_latest": latest or 0.0,
+                    }
+                )
+        out.sort(key=lambda s: (-float(s.pop("_latest")), s["sender"]))
+        return out
+
+    def read_notices(
+        self, binding_id: str, sender: str, after: int | None = None, limit: int = 50
+    ) -> dict[str, Any]:
+        """A sender's notices to this session after `after` (by default after what it has read), oldest
+        first, at most `limit`. What is returned counts as read: the read mark only moves forward."""
+        if not 1 <= limit <= NOTICES_LIMIT:
+            raise Invalid(f"limit is 1 to {NOTICES_LIMIT}")
+        with self._write() as db:
+            row = db.execute(
+                "SELECT id, read_seq FROM conversations"
+                " WHERE kind = 'notices' AND owner = ? AND dm_binding_id = ?",
+                (sender, binding_id),
+            ).fetchone()
+            if row is None:
+                raise NotFound(f"no notices from {sender} for this session")
+            start = int(row["read_seq"]) if after is None else max(after, 0)
+            found = db.execute(
+                self._NOTICE_PAGE,
+                (row["id"], sender, start, limit + 1),
+            ).fetchall()
+            page, more = found[:limit], len(found) > limit
+            if page:
+                db.execute(
+                    "UPDATE conversations SET read_seq = MAX(read_seq, ?) WHERE id = ?",
+                    (page[-1]["seq"], row["id"]),
+                )
+            read_to = db.execute("SELECT read_seq FROM conversations WHERE id = ?", (row["id"],)).fetchone()[
+                0
+            ]
+            unread = db.execute(self._NOTICE_UNREAD, (row["id"], sender, read_to)).fetchone()[0]
+            return {
+                "sender": sender,
+                "conversation_id": row["id"],
+                "notices": [
+                    {
+                        "id": n["message_id"],
+                        "seq": n["seq"],
+                        "text": n["text"],
+                        "sent_at": utc_iso(n["created_at"]),
+                    }
+                    for n in page
+                ],
+                "next_after": page[-1]["seq"] if more else None,
+                "unread": int(unread),
+            }
+
     def add_member(self, actor: Actor, conversation_id: str, binding_id: str) -> None:
         with self._write() as db:
             conversation = self._conversation(db, conversation_id)
-            if conversation.kind == "direct":
-                raise Forbidden("direct conversation membership is fixed")
-            if actor != Actor.user(conversation.owner):
+            if conversation.kind != "group":
+                raise Forbidden(f"{conversation.kind} conversation membership is fixed")
+            if actor != self.owner_of(conversation):
                 raise Forbidden("only the owner adds members")
             if conversation.archived:
                 raise Forbidden(REMOVED)
@@ -1636,7 +3069,7 @@ class Store:
     def set_paused(self, actor: Actor, conversation_id: str, paused: bool) -> Conversation:
         with self._write() as db:
             conversation = self._conversation(db, conversation_id)
-            if actor != Actor.user(conversation.owner):
+            if actor != self.owner_of(conversation):
                 raise Forbidden("only the owner pauses a conversation")
             db.execute("UPDATE conversations SET paused = ? WHERE id = ?", (int(paused), conversation_id))
             self._append(
@@ -1655,7 +3088,7 @@ class Store:
         group takes no post from the owner, and a member session's post reopens it."""
         with self._write() as db:
             conversation = self._conversation(db, conversation_id)
-            if actor != Actor.user(conversation.owner):
+            if actor != self.owner_of(conversation):
                 raise Forbidden("only the owner removes a group")
             if conversation.kind != "group":
                 raise Invalid("only a group can be removed")
@@ -1768,12 +3201,15 @@ class Store:
         )
 
     def conversations_for(self, reader: Actor) -> list[Conversation]:
+        """The conversations a reader is in; for the broker's owner, every service's direct one as well."""
+        owner = reader == Actor.user(self.owner)
         with self._read() as db:
             rows = db.execute(
-                "SELECT c.id FROM conversations c JOIN conversation_members m ON m.conversation_id = c.id"
-                " WHERE m.member_kind = ? AND m.member_id = ? AND c.archived = 0"
+                "SELECT c.id FROM conversations c WHERE c.archived = 0 AND (EXISTS (SELECT 1"
+                " FROM conversation_members m WHERE m.conversation_id = c.id AND m.member_kind = ?"
+                " AND m.member_id = ?) OR (? AND c.kind = 'direct' AND c.owner != ?))"
                 " ORDER BY c.created_at, c.id",
-                (reader.kind, reader.id),
+                (reader.kind, reader.id, owner, self.owner),
             ).fetchall()
             return [self._conversation(db, row["id"]) for row in rows]
 
@@ -1792,9 +3228,10 @@ class Store:
         with self._read() as db:
             self._require_member(db, reader, conversation_id)
             highest = self._highest_adapter_version(db)
+            now = self._now()
             members = []
             for actor in self._members(db, conversation_id):
-                if actor.kind == "user":
+                if actor.kind != "binding":
                     members.append(Member(actor.kind, actor.id, actor.id, None, True))
                     continue
                 binding = self._binding(db, actor.id)
@@ -1807,6 +3244,8 @@ class Store:
                         binding.active,
                         binding.adapter,
                         adapter_behind(binding, highest),
+                        self.binding_state(db, binding, now) == "idle",
+                        binding.send_modes,
                     )
                 )
             return members
@@ -1835,7 +3274,11 @@ class Store:
         return [Actor(row["member_kind"], row["member_id"]) for row in rows]
 
     def _require_member(self, db: sqlite3.Connection, actor: Actor, conversation_id: str) -> None:
-        self._conversation(db, conversation_id)
+        """A member of the conversation; the broker's owner also reads every service's direct conversation,
+        so a service's requests are never out of the owner's sight."""
+        conversation = self._conversation(db, conversation_id)
+        if actor == Actor.user(self.owner) and self.service_owned(conversation):
+            return
         row = db.execute(
             "SELECT 1 FROM conversation_members"
             " WHERE conversation_id = ? AND member_kind = ? AND member_id = ?",
@@ -1882,26 +3325,48 @@ class Store:
         recipients: Sequence[str] | None,
         parent_id: str | None,
         mode: str = "auto",
+        notice: dict[str, Any] | None = None,
     ) -> PostResult:
         self._require_member(db, actor, conversation_id)
         conversation = self._conversation(db, conversation_id)
+        if conversation.kind == "direct" and conversation.dm_binding_id is not None:
+            binding = self._binding(db, conversation.dm_binding_id)
+            if problem := self._owner_direct_problem(conversation.owner, binding):
+                raise Forbidden(problem)
         if conversation.archived:
             if actor.kind != "binding":
                 raise Forbidden(REMOVED)
             conversation = self._reopen(db, conversation, actor)
         if conversation.dm_binding_id == BROKER_BINDING_ID and actor.kind == "user":
             raise Forbidden("the broker's notices take no replies")
+        answers = actor.kind == "binding" and self.service_owned(conversation)
+        if actor == Actor.user(self.owner) and self.service_owned(conversation):
+            raise Forbidden(
+                f"only {conversation.owner} posts in its requests; write to the session in your own direct"
+                " conversation with it"
+            )
         targets = self._resolve_recipients(db, conversation, actor, recipients)
-        sha = _content_sha(conversation_id, text, targets, parent_id)
         existing = db.execute(
             "SELECT * FROM messages WHERE actor_kind = ? AND actor_id = ? AND client_message_id = ?",
             (actor.kind, actor.id, client_message_id),
         ).fetchone()
+        # An answer posted without a parent is stored under the request it answered; a retry names neither.
+        stored_parent = existing["parent_id"] if existing and answers and parent_id is None else parent_id
+        sha = _content_sha(conversation_id, text, targets, stored_parent)
         if existing:
             if existing["content_sha"] != sha or existing["mode"] != mode:
                 raise Conflict(f"client_message_id {client_message_id} was used for different content")
             message = self._message_row(existing)
-            return PostResult(message, self._deliveries_for(db, message.id), created=False)
+            deliveries = self._deliveries_for(db, message.id)
+            return PostResult(message, deliveries, False, _owner_only(conversation, actor, deliveries))
+        answering = self._take_answer(db, conversation, actor, parent_id) if answers else None
+        if actor.kind == "binding" and self._binding(db, actor.id).proxy_only:
+            if parent_id is None or targets:
+                raise Invalid("a proxy endpoint posts only one answer parented to its input")
+            if conversation.kind == "group":
+                answering = self._take_proxy_group_answer(db, conversation, actor, parent_id)
+        if answering is not None:
+            parent_id = answering
         parent: Message | None = None
         if parent_id is not None:
             row = db.execute("SELECT * FROM messages WHERE id = ?", (parent_id,)).fetchone()
@@ -1909,6 +3374,8 @@ class Store:
                 raise Invalid("parent message is not in this conversation")
             parent = self._message_row(row)
         root_id, depth = self._chain(parent)
+        if actor.kind == "binding" and not targets and actor.id != BROKER_BINDING_ID and not answers:
+            self._check_reaches_someone(db, conversation, actor)
         if actor.kind == "binding" and targets:
             self._check_peer_message(db, conversation, actor, targets, parent, root_id, depth, text)
         result = self._insert_message(
@@ -1921,11 +3388,59 @@ class Store:
             parent_id,
             root_id if actor.kind == "binding" else None,
             depth if actor.kind == "binding" else 0,
+            notice=notice,
             mode=mode,
         )
-        if actor.kind == "binding" and targets and conversation.mode == "collaborate":
+        if (
+            actor.kind == "binding"
+            and targets
+            and self._conversation(db, conversation_id).mode == "collaborate"
+        ):
             self._spend_turn(db, conversation_id, actor)
+        if answering is not None:
+            self._answered(db, answering, actor.id)
         return result
+
+    def _where_owner(self, db: sqlite3.Connection, actor: Actor) -> str:
+        """How a session reaches the broker's owner: its direct conversation with the owner, if open."""
+        mine = db.execute(
+            "SELECT id FROM conversations WHERE kind = 'direct' AND owner = ? AND dm_binding_id = ?",
+            (self.owner, actor.id),
+        ).fetchone()
+        where = (
+            f"write in your direct conversation with {self.owner_name}, {reply_id(mine['id'])}"
+            if mine
+            else f"{self.owner_name} has no direct conversation open with this session"
+        )
+        return f"To reach {self.owner_name}: {where}."
+
+    def _check_reaches_someone(
+        self, db: sqlite3.Connection, conversation: Conversation, actor: Actor
+    ) -> None:
+        """A session's post with no recipients reaches the conversation's owner only, through the app. It is
+        refused where nobody reads it: a service's notices (a service's direct conversation takes it as a
+        request's answer instead), and a delegated task's conversation, whose notices tell both sessions that
+        nobody reads it. The refusal names who the session can address there."""
+        others = [
+            self._binding(db, m.id)
+            for m in self._members(db, conversation.id)
+            if m.kind == "binding" and m.id not in (actor.id, BROKER_BINDING_ID)
+        ]
+        here = ", ".join(f"{b.title} ({reply_id(b.id)})" for b in others if b.active) or "none"
+        if conversation.owner != self.owner:
+            raise NoRecipient(
+                f"{conversation.owner} reads nothing in its notices, so this message would reach nobody."
+                f" Sessions you can address here: {here}. {self._where_owner(db, actor)}"
+            )
+        task = db.execute(
+            "SELECT id FROM tasks WHERE conversation_id = ? LIMIT 1", (conversation.id,)
+        ).fetchone()
+        if task is not None:
+            raise NoRecipient(
+                f"nobody reads a task's conversation, so this message without `to` would reach nobody."
+                f" Address a session with to=[its title or id], or use the task tools (bridge_task_report,"
+                f" bridge_task_ask, bridge_task_answer). Sessions you can address here: {here}."
+            )
 
     def _insert_message(
         self,
@@ -1971,7 +3486,14 @@ class Store:
             "text": text,
             "recipients": list(targets),
             "parent_id": parent_id,
-            **self._envelope(db, actor, conversation.owner, targets, now),
+            **self._envelope(
+                db,
+                actor,
+                conversation.owner,
+                targets,
+                now,
+                reader=conversation.dm_binding_id if conversation.kind == "notices" else None,
+            ),
         }
         if notice is not None:
             payload["notice"] = notice
@@ -1979,7 +3501,8 @@ class Store:
         for binding_id in targets:
             self._enqueue(db, message_id, binding_id)
         message = self._message(db, message_id)
-        return PostResult(message, self._deliveries_for(db, message_id), created=True)
+        deliveries = self._deliveries_for(db, message_id)
+        return PostResult(message, deliveries, True, _owner_only(conversation, actor, deliveries))
 
     def _post_broker(
         self,
@@ -2046,13 +3569,22 @@ class Store:
         return {"kind": actor.kind, "id": actor.id, "title": title}
 
     def _envelope(
-        self, db: sqlite3.Connection, actor: Actor, owner: str, recipients: Sequence[str], sent_at: float
+        self,
+        db: sqlite3.Connection,
+        actor: Actor,
+        owner: str,
+        recipients: Sequence[str],
+        sent_at: float,
+        reader: str | None = None,
     ) -> dict[str, Any]:
         """Sender, recipients and the broker's sent time. A message with no recipients reaches the
-        conversation's owner only, through the app, so "to" names the owner."""
+        conversation's owner only, through the app, so "to" names the owner; a notice names the session
+        that reads it (`reader`)."""
         to = [self._party(db, Actor.binding(b)) for b in recipients]
-        if not recipients and actor != Actor.user(owner):
-            to.append(self._party(db, Actor.user(owner)))
+        if reader is not None:
+            to.append(self._party(db, Actor.binding(reader)))
+        elif not recipients and actor != self._owner_actor(owner):
+            to.append(self._party(db, self._owner_actor(owner)))
         return {"from": self._party(db, actor), "to": to, "sent_at": utc_iso(sent_at)}
 
     def envelope(self, message: Message) -> dict[str, Any]:
@@ -2092,7 +3624,7 @@ class Store:
         """(root owner message, agent hops from it) for a message answering `parent`."""
         if parent is None:
             return None, 1
-        if parent.actor.kind == "user":
+        if parent.actor.kind != "binding":
             return parent.id, 1
         return parent.root_id, parent.depth + 1
 
@@ -2107,48 +3639,86 @@ class Store:
         depth: int,
         text: str,
     ) -> None:
-        """A session addressing other sessions: allowed only inside the owner's grant.
+        """A session addressing other sessions. No grant from the owner is needed (Lewis, 2026-11-15).
 
-        consult: one question per session per owner message (depth 1), and one answer to it, to
-        the asker only (depth 2). collaborate: while the collaboration is active, within its turn
-        budget and deadline; a message may not repeat the one it answers.
+        consult: one question per session per owner message (depth 1), and one answer to it, to the
+        asker only (depth 2), spending nothing. collaborate: while the collaboration is active, within its
+        turn budget and deadline; a message may not repeat the one it answers. Any other peer message
+        starts a collaboration itself, at the largest limits, unless the owner stopped the last one and
+        has not written since. A turn or time limit only closes a window and the next peer message opens
+        another (Lewis, 2026-11-30: "Update the duplex broker so it can't kill coordination with turn
+        limits."); the owner's stop and pause are the brakes, and the no-repeat rule catches an echo.
         """
-        if conversation.mode == "consult":
-            if parent is None or root_id is None:
-                raise Forbidden("a consult question answers one of the owner's messages")
-            if depth == 1:
-                if actor.id not in parent.recipients:
-                    raise Forbidden("a consult question answers an owner message sent to this session")
-                asked = db.execute(
-                    "SELECT COUNT(*) FROM messages WHERE root_id = ? AND actor_kind = 'binding'"
-                    " AND actor_id = ? AND depth = 1 AND recipients != '[]'",
-                    (root_id, actor.id),
-                ).fetchone()[0]
-                if asked:
-                    raise Forbidden("one consult question per owner message")
-                return
-            if depth == 2 and parent.actor.kind == "binding" and actor.id in parent.recipients:
-                if targets != (parent.actor.id,):
-                    raise Forbidden("a consult answer goes back to the session that asked")
-                answered = db.execute(
-                    "SELECT COUNT(*) FROM messages WHERE parent_id = ? AND actor_kind = 'binding'"
-                    " AND actor_id = ? AND recipients != '[]'",
-                    (parent.id, actor.id),
-                ).fetchone()[0]
-                if answered:
-                    raise Forbidden("a consult question gets one answer")
-                return
-            raise Forbidden("a consult is one question and one answer")
+        if conversation.mode == "consult" and self._consult_move(db, actor, targets, parent, root_id, depth):
+            return
         if conversation.mode == "collaborate":
             collaboration = self._collaboration(db, conversation.id)
-            if collaboration is None or not collaboration.active:
-                raise Forbidden("no collaboration is running in this conversation")
-            if self._now() >= collaboration.expires_at:
-                raise Forbidden("the collaboration reached its time limit")
-            if parent is not None and parent.text.strip() == text.strip():
-                raise Invalid("a message may not repeat the one it answers")
-            return
-        raise Forbidden("peer delivery needs an active consult or collaborate mode")
+            if collaboration is not None and collaboration.active and self._now() < collaboration.expires_at:
+                if parent is not None and parent.text.strip() == text.strip():
+                    raise Invalid("a message may not repeat the one it answers")
+                return
+            self._stop_collaboration(db, conversation.id, "time limit", self.owner_of(conversation))
+        self._session_collaboration(db, conversation, actor, text)
+
+    def _consult_move(
+        self,
+        db: sqlite3.Connection,
+        actor: Actor,
+        targets: tuple[str, ...],
+        parent: Message | None,
+        root_id: str | None,
+        depth: int,
+    ) -> bool:
+        """Whether a peer message is a consult question or its answer."""
+        if parent is None or root_id is None:
+            return False
+        if depth == 1:
+            if actor.id not in parent.recipients:
+                return False
+            asked = db.execute(
+                "SELECT COUNT(*) FROM messages WHERE root_id = ? AND actor_kind = 'binding'"
+                " AND actor_id = ? AND depth = 1 AND recipients != '[]'",
+                (root_id, actor.id),
+            ).fetchone()[0]
+            return not asked
+        if depth == 2 and parent.actor.kind == "binding" and actor.id in parent.recipients:
+            if targets != (parent.actor.id,):
+                return False
+            answered = db.execute(
+                "SELECT COUNT(*) FROM messages WHERE parent_id = ? AND actor_kind = 'binding'"
+                " AND actor_id = ? AND recipients != '[]'",
+                (parent.id, actor.id),
+            ).fetchone()[0]
+            return not answered
+        return False
+
+    def _session_collaboration(
+        self, db: sqlite3.Connection, conversation: Conversation, actor: Actor, text: str
+    ) -> None:
+        """Start a collaboration for a session's peer message, unless the owner stopped the last one."""
+        stop = db.execute(
+            "SELECT json_extract(payload, '$.reason') AS reason, seq FROM events"
+            " WHERE conversation_id = ? AND type = 'collaboration.stopped' ORDER BY seq DESC LIMIT 1",
+            (conversation.id,),
+        ).fetchone()
+        if stop is not None and stop["reason"] == "stopped by owner":
+            # The event sequence orders the stop and the owner's message; two clock readings can tie.
+            spoke = db.execute(
+                "SELECT 1 FROM events WHERE conversation_id = ? AND type = 'message.accepted'"
+                " AND actor_kind = 'user' AND seq > ? LIMIT 1",
+                (conversation.id, stop["seq"]),
+            ).fetchone()
+            if spoke is None:
+                raise Forbidden(
+                    f"the last collaboration here ended ({stop['reason']}); sessions address each other"
+                    " again after the owner's next message"
+                )
+        title = self._binding(db, actor.id).title
+        first = " ".join(text.strip().splitlines()[0].split()) if text.strip() else ""
+        objective = f"{title}: {first[:SESSION_OBJECTIVE_CHARS]}" if first else f"started by {title}"
+        self._begin_collaboration(
+            db, conversation.id, objective, MAX_COLLABORATION_TURNS, MAX_COLLABORATION_MINUTES, actor
+        )
 
     def _spend_turn(self, db: sqlite3.Connection, conversation_id: str, actor: Actor) -> None:
         db.execute(
@@ -2158,7 +3728,7 @@ class Store:
         collaboration = self._collaboration(db, conversation_id)
         if collaboration is not None and collaboration.turns_used >= collaboration.max_turns:
             conversation = self._conversation(db, conversation_id)
-            self._stop_collaboration(db, conversation_id, "turn limit", Actor.user(conversation.owner))
+            self._stop_collaboration(db, conversation_id, "turn limit", self.owner_of(conversation))
 
     # Modes
 
@@ -2186,29 +3756,41 @@ class Store:
             raise Invalid(f"minutes must be above 0 and at most {MAX_COLLABORATION_MINUTES}")
         with self._write() as db:
             self._owned_group(db, actor, conversation_id)
-            now = self._now()
-            db.execute(
-                "INSERT INTO collaborations (conversation_id, objective, max_turns, turns_used, started_at,"
-                " expires_at, active, stopped_reason) VALUES (?, ?, ?, 0, ?, ?, 1, NULL)"
-                " ON CONFLICT (conversation_id) DO UPDATE SET objective = excluded.objective,"
-                " max_turns = excluded.max_turns, turns_used = 0, started_at = excluded.started_at,"
-                " expires_at = excluded.expires_at, active = 1, stopped_reason = NULL",
-                (conversation_id, objective.strip(), max_turns, now, now + minutes * 60),
+            db.execute("UPDATE conversations SET paused = 0 WHERE id = ?", (conversation_id,))
+            return self._begin_collaboration(
+                db, conversation_id, objective.strip(), max_turns, minutes, actor
             )
-            db.execute(
-                "UPDATE conversations SET mode = 'collaborate', paused = 0 WHERE id = ?", (conversation_id,)
-            )
-            self._append(
-                db,
-                conversation_id,
-                "collaboration.started",
-                actor,
-                None,
-                {"objective": objective.strip(), "max_turns": max_turns, "expires_at": now + minutes * 60},
-            )
-            collaboration = self._collaboration(db, conversation_id)
-            assert collaboration is not None
-            return collaboration
+
+    def _begin_collaboration(
+        self,
+        db: sqlite3.Connection,
+        conversation_id: str,
+        objective: str,
+        max_turns: int,
+        minutes: float,
+        actor: Actor,
+    ) -> Collaboration:
+        now = self._now()
+        db.execute(
+            "INSERT INTO collaborations (conversation_id, objective, max_turns, turns_used, started_at,"
+            " expires_at, active, stopped_reason) VALUES (?, ?, ?, 0, ?, ?, 1, NULL)"
+            " ON CONFLICT (conversation_id) DO UPDATE SET objective = excluded.objective,"
+            " max_turns = excluded.max_turns, turns_used = 0, started_at = excluded.started_at,"
+            " expires_at = excluded.expires_at, active = 1, stopped_reason = NULL",
+            (conversation_id, objective, max_turns, now, now + minutes * 60),
+        )
+        db.execute("UPDATE conversations SET mode = 'collaborate' WHERE id = ?", (conversation_id,))
+        self._append(
+            db,
+            conversation_id,
+            "collaboration.started",
+            actor,
+            None,
+            {"objective": objective, "max_turns": max_turns, "expires_at": now + minutes * 60},
+        )
+        collaboration = self._collaboration(db, conversation_id)
+        assert collaboration is not None
+        return collaboration
 
     def stop_collaboration(self, actor: Actor, conversation_id: str) -> Conversation:
         with self._write() as db:
@@ -2233,7 +3815,9 @@ class Store:
                 (self._now(),),
             ).fetchall()
             for row in rows:
-                self._stop_collaboration(db, row["conversation_id"], "time limit", Actor.user(row["owner"]))
+                self._stop_collaboration(
+                    db, row["conversation_id"], "time limit", self._owner_actor(row["owner"])
+                )
             return len(rows)
 
     def collaboration(self, reader: Actor, conversation_id: str) -> Collaboration | None:
@@ -2243,7 +3827,7 @@ class Store:
 
     def _owned_group(self, db: sqlite3.Connection, actor: Actor, conversation_id: str) -> Conversation:
         conversation = self._conversation(db, conversation_id)
-        if actor != Actor.user(conversation.owner):
+        if actor != self.owner_of(conversation):
             raise Forbidden("only the owner changes a conversation's mode")
         if conversation.kind != "group":
             raise Invalid("modes apply to groups; a direct conversation has one session")
@@ -2296,9 +3880,13 @@ class Store:
         requested: Sequence[str] | None,
     ) -> tuple[str, ...]:
         member_bindings = {m.id for m in self._members(db, conversation.id) if m.kind == "binding"}
+        if conversation.kind == "notices":
+            if requested:
+                raise Invalid("a notices conversation has no recipients: its session reads it on demand")
+            return ()
         if conversation.kind == "direct":
             derived: tuple[str, ...] = (
-                (cast(str, conversation.dm_binding_id),) if actor.kind == "user" else ()
+                (cast(str, conversation.dm_binding_id),) if actor.kind != "binding" else ()
             )
             if requested is not None and tuple(sorted(requested)) != derived:
                 raise Invalid("a direct conversation's recipient is fixed")
@@ -2315,8 +3903,8 @@ class Store:
             return wanted
         if actor.id in wanted:
             raise Invalid("a session cannot address itself")
-        if wanted and (conversation.mode == "user_directed" or conversation.paused):
-            raise Forbidden("peer delivery needs an active consult or collaborate mode")
+        if wanted and conversation.paused:
+            raise Forbidden("the owner paused this group: no session may be addressed")
         return wanted
 
     def recent_messages(
@@ -2471,19 +4059,40 @@ class Store:
         `may_claim` allows its mode; nothing is handed out while the wake ladder holds the session."""
         with self._write() as db:
             binding = self._require_lease(db, binding_id, lease_generation)
-            if binding.held_at is not None:
+            # A request past its deadline ends before the claim looks at the queue, so it is never handed
+            # out and what waited behind it is the head now.
+            now = self._now()
+            self._expire_requests(db, now, binding_id)
+            if binding.held_at is not None or runtime_hold(db, binding) is not None:
                 return None
             row = self._next_queued(db, binding_id)
             if row is None:
                 return None
-            in_flight = {
-                r["state"] for r in db.execute(INFLIGHT_STATES_BY_BINDING, (binding_id, *INFLIGHT)).fetchall()
-            }
-            if not may_claim(row["mode"], in_flight, binding):
+            rows = db.execute(INFLIGHT_STATES_BY_BINDING, (binding_id, *INFLIGHT)).fetchall()
+            in_flight = {r["state"] for r in rows}
+            if not may_claim(
+                row["mode"],
+                in_flight,
+                binding,
+                request=bool(row["request"]),
+                request_in_flight=any(r["request"] for r in rows),
+                turn_released=self._turn_released(db, binding, now),
+            ):
                 # Held, and so are the deliveries behind it: nothing enters flight, so no ladder runs.
                 return None
             delivery = self._set_state(
                 db, row["id"], "dispatching", None, Actor.binding(binding_id), lease_generation
+            )
+            if row["request"]:
+                # Handed to a session in no turn: the turn this starts is the request's until it ends.
+                db.execute(
+                    "UPDATE session_bindings SET turn_request = ?, turn_request_began_at = NULL WHERE id = ?",
+                    (delivery.id, binding_id),
+                )
+            runtime = runtime_of(binding)
+            db.execute(
+                "UPDATE deliveries SET runtime_version = ? WHERE id = ?",
+                (runtime[1] if runtime else None, delivery.id),
             )
             return delivery, self._message(db, delivery.message_id)
 
@@ -2493,8 +4102,8 @@ class Store:
         return cast(
             sqlite3.Row | None,
             db.execute(
-                "SELECT d.id, d.message_id, m.mode, m.conversation_id FROM deliveries d"
-                " JOIN messages m ON m.id = d.message_id"
+                f"SELECT d.id, d.message_id, m.mode, m.conversation_id, {IS_REQUEST} AS request"
+                " FROM deliveries d JOIN messages m ON m.id = d.message_id"
                 " WHERE d.binding_id = ? AND d.state = 'queued' ORDER BY d.seq LIMIT 1",
                 (binding_id,),
             ).fetchone(),
@@ -2518,7 +4127,7 @@ class Store:
         """Conversation-scoped stop: cancel this conversation's queued deliveries only."""
         with self._write() as db:
             conversation = self._conversation(db, conversation_id)
-            if actor != Actor.user(conversation.owner):
+            if actor != self.owner_of(conversation):
                 raise Forbidden("only the owner stops a conversation")
             rows = db.execute(
                 "SELECT d.id FROM deliveries d JOIN messages m ON m.id = d.message_id"
@@ -2545,7 +4154,7 @@ class Store:
             source = self._delivery(db, delivery_id)
             original = self._message(db, source.message_id)
             conversation = self._conversation(db, original.conversation_id)
-            if actor != Actor.user(conversation.owner):
+            if actor != self.owner_of(conversation):
                 raise Forbidden("only the owner redirects a message")
             if original.actor != actor:
                 raise Invalid("only the owner's own messages are redirected")
@@ -2634,12 +4243,22 @@ class Store:
         native_turn_id: str | None,
         reason: str | None = None,
     ) -> Delivery:
-        self._require_lease(db, binding_id, lease_generation)
+        binding = self._require_lease(db, binding_id, lease_generation)
         current = self._delivery(db, delivery_id)
         if current.binding_id != binding_id:
             raise Forbidden("delivery belongs to another session")
         if current.lease_generation != lease_generation:
             raise Conflict("delivery was issued under another lease generation")
+        if to_state == "responded" and binding.proxy_only:
+            if current.state == "responded":
+                return current
+            raise Invalid("a proxy delivery responds only when the broker stores its answer")
+        if to_state == "responded" and is_request(db, current.message_id):
+            # Only the broker answers a request, when the session's answer is stored; an adapter's report that
+            # it responded says only that the request was handed over, so it is kept as read, unanswered.
+            if current.state in ("responded", "consumed"):
+                return current
+            to_state = "consumed"
         if to_state not in TRANSITIONS[current.state]:
             raise Invalid(f"delivery cannot go from {current.state} to {to_state}")
         if to_state in REASON_STATES and not (reason and reason.strip()):
@@ -2715,8 +4334,8 @@ class Store:
     def _told(self, message: Message) -> bool:
         """Whether a message's sender hears about its deliveries: the owner and the sessions. The broker's
         own notices never produce another (no loops), and other users, such as a service, read nothing."""
-        if message.actor.kind == "user":
-            return message.actor.id == self.owner
+        if message.actor.kind != "binding":
+            return message.actor == Actor.user(self.owner)
         return message.actor.id != BROKER_BINDING_ID
 
     def _record_read(self, db: sqlite3.Connection, delivery: Delivery, message: Message) -> None:

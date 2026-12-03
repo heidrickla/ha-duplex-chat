@@ -1,0 +1,1 @@
+{"runtime": "claude", "version": "2.1.321", "source": "the inbox at CLAUDE_CODE_MESSAGING_SOCKET", "constructed": true, "note": "Synthetic: the two lines the adapter writes into a session inbox, an auth line with CLAUDE_CODE_MESSAGING_TOKEN and a user message, with an example token and text."}

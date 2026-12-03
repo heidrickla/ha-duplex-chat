@@ -5,6 +5,9 @@
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
+    if let Some(status) = duplex_adapter::opencode::maybe_supervise_child() {
+        return status;
+    }
     match duplex_adapter::opencode::run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(why) => {

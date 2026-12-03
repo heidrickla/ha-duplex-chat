@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import uuid
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -40,7 +41,7 @@ def schema_13_database(tmp_path: Path) -> Path:
     store.post_message(Actor.user("owner"), direct.id, uuid.uuid4().hex, "kept too")
     store.close()
     monkeypatch.undo()
-    with sqlite3.connect(path) as raw:
+    with closing(sqlite3.connect(path)) as raw, raw:
         assert raw.execute("SELECT version FROM schema_version").fetchone()[0] == 13
         sql = raw.execute("SELECT sql FROM sqlite_master WHERE name = 'session_bindings'").fetchone()[0]
         assert "'opencode'" not in sql
@@ -50,21 +51,22 @@ def schema_13_database(tmp_path: Path) -> Path:
 
 
 def counts(path: Path) -> dict[str, int]:
-    with sqlite3.connect(path) as db:
+    with closing(sqlite3.connect(path)) as db, db:
+        # nosemgrep: formatted-sql-query -- table names are fixed literals
         return {t: db.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0] for t in TABLES}
 
 
-def test_a_schema_13_database_upgrades_to_14_and_keeps_every_row(tmp_path: Path) -> None:
+def test_a_schema_13_database_upgrades_and_keeps_every_row(tmp_path: Path) -> None:
     path = schema_13_database(tmp_path)
     before = counts(path)
-    with sqlite3.connect(path) as db:
+    with closing(sqlite3.connect(path)) as db, db:
         rows_before = db.execute("SELECT * FROM messages ORDER BY id").fetchall()
     store = Store(path, owner="wrong-default")
-    assert store.schema == store_module.SCHEMA_VERSION == 14
+    assert store.schema == store_module.SCHEMA_VERSION == 22
     assert store.owner == "owner"
     store.close()
     assert counts(path) == before
-    with sqlite3.connect(path) as db:
+    with closing(sqlite3.connect(path)) as db, db:
         assert db.execute("SELECT * FROM messages ORDER BY id").fetchall() == rows_before
         assert db.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
         assert db.execute("PRAGMA foreign_key_check").fetchall() == []
@@ -97,6 +99,6 @@ def test_an_opencode_session_registers_on_the_upgraded_database(tmp_path: Path) 
         # An opencode adapter reports a version, so it counts among the adapters compared for "behind".
         assert store_module.adapter_behind(binding, "0.11.0") is False
     store.close()
-    with sqlite3.connect(path) as db:
+    with closing(sqlite3.connect(path)) as db, db:
         row = db.execute("SELECT adapter FROM session_bindings WHERE provider = 'opencode'").fetchone()
     assert json.loads(row[0])["version"] == "0.11.0"

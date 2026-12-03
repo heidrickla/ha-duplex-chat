@@ -100,11 +100,12 @@ def test_job_queue_notice_has_separate_sender_and_narrow_token(store: Store) -> 
         assert listed.json() == [
             {"id": binding, "title": "claude session", "provider": "claude", "active": True}
         ]
-        claimed = client.post("/api/adapter/claim", headers=adapter_headers)
-        assert claimed.status_code == 200
-        message = claimed.json()["message"]
-        assert message["actor"] == {"kind": "user", "id": "job-queue"}
-        assert message["text"].startswith("[job-queue status data] ")
+        # The old route is an alias of notices: the notice wakes nobody and is read on demand.
+        assert first.json()["kind"] == "notices"
+        assert first.json()["deprecated"] == "use POST /api/service/job-queue/notices"
+        assert client.post("/api/adapter/claim", headers=adapter_headers).status_code == 204
+        [notice] = client.get("/api/adapter/notices/job-queue", headers=adapter_headers).json()["notices"]
+        assert notice["text"].startswith("[job-queue status data] ")
 
 
 def test_ingress_mode_trusts_only_the_supervisor_proxy(store: Store) -> None:
@@ -273,7 +274,7 @@ def test_a_send_reports_when_each_recipient_was_last_heard_from(client: TestClie
 
     never_polled = ask()["recipients_seen"]
     assert [(r["binding_id"], r["title"], r["seen_by"]) for r in never_polled] == [
-        (codex, "codex session", "registration")
+        (codex, "codex session", "heartbeat")
     ]
     client.post("/api/adapter/claim", headers=codex_auth)
     polled = ask()
@@ -690,9 +691,10 @@ def test_the_owner_grants_a_consult_and_a_session_uses_it(client: TestClient) ->
             },
         )
 
-    assert ask([codex], None).status_code == 403
     assert ask([codex], root).status_code == 201
-    assert ask([codex], root).status_code == 403
+    assert client.get(f"/api/conversations/{group}").json()["mode"] == "consult"
+    assert ask([codex], root).status_code == 201  # a second question starts a collaboration
+    assert client.get(f"/api/conversations/{group}").json()["mode"] == "collaborate"
     assert client.post("/api/adapter/claim", headers=codex_auth).json()["message"]["depth"] == 1
 
 
@@ -1032,3 +1034,24 @@ def test_an_adapter_report_out_of_bounds_is_refused(client: TestClient) -> None:
     }
     r = client.post("/api/adapter/register", headers={"authorization": f"Bearer {ENROLL}"}, json=body)
     assert r.status_code == 422
+
+
+def test_a_group_post_without_to_says_it_reaches_the_owner_only(client: TestClient) -> None:
+    csrf = paired(client)
+    group, claude, claude_auth, codex, _ = group_of_two(client, csrf)
+
+    def post(recipients: list[str] | None, where: str = group) -> Any:
+        body: dict[str, Any] = {"conversation_id": where, "client_message_id": cid(), "text": "status"}
+        if recipients is not None:
+            body["recipients"] = recipients
+        sent = client.post("/api/adapter/messages", headers=claude_auth, json=body)
+        assert sent.status_code == 201, sent.text
+        return sent.json()
+
+    untargeted = post(None)
+    assert untargeted["recipients_seen"] == []
+    assert untargeted["reaches"].startswith("Only Owner, in the panel: no session received this.")
+    assert "reaches" not in post([codex])
+    # A direct conversation's post goes to its owner by design: nothing to warn about.
+    dm = client.post("/api/direct-conversations", json={"binding_id": claude}, headers=csrf).json()["id"]
+    assert "reaches" not in post(None, dm)

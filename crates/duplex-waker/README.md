@@ -1,6 +1,6 @@
 # duplex-waker
 
-A windowless Windows service that starts a closed Claude session or Codex thread when the duplex broker lists a wake request for it, so a usage-limit resume waiting in the broker reaches a session whose process is gone. It is optional: without it a resume waits until the session is opened again.
+A windowless Windows program, run by the "Duplex Waker" logon task, that starts a closed Claude session or Codex thread when the duplex broker lists a wake request for it, so a usage-limit resume waiting in the broker reaches a session whose process is gone. It is optional: without it a resume waits until the session is opened again.
 
 It holds one credential, its own broker token, and acts only on a request the broker lists. Contract: `GET /api/waker/requests` and `POST /api/waker/requests/{id}/started` (`docs/adapter-contract.md`).
 

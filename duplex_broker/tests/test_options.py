@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 from pathlib import Path
 
@@ -8,9 +9,10 @@ import pytest
 from fastapi.testclient import TestClient
 
 import duplex_broker.store as store_module
-from duplex_broker.__main__ import services_from, settings_from_env
+from duplex_broker.__main__ import origins_from, services_from, settings_from_env
 from duplex_broker.api import Settings, _read_text, create_app
 from duplex_broker.connector import GUIDE, INSTRUCTIONS, TOOLS, Connector
+from duplex_broker.ids import title_problem
 from duplex_broker.model_member import SYSTEM_PROMPT, ModelConfig
 from duplex_broker.store import Store
 
@@ -41,6 +43,54 @@ def test_the_environment_defaults_are_generic_and_actions_are_off(monkeypatch: p
     monkeypatch.setenv("DUPLEX_OWNER_NAME", "")
     again = settings_from_env()
     assert again.model_actions is True and again.owner_name == "Owner" and again.model_no_thinking is True
+
+
+@pytest.mark.parametrize(
+    ("name", "title", "reason"),
+    [
+        ("DUPLEX_MODEL_MEMBER_TITLE", "Assistant ", "begin or end with whitespace"),
+        ("DUPLEX_CONNECTOR_TITLE", "Chat\tGPT", "control character"),
+        ("DUPLEX_CONNECTOR_TITLE", "x" * 201, "at most 200"),
+        ("DUPLEX_MODEL_MEMBER_TITLE", "chatgpt helper", "only the ChatGPT connector may use 'ChatGPT'"),
+    ],
+)
+def test_a_member_title_the_broker_would_refuse_stops_startup_with_its_reason(
+    monkeypatch: pytest.MonkeyPatch, name: str, title: str, reason: str
+) -> None:
+    for other in ("DUPLEX_MODEL_MEMBER_TITLE", "DUPLEX_CONNECTOR_TITLE"):
+        monkeypatch.delenv(other, raising=False)
+    monkeypatch.setenv(name, title)
+    with pytest.raises(SystemExit) as refused:
+        settings_from_env()
+    assert str(refused.value).startswith(f"{name} {title!r}: ") and reason in str(refused.value)
+
+
+def test_the_option_schema_holds_member_titles_to_the_broker_s_title_rule() -> None:
+    config = (Path(__file__).resolve().parents[1] / "config.yaml").read_text(encoding="utf-8")
+    patterns = {
+        m[1]: m[2]
+        for m in re.finditer(r"^  (model_member_title|connector_member_title): match\((.*)\)$", config, re.M)
+    }
+    assert set(patterns) == {"model_member_title", "connector_member_title"}
+    edges = [chr(c) for c in range(0x3100)] + ["\U0001f600", "\ufeff", "\u200b"]
+    corpus = ["", "x" * 200, "x" * 201, "\U0001f600" * 200, "\U0001f600" * 201, "Fixer ", "a\n"]
+    corpus += [f"a{c}b" for c in edges] + [f"{c}b" for c in edges] + [f"a{c}" for c in edges] + edges
+    for pattern in patterns.values():  # Supervisor checks an option with re.match
+        assert [re.match(pattern, t) is not None for t in corpus] == [
+            title_problem(t) is None for t in corpus
+        ]
+
+
+def test_connector_origins_come_from_a_json_list_and_default_to_none(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("DUPLEX_CONNECTOR_ORIGINS", raising=False)
+    assert settings_from_env().connector_origins == frozenset()
+    assert origins_from("") == frozenset() and origins_from("[]") == frozenset()
+    raw = json.dumps(["https://Tool.example/", " ", "http://10.0.0.5:8080"])
+    assert origins_from(raw) == {"https://tool.example", "http://10.0.0.5:8080"}
+    monkeypatch.setenv("DUPLEX_CONNECTOR_ORIGINS", raw)
+    assert settings_from_env().connector_origins == {"https://tool.example", "http://10.0.0.5:8080"}
+    with pytest.raises(SystemExit):
+        origins_from('{"a": 1}')
 
 
 def test_registration_tells_an_adapter_the_owners_name() -> None:
@@ -103,13 +153,12 @@ def test_each_service_has_its_own_token_routes_and_prefix() -> None:
             ).status_code
             == 401
         )
-        sent = client.post("/api/service/ci/notify", json=body, headers={"authorization": "Bearer two"})
+        sent = client.post("/api/service/ci/notices", json=body, headers={"authorization": "Bearer two"})
         assert sent.status_code == 201
-        claimed = client.post(
-            "/api/adapter/claim", headers={"authorization": f"Bearer {registered['token']}"}
-        )
-        assert claimed.json()["message"]["text"] == "[ci status data] ok"
-        assert claimed.json()["message"]["actor"] == {"kind": "user", "id": "ci"}
+        session = {"authorization": f"Bearer {registered['token']}"}
+        assert client.post("/api/adapter/claim", headers=session).status_code == 204
+        [notice] = client.get("/api/adapter/notices/ci", headers=session).json()["notices"]
+        assert notice["text"] == "[ci status data] ok"
         listed = client.get("/api/service/job-queue/sessions", headers={"authorization": "Bearer one"})
         assert [s["title"] for s in listed.json()] == ["worker"]
     store.close()

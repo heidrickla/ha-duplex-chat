@@ -1,14 +1,25 @@
 {
   "built_against": {
     "claude_code": {
-      "version": "2.1.321",
-      "reviewed": "2026-11-11",
-      "notes": "Wakes through the cross-session inbox (CLAUDE_CODE_MESSAGING_SOCKET); turn state from the session record's status and waitingFor, limits from the transcript; 2.1.243 closes an inbox connection that sends no complete line in 30 s; 2.1.288 reports held messages as not delivered."
+      "version": "2.1.332",
+      "reviewed": "2026-11-26",
+      "clauses": {
+        "claude.inbox.accepts": "2.1.332",
+        "claude.record.status": "2.1.332",
+        "claude.transcript.turn_end": "2.1.332",
+        "claude.transcript.limit": "2.1.332"
+      }
     },
     "codex": {
-      "version": "0.167.1",
-      "reviewed": "2026-11-11",
-      "notes": "Wakes with codex queue --resume and the app-server daemon; one writer per thread; turn state and limits from the rollout (task_started, task_complete, turn_aborted, token_count); 0.167.0 and 0.167.1 leave the queue, app-server and rollout events unchanged."
+      "version": "0.172.0",
+      "reviewed": "2026-11-24",
+      "clauses": {
+        "codex.queue.flags": "0.172.0",
+        "codex.queue.stderr": "0.172.0",
+        "codex.queue.drains": "0.172.0",
+        "codex.rollout.turn_events": "0.172.0",
+        "codex.rollout.rate_limits": "0.172.0"
+      }
     }
   }
 }

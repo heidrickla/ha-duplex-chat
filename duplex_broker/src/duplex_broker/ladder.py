@@ -5,6 +5,8 @@ deadline passes, the broker asks the adapter, on its next claim poll, to send it
 up to `rewake_limit` times; the deadline after the last one closes the delivery as `uncertain` and frees
 the session's queue. After `hold_after` such closures in a row the session is held: nothing more is handed
 to it until it reads or registers again, and the owner gets one notice in the broker's direct conversation.
+A Codex adapter wakes by one notice at a time, and says in each claim whether it is outstanding: while it is,
+the ladder asks for no re-wake, because another line would only stack in the thread. The close still runs.
 Counts and deadlines are stored with the delivery, so a broker restart continues a ladder where it was.
 Two counts are kept apart: the re-wakes asked for (at most one waits for the adapter at a time) and the
 ones the adapter reported sending. The close time is fixed when the delivery joins the ladder, so an
@@ -20,6 +22,8 @@ from typing import Any
 from .store import (
     BROKER_BINDING_ID,
     INFLIGHT,
+    IS_REQUEST,
+    REWAKE_CAPABILITY,
     Actor,
     Conflict,
     Delivery,
@@ -27,17 +31,19 @@ from .store import (
     Invalid,
     Message,
     Store,
+    ladder_closes_at,
 )
 
-REWAKE_CAPABILITY = "rewake"
 BROKER = Actor.binding(BROKER_BINDING_ID)
 # States a late read finds: the delivery was closed without the session reading it.
 LATE_STATES = ("uncertain", "failed", "cancelled")
 _MARKS = ", ".join("?" * len(INFLIGHT))
 _DUE = (
-    "SELECT d.id, d.binding_id, d.updated_at, d.wake_due_at, d.close_at, d.rewakes, d.rewake_wanted"
+    "SELECT d.id, d.binding_id, d.updated_at, d.wake_due_at, d.close_at, d.rewakes, d.rewake_wanted,"
+    f" b.notice_at, {IS_REQUEST} AS request"
     " FROM deliveries d"
     " JOIN session_bindings b ON b.id = d.binding_id"
+    " JOIN messages m ON m.id = d.message_id"
     f" WHERE d.state IN ({_MARKS}) AND b.active = 1"
     f" AND json_extract(b.capabilities, '$.{REWAKE_CAPABILITY}') = 'verified'"
     " AND (d.wake_due_at IS NULL OR d.wake_due_at <= ?) ORDER BY d.seq"
@@ -77,14 +83,20 @@ def sweep(store: Store, policy: Policy, owner: str) -> int:
                 "UPDATE deliveries SET wake_due_at = ?, close_at = ? WHERE id = ?",
                 (due, close_at, row["id"]),
             )
-            if now >= close_at:
+            if now >= ladder_closes_at(close_at, row["notice_at"]):
                 changes += 1
                 _expire(store, db, row["id"], row["binding_id"], policy, owner, now)
             elif due > now:
                 continue
-            elif row["rewake_wanted"] or row["rewakes"] >= policy.rewake_limit:
-                # The adapter has not taken the last request (or none is left to ask): ask for nothing
-                # more, so the count stays what was asked of an adapter that could act on it.
+            elif (
+                row["rewake_wanted"]
+                or row["rewakes"] >= policy.rewake_limit
+                or row["notice_at"] is not None
+                or row["request"]
+            ):
+                # The adapter has not taken the last request, none is left to ask, its notice is still
+                # outstanding, or this is a service's request, which is one wake: ask for nothing more, so
+                # the count stays what was asked of an adapter that could act on it.
                 db.execute(
                     "UPDATE deliveries SET wake_due_at = ? WHERE id = ?",
                     (min(now + policy.rewake_interval, close_at), row["id"]),
@@ -135,6 +147,8 @@ def _expire(
         f"{asked.wakes_sent} sent by the adapter"
     )
     delivery = store._set_state(db, delivery_id, "uncertain", None, BROKER, reason=reason)
+    # Kept on the ended delivery: a request's deadline is when the ladder closed it (Store._request_deadline).
+    db.execute("UPDATE deliveries SET close_at = ? WHERE id = ?", (now, delivery_id))
     _event(
         store,
         db,
@@ -255,6 +269,24 @@ def record_wake(
         if error:
             extra["error"] = error[:300]
         _event(store, db, delivery, "delivery.wake_outcome", Actor.binding(binding_id), extra)
+
+
+def record_taken(store: Store, delivery_id: str, binding_id: str, lease: int) -> bool:
+    """The adapter's report that a turn took the notice the delivery waits behind. Only an `accepted`
+    delivery has one; any other is refused. One already reported returns False and changes nothing."""
+    with store._write() as db:
+        delivery = _own(store, db, delivery_id, binding_id, lease)
+        if delivery.state != "accepted":
+            raise Conflict(f"delivery {delivery_id} is {delivery.state}, not waiting behind a notice")
+        seen = db.execute(
+            "SELECT 1 FROM events WHERE message_id = ? AND type = 'delivery.taken'"
+            " AND json_extract(payload, '$.delivery_id') = ?",
+            (delivery.message_id, delivery.id),
+        ).fetchone()
+        if seen is not None:
+            return False
+        _event(store, db, delivery, "delivery.taken", Actor.binding(binding_id), {"state": delivery.state})
+        return True
 
 
 def late_read(store: Store, delivery_id: str, binding_id: str, lease: int) -> dict[str, Any]:

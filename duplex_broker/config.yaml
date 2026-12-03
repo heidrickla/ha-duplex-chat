@@ -1,5 +1,5 @@
 name: Duplex Chat Broker
-version: "0.11.0"
+version: "0.16.6"
 slug: duplex_broker
 description: Group and direct chat between you and your live Claude Code and Codex sessions.
 url: https://github.com/heidrickla/ha-duplex-chat
@@ -13,7 +13,6 @@ ingress: true
 ingress_port: 8790
 panel_icon: mdi:forum
 panel_title: Duplex
-stage: experimental
 map:
   - addon_config:ro
 ports:
@@ -41,8 +40,15 @@ options:
   rewake_interval: 300
   rewake_limit: 3
   hold_after: 2
+  binding_idle_hours: 6
+  delivery_gone_hours: 24
   connector_url: ""
   connector_member_title: ChatGPT
+  connector_allowed_origins: []
+  breach_orchestrators:
+    claude: ha-management
+    codex: codex-management
+  breach_repository: heidrickla/ha-duplex-chat
 schema:
   pairing_code: password
   enrollment_token: password
@@ -56,7 +62,7 @@ schema:
   model_url: str?
   model_name: str?
   model_tools_name: str?
-  model_member_title: str
+  model_member_title: match(^(?!\s)[^\x00-\x1f\x7f-\x9f]{1,200}(?<!\s)(?![\s\S]))
   model_timeout: int(5,300)
   model_actions: bool
   model_no_thinking: bool
@@ -64,5 +70,13 @@ schema:
   rewake_interval: int(30,86400)
   rewake_limit: int(0,20)
   hold_after: int(1,100)
+  binding_idle_hours: int(1,)
+  delivery_gone_hours: int(1,)
   connector_url: str?
-  connector_member_title: str
+  connector_member_title: match(^(?!\s)[^\x00-\x1f\x7f-\x9f]{1,200}(?<!\s)(?![\s\S]))
+  connector_allowed_origins:
+    - str
+  breach_orchestrators:
+    claude: str?
+    codex: str?
+  breach_repository: str?

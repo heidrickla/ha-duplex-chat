@@ -175,6 +175,7 @@ def test_a_mode_the_assignee_cannot_take_refuses_the_task_and_creates_nothing(st
     plain, _ = store.register_binding("claude", "n", "plain", "w", "e", {"tasks": True})
     with store._read() as db:
         before = [
+            # nosemgrep: formatted-sql-query -- table names are fixed literals
             db.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0]
             for t in ("tasks", "conversations", "messages")
         ]
@@ -182,6 +183,7 @@ def test_a_mode_the_assignee_cannot_take_refuses_the_task_and_creates_nothing(st
         tasks.create_task(store, boss, plain.id, "t", "d", None, "steer")
     with store._read() as db:
         after = [
+            # nosemgrep: formatted-sql-query -- table names are fixed literals
             db.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0]
             for t in ("tasks", "conversations", "messages")
         ]

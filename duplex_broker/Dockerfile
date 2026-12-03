@@ -1,8 +1,6 @@
-ARG BUILD_FROM=ghcr.io/home-assistant/amd64-base:3.21
-# Tag is in the ARG default and build.yaml; the Supervisor overrides BUILD_FROM
-# per architecture, so it cannot be tagged inline.
-# hadolint ignore=DL3006
-FROM ${BUILD_FROM}
+# Home Assistant's base image is published for amd64 and arm64 under one tag; the build's
+# platform picks the matching one. Tag and index digest pinned.
+FROM ghcr.io/home-assistant/base:3.24@sha256:5021aac8a4b7f2a1397e23a9749dfe9f736463ffa471df6b200216c68d530fe6
 
 SHELL ["/bin/ash", "-o", "pipefail", "-c"]
 

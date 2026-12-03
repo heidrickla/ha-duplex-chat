@@ -77,8 +77,15 @@ def test_a_task_goes_to_a_session_whose_exact_title_looks_like_an_id(store: Stor
 def test_a_task_refuses_a_name_that_is_one_sessions_id_and_anothers_title(store: Store) -> None:
     boss = bind(store, "boss")
     owner_of_id, _ = store.register_binding("claude", "n-id", "first", "w", "e", {"tasks": True})
-    # The second session's title is the displayed form of the first session's id.
-    bind(store, reply_id(owner_of_id.id))
+    # No title is set to an active session's id now; one stored before that rule still resolves as
+    # ambiguous. The second session's title is the displayed form of the first session's id.
+    with pytest.raises(Invalid, match="cannot be an active session's id"):
+        bind(store, reply_id(owner_of_id.id))
+    second = bind(store, "second")
+    with store._write() as db:
+        db.execute(
+            "UPDATE session_bindings SET title = ? WHERE id = ?", (reply_id(owner_of_id.id), second.id)
+        )
     with pytest.raises(Invalid, match="names 2 active sessions"):
         tasks.create_task(store, boss, reply_id(owner_of_id.id), "t", "d", None, "auto")
     assert tasks.create_task(store, boss, owner_of_id.id, "t", "d", None, "auto")["assignee"]["id"] == (

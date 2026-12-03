@@ -1,0 +1,52 @@
+# The gates a change to ha-duplex-chat lands under: `ship land` runs each gate whose paths match a staged or
+# branch-changed file, and every gate without paths. They are the forge CI's own commands (.gitea/workflows/ci.yml);
+# CI still runs every job after the push. The Python gates run through tools/gate.sh.
+
+[[gate]]
+name = "diff"
+command = ["git", "diff", "--check", "gitea/main...HEAD"]
+
+[[gate]]
+name = "pytest"
+command = ["bash", "tools/gate.sh", "pytest"]
+paths = ["duplex_broker/**", "adapters/**", "tools/**"]
+
+[[gate]]
+name = "ruff"
+command = ["bash", "tools/gate.sh", "ruff"]
+paths = ["duplex_broker/**", "adapters/**", "tools/**", "ruff.toml"]
+
+[[gate]]
+name = "mypy"
+command = ["bash", "tools/gate.sh", "mypy"]
+paths = ["duplex_broker/**"]
+
+# The contract coverage check reads the docs, so it runs on every change.
+[[gate]]
+name = "contract"
+command = ["bash", "tools/gate.sh", "contract"]
+
+[[gate]]
+name = "fmt"
+command = ["cargo", "fmt", "--all", "--check"]
+paths = ["crates/**", "Cargo.toml", "Cargo.lock"]
+
+[[gate]]
+name = "clippy"
+command = ["cargo", "clippy", "--workspace", "--all-targets", "--locked", "--", "-D", "warnings"]
+paths = ["crates/**", "Cargo.toml", "Cargo.lock"]
+
+[[gate]]
+name = "test"
+command = ["cargo", "test", "--workspace", "--locked"]
+paths = ["crates/**", "Cargo.toml", "Cargo.lock"]
+
+[[gate]]
+name = "deny"
+command = ["cargo", "deny", "check"]
+paths = ["crates/**", "Cargo.toml", "Cargo.lock", "deny.toml"]
+
+# The base is named: a worktree branch often has no upstream.
+[[gate]]
+name = "proofscan"
+command = ["proofscan", "gate", ".", "--base", "gitea/main"]

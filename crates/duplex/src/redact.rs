@@ -1,5 +1,6 @@
 //! Redaction of a message's text and of every tool result: the shapes a credential usually
-//! has, and any run of 32 or more hex digits. Broker IDs that address a reply stay readable.
+//! has, and any run of 32 or more hex digits. Broker IDs that address a reply stay readable,
+//! and so does a SHA-256 digest written `sha256:` then exactly 64 lowercase hex digits.
 
 use regex::Regex;
 use serde_json::{Map, Value};
@@ -71,8 +72,25 @@ pub fn redact(text: &str) -> String {
         })
         .into_owned();
     hex_run()
-        .replace_all(&text, "[redacted:hex run]")
+        .replace_all(&text, |found: &regex::Captures<'_>| {
+            let run = found.get(0).expect("the whole match");
+            if is_labelled_digest(&text[..run.start()], run.as_str()) {
+                run.as_str().to_owned()
+            } else {
+                "[redacted:hex run]".to_owned()
+            }
+        })
         .into_owned()
+}
+
+/// A digest passes only with its label and its exact shape: no estate secret is 64 lowercase
+/// hex digits behind `sha256:`, and a stray secret would need the label too.
+const DIGEST_LABEL: &str = "sha256:";
+
+fn is_labelled_digest(before: &str, run: &str) -> bool {
+    before.ends_with(DIGEST_LABEL)
+        && run.len() == 64
+        && run.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f'))
 }
 
 const ID_KEYS: [&str; 6] = [
@@ -173,6 +191,31 @@ mod tests {
         }
         // 48 hex digits are a hex run, not an opaque blob.
         assert_eq!(redact(&"ab".repeat(24)), "[redacted:hex run]");
+    }
+
+    #[test]
+    fn only_a_labelled_sha256_digest_survives() {
+        let digest = "9a9574bd".repeat(8);
+        let kept = format!("image sha256:{digest} flashed");
+        assert_eq!(redact(&kept), kept);
+        assert_eq!(
+            redact_duplex_result(&json!({"text": kept.clone()}))["text"],
+            kept
+        );
+        for text in [
+            format!("image {digest} flashed"),
+            format!("sha256 {digest}"),
+            format!("SHA256:{digest}"),
+            format!("sha256:{}", digest.to_uppercase()),
+            format!("sha256:{digest}0"),
+            format!("sha256:{}", &digest[..63]),
+            format!("sha256:{}", &digest[..40]),
+            format!("sha256: {digest}"),
+        ] {
+            let out = redact(&text);
+            assert!(out.contains("[redacted:hex run]"), "{text} -> {out}");
+            assert!(!out.contains(&digest[..32]), "{text} -> {out}");
+        }
     }
 
     #[test]

@@ -2,7 +2,7 @@
 
 use crate::config::Paths;
 use crate::launch::Tools;
-use serde::Deserialize;
+use duplex_proto::claude_desktop;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -46,13 +46,7 @@ impl MachineTools {
 
     /// `%LOCALAPPDATA%\Claude-Data\claude_<package id>`: the desktop app's data folders.
     fn claude_data(&self) -> Vec<PathBuf> {
-        subdirs(&self.paths.local_app_data.join("Claude-Data"))
-            .into_iter()
-            .filter(|p| {
-                p.file_name()
-                    .is_some_and(|n| n.to_string_lossy().starts_with("claude_"))
-            })
-            .collect()
+        claude_desktop::windows_data_dirs(&self.paths.local_app_data)
     }
 }
 
@@ -98,37 +92,10 @@ impl Tools for MachineTools {
     /// The desktop record (`claude-code-sessions\<account>\<org>\local_*.json`) whose
     /// `cliSessionId` is this session gives its model, so a resume costs what the session did.
     fn claude_model(&self, session: &str) -> Option<String> {
-        #[derive(Deserialize)]
-        struct DesktopRecord {
-            #[serde(rename = "cliSessionId")]
-            cli_session_id: Option<String>,
-            model: Option<String>,
-        }
-        for data in self.claude_data() {
-            for account in subdirs(&data.join("claude-code-sessions")) {
-                for org in subdirs(&account) {
-                    let Ok(entries) = std::fs::read_dir(&org) else {
-                        continue;
-                    };
-                    for entry in entries.filter_map(Result::ok) {
-                        let path = entry.path();
-                        let name = entry.file_name().to_string_lossy().into_owned();
-                        if !(name.starts_with("local_") && name.ends_with(".json")) {
-                            continue;
-                        }
-                        let Some(record) = std::fs::read_to_string(&path)
-                            .ok()
-                            .and_then(|t| serde_json::from_str::<DesktopRecord>(&t).ok())
-                        else {
-                            continue;
-                        };
-                        if record.cli_session_id.as_deref() == Some(session) {
-                            return record.model;
-                        }
-                    }
-                }
-            }
-        }
-        None
+        self.claude_data()
+            .iter()
+            .flat_map(|data| claude_desktop::records(data))
+            .find(|record| record.cli_id.as_deref() == Some(session))
+            .and_then(|record| record.model)
     }
 }

@@ -1,23 +1,30 @@
 use duplex_adapter::adapter::Adapter;
 use duplex_adapter::compat;
 use duplex_adapter::config::{AdapterConfig, default_config_path};
-use duplex_adapter::identity::{Participant, SessionIdentity};
+use duplex_adapter::identity::{self, Host, Participant, SessionIdentity};
 use duplex_adapter::log;
 use duplex_adapter::mcp::{self, tools::Server};
+use duplex_adapter::runtime;
+use duplex_proto::BrokerClient;
 use serde_json::json;
 use std::collections::HashMap;
 use std::io::Write;
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::time::Duration;
 
 const USAGE: &str = "\
-duplex: joins a Claude Code session, a Codex task or OpenCode sessions to a duplex broker
+duplex: joins native coding-agent sessions to a duplex broker
 
 Usage:
   duplex setup ...      write adapter.json and register the MCP server with Claude Code and Codex
   duplex owner ...      owner commands: enroll this machine, then sessions, groups, tasks and more
   duplex mcp            run the MCP server on stdin and stdout (what `duplex setup` registers)
-  duplex opencode       hold the OpenCode sessions in ~/.duplex-chat/opencode.json for the broker
+  duplex gui-mcp --workspace DIR --state DIR   serve guarded Antigravity App conversations
+  duplex gui-hook --workspace DIR --state DIR  add a single-use identity receipt before GUI tools
+  duplex opencode       serve the proxy endpoints in ~/.duplex-chat/opencode.json
+  duplex antigravity    hold one genuine native subscription session from ~/.duplex-chat/antigravity.json
+  duplex antigravity quota  export native week/5h metadata as JSON without a model prompt
   duplex compat check   compare the Claude Code and Codex releases with the ones this build was reviewed against
   duplex --version
 
@@ -62,23 +69,38 @@ fn run_owner(args: &[String]) -> ExitCode {
     }
 }
 
-/// Whether this server runs inside a Claude Code session (with its inbox), or not. Codex
-/// passes no CODEX_* variables to MCP servers, so `other` covers Codex tasks.
-fn detect_host(session: Option<&SessionIdentity>) -> serde_json::Value {
+/// The host this server runs in, for `bridge_status` and `bridge_register`.
+fn host_json(host: Host, session: Option<&SessionIdentity>) -> serde_json::Value {
     match session {
         Some(s) => {
-            json!({"host": "claude", "id_prefix": s.session_id.chars().take(8).collect::<String>()})
+            json!({"host": host.name(), "id_prefix": s.session_id.chars().take(8).collect::<String>()})
         }
-        None => json!({"host": "other"}),
+        None => json!({"host": host.name()}),
     }
 }
 
 fn run_mcp() -> ExitCode {
     let env: HashMap<String, String> = std::env::vars().collect();
-    let session = SessionIdentity::from_env(&env);
-    let server = Server::new(detect_host(session.as_ref()));
+    let parent = identity::parent_process();
+    let host = Host::detect(&env, parent.as_ref().map(|(_, name)| name.as_str()));
+    let session = SessionIdentity::from_env(&env).filter(|_| host == Host::Claude);
+    let server = Arc::new(Server::new(host_json(host, session.as_ref())));
+    let path = default_config_path();
+    if session.is_none()
+        && let Ok(Some(config)) = AdapterConfig::load(&path)
+    {
+        std::thread::spawn(move || {
+            let client = BrokerClient::new(&config.broker_url, Duration::from_secs(15));
+            let version = || {
+                parent.as_ref().map_or_else(
+                    || identity::UNKNOWN.to_owned(),
+                    |(pid, _)| identity::claude_version_of(&identity::default_home(), *pid),
+                )
+            };
+            runtime::tell_unbound(&client, &config.enrollment_token, host, &env, &version);
+        });
+    }
     if let Some(identity) = session {
-        let path = default_config_path();
         match AdapterConfig::load(&path) {
             Ok(Some(config)) => {
                 let adapter = Arc::new(Adapter::new(config, Participant::Claude(identity)));
@@ -101,6 +123,59 @@ fn run_mcp() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+fn run_gui_mcp(workspace: &str, state: &str) -> ExitCode {
+    let workspace = std::path::Path::new(workspace);
+    let state = std::path::Path::new(state);
+    if !workspace.is_absolute() || !workspace.is_dir() || !state.is_absolute() {
+        eprintln!(
+            "GUI MCP needs an existing absolute workspace and an absolute receipt state path"
+        );
+        return ExitCode::from(2);
+    }
+    let server = Server::new(json!({
+        "host": "antigravity-gui", "workspace": workspace.display().to_string(),
+        "state": state.display().to_string(),
+    }));
+    let stdin = std::io::stdin();
+    let mut stdout = std::io::stdout().lock();
+    match mcp::serve(&server, stdin.lock(), &mut stdout) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(_) => ExitCode::FAILURE,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn run_gui_hook(workspace: &str, state: &str) -> ExitCode {
+    use duplex_adapter::gui::{self, hook::Guard};
+    use std::io::Read;
+    let workspace = std::path::PathBuf::from(workspace);
+    let state = std::path::PathBuf::from(state);
+    if !workspace.is_absolute() || !workspace.is_dir() || !state.is_absolute() {
+        eprintln!(
+            "GUI hook needs an existing absolute workspace and an absolute receipt state path"
+        );
+        return ExitCode::from(2);
+    }
+    let mut raw = Vec::new();
+    if std::io::stdin()
+        .take(1 << 20)
+        .read_to_end(&mut raw)
+        .is_err()
+    {
+        return ExitCode::FAILURE;
+    }
+    let guard = Guard {
+        server: gui::SERVER.into(),
+        workspace,
+        state,
+        ttl_secs: gui::RECEIPT_TTL_SECS,
+    };
+    let answer = duplex_adapter::gui::hook::decide(&raw, &guard, gui::now_secs());
+    println!("{}", answer.output);
+    ExitCode::SUCCESS
 }
 
 /// Reads a URL with `curl`: the release check is a maintainer's command, and the adapter
@@ -139,6 +214,9 @@ fn run_compat() -> ExitCode {
 }
 
 fn main() -> ExitCode {
+    if let Some(status) = duplex_adapter::opencode::maybe_supervise_child() {
+        return status;
+    }
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args
         .iter()
@@ -151,6 +229,27 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         ["mcp"] => run_mcp(),
+        #[cfg(target_os = "linux")]
+        ["gui-mcp", "--workspace", workspace, "--state", state] => run_gui_mcp(workspace, state),
+        #[cfg(target_os = "linux")]
+        ["gui-hook", "--workspace", workspace, "--state", state] => run_gui_hook(workspace, state),
+        ["antigravity"] => match duplex_adapter::antigravity::run() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(why) => {
+                eprintln!("{why}");
+                ExitCode::FAILURE
+            }
+        },
+        ["antigravity", "quota"] => match duplex_adapter::antigravity::quota() {
+            Ok(value) => {
+                println!("{value}");
+                ExitCode::SUCCESS
+            }
+            Err(why) => {
+                eprintln!("{why}");
+                ExitCode::FAILURE
+            }
+        },
         ["opencode"] => match duplex_adapter::opencode::run() {
             Ok(()) => ExitCode::SUCCESS,
             Err(why) => {

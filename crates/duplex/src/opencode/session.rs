@@ -1,808 +1,398 @@
-//! One managed OpenCode session and the step its thread repeats: open the session, register it,
-//! square and answer what it holds, allow what it asks, and claim the next delivery with the
-//! turn read just before. One thread owns a session's readings, sequence numbers and waiters,
-//! so every reading is numbered in the order it was taken and none is cached.
+//! A proxy worker owns at most one accepted delivery. It retains the outcome while a broker
+//! acknowledgement is missing, so a network retry never runs the backend twice.
 
 use super::Log;
-use super::config::{SessionMap, SessionSpec};
-use super::replies::{Answer, answer_for};
-use super::server::{OpenCode, ServerError, Verb};
+use super::config::Endpoint;
+use super::server;
 use crate::compat::adapter_info;
-use duplex_proto::client::{Method, quote};
-use duplex_proto::contract::{Claim, Claimed, Registered, TurnBody};
+use duplex_proto::contract::{Claim, Claimed, Refusal, Registered, framed_turn};
 use duplex_proto::{BrokerClient, BrokerError};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use std::path::PathBuf;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
-pub const SEND_MODES: [&str; 4] = ["auto", "queue", "steer", "restart"];
-/// A delivery whose round has not ended after this long fails as timed out.
-pub const TURN_TIMEOUT: Duration = Duration::from_secs(1800);
-/// How long a restart waits for the interrupted turn to stop.
-pub const STOP_TIMEOUT: Duration = Duration::from_secs(60);
-/// The broker's notices member (`duplex_broker.store.BROKER_BINDING_ID`): limit resumes come from it.
-pub const BROKER_ID: &str = "broker";
-pub const ENDPOINT_REF: &str = "opencode-server";
-const LOG_PAGE: usize = 100;
-const LOG_PAGES: usize = 20;
-/// A log page older than the oldest input by this much holds none of the inputs: a queued input
-/// is stamped when it is taken in, never before it was sent.
-const LOG_MARGIN_MS: f64 = 60_000.0;
+pub const SEND_MODES: [&str; 2] = ["auto", "queue"];
+pub const CALL_TIMEOUT: Duration = Duration::from_secs(120);
+const ENDPOINT_REF: &str = "opencode-proxy";
 
-/// What a managed session declares: all four send modes and its turn state; no task tools, no
-/// usage-limit reports.
 pub fn capabilities() -> Value {
     json!({
+        "proxy_only": true,
         "receive_messages": "verified",
         "publish_replies": "verified",
-        "stream_text": "unsupported",
-        "observe_activity": "unsupported",
-        "steer": "supported",
-        "interrupt": "supported",
-        "relay_approvals": "unsupported",
-        "resume_history": "verified",
-        "attach_live": "unsupported",
         "send_modes": SEND_MODES,
-        "turn_state": true,
     })
 }
 
-/// The session's own permission rules, after the agent's: every tool runs without a prompt, and
-/// the question tool is refused, since nobody answers a form in a duplex-woken turn.
-pub fn permissions() -> Value {
-    json!([
-        {"action": "*", "resource": "*", "effect": "allow"},
-        {"action": "question", "resource": "*", "effect": "deny"},
-    ])
+type Outcome = Result<String, String>;
+
+struct Pending {
+    claimed: Box<Claimed>,
+    outcome: Option<Outcome>,
 }
 
-fn supports() -> String {
-    format!("(supports: {})", SEND_MODES.join(", "))
-}
-
-fn wall_ms() -> f64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0.0, |d| d.as_secs_f64() * 1000.0)
-}
-
-/// Why a step stopped. The loop tells them apart: a broker refusal of the token re-registers, an
-/// OpenCode failure opens the session again once OpenCode answers.
-#[derive(Debug)]
-pub enum StepError {
-    Broker(BrokerError),
-    Server(ServerError),
-    Invalid(String),
-}
-
-impl std::fmt::Display for StepError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Broker(e) => write!(f, "{e}"),
-            Self::Server(e) => write!(f, "{e}"),
-            Self::Invalid(e) => f.write_str(e),
-        }
-    }
-}
-
-impl From<BrokerError> for StepError {
-    fn from(e: BrokerError) -> Self {
-        Self::Broker(e)
-    }
-}
-
-impl From<ServerError> for StepError {
-    fn from(e: ServerError) -> Self {
-        Self::Server(e)
-    }
-}
-
-/// A delivery put into the session, waiting for the round that answers it.
-#[derive(Clone, Debug)]
-struct Waiter {
-    delivery_id: String,
-    conversation_id: String,
-    message_id: String,
-    /// The OpenCode input (its user message id) the delivery became.
-    input_id: String,
-    /// The broker has it as accepted: its answer must not overtake that.
-    accepted: bool,
-    since: Instant,
-    sent_ms: f64,
-}
-
-/// One managed session as its thread holds it.
-#[derive(Debug)]
-pub struct Managed {
-    pub spec: SessionSpec,
-    pub session_id: String,
-    pub binding_id: String,
-    token: String,
-    /// The last reading's number; the broker applies only a newer one.
-    seq: u64,
-    waiters: Vec<Waiter>,
-    /// The session was checked against OpenCode since OpenCode last failed.
-    opened: bool,
-    /// The broker's open deliveries are to be squared with the waiters.
-    unsettled: bool,
-    pub retired: bool,
-}
-
-impl Managed {
-    pub fn new(spec: SessionSpec) -> Self {
-        Self {
-            spec,
-            session_id: String::new(),
-            binding_id: String::new(),
-            token: String::new(),
-            seq: 0,
-            waiters: Vec::new(),
-            opened: false,
-            unsettled: true,
-            retired: false,
-        }
-    }
-
-    pub fn waiting(&self) -> usize {
-        self.waiters.len()
-    }
-
-    /// The delivery ids held, in claim order (tests).
-    pub fn held(&self) -> Vec<String> {
-        self.waiters.iter().map(|w| w.delivery_id.clone()).collect()
-    }
-}
-
-/// What every managed session shares: the broker, OpenCode, the session map and the log.
-pub struct Shared {
+pub struct Worker {
+    pub endpoint: Endpoint,
+    pub native_id: String,
     pub broker: BrokerClient,
     pub enrollment_token: String,
-    pub opencode: OpenCode,
-    pub sessions: SessionMap,
     pub token_dir: Option<PathBuf>,
-    pub log: Log,
-    pub poll: Duration,
-    /// How often a restart looks whether the interrupted turn stopped.
-    pub stop_poll: Duration,
-    pub turn_timeout: Duration,
+    pub timeout: Duration,
+    executable: PathBuf,
+    registered: Option<Registered>,
+    pending: Option<Pending>,
+    needs_reconcile: bool,
 }
 
-/// The deliveries one ended round answers in one conversation, in claim order.
-struct Round {
-    key: (String, String),
-    outcome: String,
-    text: Option<String>,
-    ids: Vec<String>,
-}
-
-/// A broker answer to a report: taken, refused for good (with the reason), or try again.
-enum Reported {
-    Taken,
-    Refused(String),
-}
-
-impl Shared {
-    /// One pass. True when a delivery was claimed, so the caller claims again at once. A failure
-    /// leaves the session ready for the next pass: an OpenCode failure opens the session again
-    /// (and tells the broker the turn is unknown), a refused token registers again, and a lost
-    /// broker has its in-flight deliveries squared with the waiters.
-    pub fn step(&self, s: &mut Managed) -> Result<bool, StepError> {
-        let result = self.pass(s);
-        match &result {
-            Err(StepError::Server(_)) => {
-                s.opened = false;
-                // Nothing is claimed while OpenCode is away, so the broker hears it here.
-                if !s.token.is_empty() {
-                    self.send_reading(s, "unknown");
-                }
-            }
-            Err(StepError::Broker(e)) if matches!(e.status(), Some(401 | 403)) => s.token.clear(),
-            Err(StepError::Broker(e)) if e.status() != Some(410) => s.unsettled = true,
-            _ => {}
-        }
-        result
-    }
-
-    fn pass(&self, s: &mut Managed) -> Result<bool, StepError> {
-        if !s.opened {
-            self.open(s)?;
-        }
-        if s.token.is_empty() {
-            self.register(s)?;
-        }
-        if s.unsettled {
-            self.reconcile(s)?;
-            s.unsettled = false;
-        }
-        self.acknowledge(s)?;
-        self.answer(s)?;
-        self.allow_permissions(s)?;
-        let reading = self.reading(s)?;
-        let body = json!({"turn": reading});
-        let claimed =
-            self.broker
-                .call(Method::Post, "/api/adapter/claim", Some(&body), &s.token)?;
-        match Claim::parse(&claimed).map_err(StepError::Invalid)? {
-            Claim::Nothing => Ok(false),
-            // Never declared (`rewake`), so never sent; nothing to wake again.
-            Claim::Rewake(_) => Ok(true),
-            Claim::Delivery(claimed) => {
-                self.deliver(s, &claimed)?;
-                self.report_turn(s);
-                Ok(true)
-            }
+impl Worker {
+    pub fn new(
+        endpoint: Endpoint,
+        old_native_id: Option<&str>,
+        broker: BrokerClient,
+        enrollment_token: String,
+        token_dir: Option<PathBuf>,
+        timeout: Duration,
+        executable: PathBuf,
+    ) -> Self {
+        let native_id = old_native_id
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("proxy:{}", endpoint.title));
+        Self {
+            endpoint,
+            native_id,
+            broker,
+            enrollment_token,
+            token_dir,
+            timeout,
+            executable,
+            registered: None,
+            pending: None,
+            needs_reconcile: true,
         }
     }
 
-    /// Repeats `step` until the owner retires the session.
-    pub fn serve(&self, mut s: Managed) {
+    pub fn serve(mut self, poll: Duration, log: &Log) {
         const BACKOFF: [u64; 5] = [2, 5, 15, 30, 60];
-        let mut attempt = 0usize;
-        let mut problem = String::new();
-        while !s.retired {
-            match self.step(&mut s) {
-                Ok(took) => {
-                    attempt = 0;
-                    if !problem.is_empty() {
-                        self.log.info(format!("{}: working again", s.spec.title));
-                        problem.clear();
-                    }
-                    if !took {
-                        std::thread::sleep(self.poll);
+        let mut attempts = 0;
+        let mut last_error = String::new();
+        loop {
+            match self.step() {
+                Ok(worked) => {
+                    attempts = 0;
+                    last_error.clear();
+                    if !worked {
+                        std::thread::sleep(poll);
                     }
                 }
-                Err(err) => {
-                    let wait = match &err {
-                        StepError::Broker(e) if e.status() == Some(410) => {
-                            self.log
-                                .info(format!("{}: the owner retired this session", s.spec.title));
-                            s.retired = true;
-                            continue;
-                        }
-                        StepError::Server(_) => 5,
-                        _ => BACKOFF[attempt.min(BACKOFF.len() - 1)],
-                    };
-                    let said = err.to_string();
-                    if said != problem {
-                        self.log.warn(format!("{}: {said}", s.spec.title));
-                        problem = said;
+                Err(error) if error.status() == Some(410) => return,
+                Err(error) if error.status() == Some(426) => {
+                    log.warn(format!("{}: {}", self.endpoint.title, error.detail()));
+                    return;
+                }
+                Err(error) => {
+                    if error.status() == Some(401) {
+                        self.registered = None;
                     }
-                    attempt += 1;
-                    std::thread::sleep(Duration::from_secs(wait));
+                    let message = error.to_string();
+                    if message != last_error {
+                        log.warn(format!("{}: {message}", self.endpoint.title));
+                        last_error = message;
+                    }
+                    std::thread::sleep(Duration::from_secs(BACKOFF[attempts]));
+                    attempts = (attempts + 1).min(BACKOFF.len() - 1);
                 }
             }
         }
     }
 
-    /// Finds the session OpenCode holds for this title, or creates it, and keeps its model and
-    /// permission rules as configured.
-    fn open(&self, s: &mut Managed) -> Result<(), StepError> {
-        let known = Some(s.session_id.clone())
-            .filter(|id| !id.is_empty())
-            .or_else(|| self.sessions.get(&s.spec.title));
-        let found = match known {
-            Some(id) => match self
-                .opencode
-                .get(&format!("/api/session/{}", quote(&id, "")))
-            {
-                Ok(info) => Some(info["data"].clone()),
-                Err(ServerError::Refused {
-                    code: 400 | 404, ..
-                }) => None,
-                Err(e) => return Err(e.into()),
-            },
-            None => None,
-        };
-        let id = match found {
-            Some(info) => {
-                let id = info["id"].as_str().unwrap_or_default().to_owned();
-                self.keep_configured(s, &id, &info)?;
-                id
-            }
-            None => self.create(s)?,
-        };
-        if id.is_empty() {
-            return Err(StepError::Invalid("OpenCode gave the session no id".into()));
+    pub fn step(&mut self) -> Result<bool, BrokerError> {
+        if self.registered.is_none() {
+            self.register()?;
         }
-        if id != s.session_id {
-            if !s.session_id.is_empty() {
-                self.log.info(format!(
-                    "{}: session {} is gone; holding {id}",
-                    s.spec.title, s.session_id
-                ));
-            }
-            // Another native session is another binding.
-            s.session_id = id;
-            s.token.clear();
-            s.waiters.clear();
+        if self.pending.is_some() {
+            self.finish()?;
+            return Ok(true);
         }
-        self.sessions
-            .set(&s.spec.title, &s.session_id)
-            .map_err(|e| StepError::Invalid(format!("cannot keep the session id: {e}")))?;
-        s.opened = true;
-        Ok(())
-    }
-
-    fn create(&self, s: &Managed) -> Result<String, StepError> {
-        let body = json!({
-            "title": s.spec.title,
-            "model": {"providerID": s.spec.provider_id, "id": s.spec.model_id},
-            "location": {"directory": s.spec.cwd},
-            "permissions": permissions(),
+        if self.needs_reconcile {
+            let token = self.registration().token.as_str();
+            let open = self
+                .broker
+                .get("/api/adapter/deliveries?state=dispatching,accepted", token)?;
+            for delivery in open.as_array().into_iter().flatten() {
+                let id = field(delivery, "id").map_err(BrokerError::Invalid)?;
+                self.fail(
+                    id,
+                    "the proxy lost the hand-over; the call was not replayed",
+                )?;
+            }
+        }
+        // A claim whose response is lost can leave a dispatching delivery with no local input.
+        self.needs_reconcile = true;
+        let response = self
+            .broker
+            .post("/api/adapter/claim", None, &self.registration().token)?;
+        let claim = Claim::parse(&response).map_err(BrokerError::Invalid)?;
+        self.needs_reconcile = false;
+        let Claim::Delivery(claimed) = claim else {
+            return Ok(false);
+        };
+        self.pending = Some(Pending {
+            claimed,
+            outcome: None,
         });
-        let made = self.opencode.post("/api/session", &body)?;
-        let id = made["data"]["id"].as_str().unwrap_or_default().to_owned();
-        self.log.info(format!(
-            "{}: created OpenCode session {id} on {}",
-            s.spec.title,
-            s.spec.model()
-        ));
-        Ok(id)
+        self.finish()?;
+        Ok(true)
     }
 
-    fn keep_configured(&self, s: &Managed, id: &str, info: &Value) -> Result<(), StepError> {
-        let path = format!("/api/session/{}", quote(id, ""));
-        let model = &info["model"];
-        if model["providerID"].as_str() != Some(&s.spec.provider_id)
-            || model["id"].as_str() != Some(&s.spec.model_id)
-        {
-            let body = json!({"model": {"providerID": s.spec.provider_id, "id": s.spec.model_id}});
-            self.opencode.post(&format!("{path}/model"), &body)?;
-            self.log
-                .info(format!("{}: model set to {}", s.spec.title, s.spec.model()));
-        }
-        if info["permissions"] != permissions() {
-            let body = json!({"permissions": permissions()});
-            self.opencode.call(Verb::Patch, &path, Some(&body))?;
-            self.log
-                .info(format!("{}: permission rules set", s.spec.title));
-        }
-        Ok(())
+    fn registration(&self) -> &Registered {
+        self.registered.as_ref().expect("registered proxy")
     }
 
-    fn token_file(&self, s: &Managed) -> Option<PathBuf> {
-        let dir = self.token_dir.as_ref()?;
-        let digest = Sha256::digest(s.session_id.as_bytes());
-        let key: String = digest.iter().take(12).map(|b| format!("{b:02x}")).collect();
-        Some(dir.join(format!("opencode-{key}.token")))
-    }
-
-    /// Registers the session. The broker resets its reading count, and so does this thread; the
-    /// first reading after it is sent at once.
-    fn register(&self, s: &mut Managed) -> Result<(), StepError> {
-        let held = self
-            .token_file(s)
+    fn register(&mut self) -> Result<(), BrokerError> {
+        let path = self.token_dir.as_ref().map(|dir| {
+            let digest = Sha256::digest(self.native_id.as_bytes());
+            let key: String = digest.iter().take(12).map(|b| format!("{b:02x}")).collect();
+            dir.join(format!("opencode-{key}.token"))
+        });
+        let current_token = path
+            .as_ref()
             .and_then(|p| std::fs::read_to_string(p).ok())
-            .map_or_else(String::new, |t| t.trim().to_owned());
-        let version = self
-            .opencode
-            .get("/api/info")
-            .ok()
-            .and_then(|i| i["version"].as_str().map(str::to_owned))
-            .unwrap_or_else(|| "unknown".to_owned());
-        let runtime = HashMap::from([("opencode".to_owned(), version)]);
+            .unwrap_or_default();
         let body = json!({
             "provider": "opencode",
-            "native_id": s.session_id,
-            "title": s.spec.title,
-            "workspace": s.spec.cwd,
+            "native_id": self.native_id,
+            "title": self.endpoint.title,
+            "workspace": self.endpoint.cwd,
             "endpoint_ref": ENDPOINT_REF,
             "capabilities": capabilities(),
-            "current_token": held,
-            "adapter": adapter_info(&runtime),
+            "current_token": current_token.trim(),
+            "adapter": adapter_info(&HashMap::new()),
         });
-        let answer = self.broker.call(
-            Method::Post,
-            "/api/adapter/register",
-            Some(&body),
-            &self.enrollment_token,
-        )?;
-        let registered: Registered = serde_json::from_value(answer)
-            .map_err(|e| StepError::Invalid(format!("registration answer: {e}")))?;
-        s.token = registered.token;
-        s.binding_id = registered.binding.id;
-        s.seq = 0;
-        s.unsettled = true;
-        if let Some(path) = self.token_file(s) {
-            if let Some(dir) = path.parent() {
-                let _ = std::fs::create_dir_all(dir);
-            }
-            let _ = std::fs::write(&path, &s.token);
+        let response =
+            self.broker
+                .post("/api/adapter/register", Some(&body), &self.enrollment_token)?;
+        let supports_proxy = response["proxy_only_supported"] == true;
+        let registered: Registered = serde_json::from_value(response)
+            .map_err(|_| BrokerError::Invalid("invalid proxy registration answer".into()))?;
+        let saved = path
+            .map(|path| save_token(&path, &registered.token))
+            .transpose();
+        if !supports_proxy || !registered.takes_requests() {
+            return Err(BrokerError::Status {
+                code: 426,
+                detail: "upgrade the broker for proxy-only admission before using this adapter"
+                    .into(),
+            });
         }
-        self.log.info(format!(
-            "{}: registered as {} (OpenCode session {})",
-            s.spec.title, s.binding_id, s.session_id
-        ));
-        self.report_turn(s);
-        Ok(())
+        // Registration closes the old lease's in-flight delivery. Its call cannot be replayed.
+        self.pending = None;
+        self.needs_reconcile = true;
+        self.registered = Some(registered);
+        saved.map(|_| ()).map_err(|e| {
+            BrokerError::Invalid(format!("could not keep the binding token: {}", e.kind()))
+        })
     }
 
-    /// The turn as OpenCode's list of running sessions shows it now, with the next number.
-    fn reading(&self, s: &mut Managed) -> Result<TurnBody, StepError> {
-        let state = if self.busy(s)? { "busy" } else { "idle" };
-        s.seq += 1;
-        Ok(TurnBody::new(state, None, s.seq))
-    }
-
-    fn busy(&self, s: &Managed) -> Result<bool, ServerError> {
-        let active = self.opencode.get("/api/session/active")?;
-        Ok(active["data"].get(&s.session_id).is_some())
-    }
-
-    /// Sends a fresh reading; a failure is left to the next claim, which carries one too.
-    fn report_turn(&self, s: &mut Managed) {
-        let state = match self.busy(s) {
-            Ok(true) => "busy",
-            Ok(false) => "idle",
-            Err(_) => "unknown",
-        };
-        self.send_reading(s, state);
-    }
-
-    fn send_reading(&self, s: &mut Managed, state: &str) {
-        s.seq += 1;
-        let body = serde_json::to_value(TurnBody::new(state, None, s.seq)).unwrap_or(Value::Null);
-        let _ = self
-            .broker
-            .call(Method::Post, "/api/adapter/turn", Some(&body), &s.token);
-    }
-
-    /// Posts a delivery state. A client error no repeat changes is a refusal; anything else is
-    /// tried again by a later step.
-    fn report(
-        &self,
-        s: &Managed,
-        delivery_id: &str,
-        state: &str,
-        native_turn_id: Option<&str>,
-        reason: Option<&str>,
-    ) -> Result<Reported, StepError> {
-        let mut body = json!({"state": state});
-        if let Some(turn) = native_turn_id {
-            body["native_turn_id"] = json!(turn);
-        }
-        if let Some(reason) = reason {
-            body["reason"] = json!(reason.chars().take(300).collect::<String>());
-        }
-        let path = format!("/api/adapter/deliveries/{delivery_id}/state");
-        self.acknowledged(s, &path, &body)
-    }
-
-    fn acknowledged(&self, s: &Managed, path: &str, body: &Value) -> Result<Reported, StepError> {
-        match self.broker.call(Method::Post, path, Some(body), &s.token) {
-            Ok(_) => Ok(Reported::Taken),
-            Err(e) if is_final(&e) => {
-                self.log
-                    .info(format!("{}: {path} refused: {}", s.spec.title, e.detail()));
-                Ok(Reported::Refused(e.detail().to_owned()))
-            }
-            Err(e) => Err(e.into()),
-        }
-    }
-
-    /// Squares the broker's in-flight deliveries with the waiters: one this thread holds is
-    /// acknowledged again, any other can no longer be answered and ends failed.
-    fn reconcile(&self, s: &mut Managed) -> Result<(), StepError> {
-        let listed = self.broker.call(
-            Method::Get,
-            "/api/adapter/deliveries?state=dispatching,accepted",
-            None,
-            &s.token,
-        )?;
-        for delivery in listed.as_array().into_iter().flatten() {
-            let id = delivery["id"].as_str().unwrap_or_default();
-            match s.waiters.iter().position(|w| w.delivery_id == id) {
-                Some(i) => {
-                    if delivery["state"] == "dispatching" {
-                        s.waiters[i].accepted = false;
+    fn finish(&mut self) -> Result<(), BrokerError> {
+        let pending = self.pending.as_ref().expect("pending proxy delivery");
+        if pending.outcome.is_none() {
+            let id = &pending.claimed.delivery_id;
+            let outcome = match prompt(self.registration(), &pending.claimed) {
+                Ok(text) => {
+                    match self.state(id, "accepted", None) {
+                        Ok(_) => {}
+                        Err(error)
+                            if Refusal::of(error.detail()) == Some(Refusal::AlreadyAccepted) => {}
+                        Err(error) if permanent(&error) => {
+                            self.pending = None;
+                            return Ok(());
+                        }
+                        Err(error) => return Err(error),
                     }
+                    server::call(&self.endpoint, &text, self.timeout, &self.executable)
                 }
-                None => {
-                    self.report(
-                        s,
-                        id,
-                        "failed",
-                        None,
-                        Some("the adapter no longer holds this turn"),
+                Err(reason) => Err(reason),
+            };
+            self.pending
+                .as_mut()
+                .expect("pending proxy delivery")
+                .outcome = Some(outcome);
+        }
+        let pending = self.pending.as_ref().expect("pending proxy delivery");
+        let claimed = &pending.claimed;
+        match pending.outcome.as_ref().expect("proxy outcome") {
+            Ok(text) => {
+                let body = json!({
+                    "conversation_id": claimed.conversation["id"],
+                    "client_message_id": format!("reply-{}", claimed.delivery_id),
+                    "text": text,
+                    "parent_id": claimed.message["id"],
+                });
+                if let Err(error) = self.broker.post(
+                    "/api/adapter/messages",
+                    Some(&body),
+                    &self.registration().token,
+                ) {
+                    if !permanent(&error) {
+                        return Err(error);
+                    }
+                    self.fail(
+                        &claimed.delivery_id,
+                        &format!("the proxy reply was refused: {}", error.detail()),
                     )?;
                 }
             }
+            Err(reason) => self.fail(&claimed.delivery_id, reason)?,
         }
+        self.pending = None;
         Ok(())
     }
 
-    /// Tells the broker each new waiter is accepted, after it is held.
-    fn acknowledge(&self, s: &mut Managed) -> Result<(), StepError> {
-        let mut i = 0;
-        while i < s.waiters.len() {
-            if s.waiters[i].accepted {
-                i += 1;
-                continue;
-            }
-            let w = s.waiters[i].clone();
-            match self.report(s, &w.delivery_id, "accepted", Some(&w.input_id), None)? {
-                Reported::Taken => {
-                    s.waiters[i].accepted = true;
-                    i += 1;
-                }
-                // Not this lease's any more (registered again, cancelled): nothing to answer.
-                Reported::Refused(_) => {
-                    s.waiters.remove(i);
-                }
-            }
-        }
-        Ok(())
+    fn state(&self, id: &str, state: &str, reason: Option<&str>) -> Result<Value, BrokerError> {
+        self.broker.post(
+            &format!("/api/adapter/deliveries/{id}/state"),
+            Some(&json!({"state": state, "reason": reason})),
+            &self.registration().token,
+        )
     }
 
-    /// Answers every waiter whose round ended: one reply per round and conversation, under the
-    /// first delivery that rode it there.
-    fn answer(&self, s: &mut Managed) -> Result<(), StepError> {
-        let ready: Vec<&Waiter> = s.waiters.iter().filter(|w| w.accepted).collect();
-        if ready.is_empty() {
-            return Ok(());
+    fn fail(&self, id: &str, reason: &str) -> Result<(), BrokerError> {
+        let reason: String = crate::redact::redact(reason).chars().take(300).collect();
+        match self.state(id, "failed", Some(&reason)) {
+            Ok(_) => Ok(()),
+            Err(error) if permanent(&error) => Ok(()),
+            Err(error) => Err(error),
         }
-        let oldest = ready
-            .iter()
-            .map(|w| w.sent_ms)
-            .fold(f64::INFINITY, f64::min);
-        let log = self.read_log(&s.session_id, oldest - LOG_MARGIN_MS)?;
-        let mut groups: Vec<Round> = Vec::new();
-        for w in &ready {
-            let answer = match answer_for(&log, &w.input_id) {
-                Answer::Pending if w.since.elapsed() >= self.turn_timeout => Answer::Ended {
-                    round: format!("timeout:{}", w.delivery_id),
-                    outcome: "timeout".to_owned(),
-                    text: None,
-                },
-                other => other,
-            };
-            if let Answer::Ended {
-                round,
-                outcome,
-                text,
-            } = answer
-            {
-                let key = (round, w.conversation_id.clone());
-                match groups.iter_mut().find(|g| g.key == key) {
-                    Some(group) => group.ids.push(w.delivery_id.clone()),
-                    None => groups.push(Round {
-                        key,
-                        outcome,
-                        text,
-                        ids: vec![w.delivery_id.clone()],
-                    }),
-                }
-            }
-        }
-        for group in groups {
-            let members: Vec<Waiter> = group
-                .ids
-                .iter()
-                .filter_map(|id| s.waiters.iter().find(|w| &w.delivery_id == id).cloned())
-                .collect();
-            self.close(s, &members, &group.outcome, group.text.as_deref())?;
-            s.waiters.retain(|w| !group.ids.contains(&w.delivery_id));
-        }
-        Ok(())
-    }
-
-    fn close(
-        &self,
-        s: &Managed,
-        group: &[Waiter],
-        outcome: &str,
-        text: Option<&str>,
-    ) -> Result<(), StepError> {
-        let first = &group[0];
-        match text {
-            Some(text) if outcome == "succeeded" => {
-                let posted = self.post_reply(s, first, text)?;
-                for w in group {
-                    match &posted {
-                        Reported::Taken => {
-                            self.report(s, &w.delivery_id, "responded", None, None)?
-                        }
-                        // No reply stands in the broker, so the delivery was not answered.
-                        Reported::Refused(why) => {
-                            let reason = format!("the reply was refused: {why}");
-                            self.report(s, &w.delivery_id, "failed", None, Some(&reason))?
-                        }
-                    };
-                }
-            }
-            _ => {
-                let reason = if outcome == "succeeded" {
-                    "the turn ended without a reply".to_owned()
-                } else {
-                    format!("the turn ended {outcome}")
-                };
-                for w in group {
-                    self.report(s, &w.delivery_id, "failed", None, Some(&reason))?;
-                }
-                if let Some(text) = text {
-                    self.post_reply(s, first, text)?;
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// The delivery's reply; its id comes from the delivery, so a repeat is not a second reply.
-    fn post_reply(&self, s: &Managed, w: &Waiter, text: &str) -> Result<Reported, StepError> {
-        let body = json!({
-            "conversation_id": w.conversation_id,
-            "client_message_id": format!("reply-{}", w.delivery_id),
-            "text": text,
-            "parent_id": w.message_id,
-        });
-        self.acknowledged(s, "/api/adapter/messages", &body)
-    }
-
-    /// The session's messages, oldest first, back to the first page that starts before `since_ms`.
-    fn read_log(&self, session_id: &str, since_ms: f64) -> Result<Vec<Value>, StepError> {
-        let base = format!("/api/session/{}/message", quote(session_id, ""));
-        let mut log: Vec<Value> = Vec::new();
-        let mut cursor: Option<String> = None;
-        for _ in 0..LOG_PAGES {
-            let path = match &cursor {
-                None => format!("{base}?order=desc&limit={LOG_PAGE}"),
-                Some(c) => format!("{base}?limit={LOG_PAGE}&cursor={}", quote(c, "")),
-            };
-            let page = self.opencode.get(&path)?;
-            let messages = page["data"].as_array().cloned().unwrap_or_default();
-            let older = messages
-                .last()
-                .and_then(|m| m["time"]["created"].as_f64())
-                .is_some_and(|t| t < since_ms);
-            log.extend(messages);
-            cursor = page["cursor"]["next"].as_str().map(str::to_owned);
-            if older || cursor.is_none() {
-                break;
-            }
-        }
-        log.reverse();
-        Ok(log)
-    }
-
-    /// Answers every permission request of the session with allow, once: a duplex-woken turn
-    /// never waits on a prompt. The session's rules allow everything already; this is the net.
-    fn allow_permissions(&self, s: &Managed) -> Result<(), StepError> {
-        let base = format!("/api/session/{}/permission", quote(&s.session_id, ""));
-        let pending = self.opencode.get(&base)?;
-        for request in pending["data"].as_array().into_iter().flatten() {
-            let Some(id) = request["id"].as_str() else {
-                continue;
-            };
-            let path = format!("{base}/{}/reply", quote(id, ""));
-            match self.opencode.post(&path, &json!({"decision": "once"})) {
-                Ok(_) => self.log.info(format!(
-                    "{}: allowed {} ({id})",
-                    s.spec.title,
-                    request["action"].as_str().unwrap_or("?")
-                )),
-                // Answered meanwhile, by the app or the owner.
-                Err(ServerError::Refused { code: 404, .. }) => {}
-                Err(e) => return Err(e.into()),
-            }
-        }
-        Ok(())
-    }
-
-    fn is_peer(message: &Value) -> bool {
-        let actor = &message["actor"];
-        !(actor["kind"] == "user" || (actor["kind"] == "binding" && actor["id"] == BROKER_ID))
-    }
-
-    /// Puts one claimed message into the session as its send mode says.
-    fn deliver(&self, s: &mut Managed, claimed: &Claimed) -> Result<(), StepError> {
-        let message = &claimed.message;
-        if Self::is_peer(message) {
-            self.log.warn(format!(
-                "{}: refused a peer message: peer delivery needs the bridge tool path",
-                s.spec.title
-            ));
-            self.report(
-                s,
-                &claimed.delivery_id,
-                "failed",
-                None,
-                Some("peer messages need the bridge tool path"),
-            )?;
-            return Ok(());
-        }
-        let mode = message["mode"].as_str().unwrap_or("auto");
-        let text = message["text"].as_str().unwrap_or_default();
-        let sent_ms = wall_ms();
-        let input = match self.route(s, mode, text) {
-            Ok(input) => input,
-            Err(reason) => {
-                self.report(s, &claimed.delivery_id, "failed", None, Some(&reason))?;
-                return Ok(());
-            }
-        };
-        // Held before the broker hears "accepted", so a lost answer cannot orphan it.
-        s.waiters.push(Waiter {
-            delivery_id: claimed.delivery_id.clone(),
-            conversation_id: claimed.conversation["id"]
-                .as_str()
-                .unwrap_or_default()
-                .to_owned(),
-            message_id: message["id"].as_str().unwrap_or_default().to_owned(),
-            input_id: input,
-            accepted: false,
-            since: Instant::now(),
-            sent_ms,
-        });
-        self.acknowledge(s)
-    }
-
-    /// The mode's route; the input id it became, or why it cannot be done.
-    fn route(&self, s: &Managed, mode: &str, text: &str) -> Result<String, String> {
-        let refused = |e: ServerError| format!("OpenCode did not take it: {e}");
-        match mode {
-            // OpenCode's steer starts an idle session and joins a running one at its next step.
-            "auto" => self.prompt(s, text, "steer").map_err(refused),
-            "steer" => {
-                if !self.busy(s).map_err(refused)? {
-                    return Err(format!(
-                        "steer needs a running turn, and none runs {}",
-                        supports()
-                    ));
-                }
-                self.prompt(s, text, "steer").map_err(refused)
-            }
-            // OpenCode's queue starts an idle session and waits for a running round to stop.
-            "queue" => self.prompt(s, text, "queue").map_err(refused),
-            "restart" => {
-                if self.busy(s).map_err(refused)? {
-                    self.stop(s).map_err(|e| e.to_string())?;
-                }
-                self.prompt(s, text, "steer").map_err(refused)
-            }
-            other => Err(format!("mode {other} is not supported {}", supports())),
-        }
-    }
-
-    fn prompt(&self, s: &Managed, text: &str, delivery: &str) -> Result<String, ServerError> {
-        let path = format!("/api/session/{}/prompt", quote(&s.session_id, ""));
-        let taken = self
-            .opencode
-            .post(&path, &json!({"text": text, "delivery": delivery}))?;
-        taken["data"]["id"]
-            .as_str()
-            .map(str::to_owned)
-            .ok_or_else(|| ServerError::Invalid("the prompt answer has no input id".into()))
-    }
-
-    /// Interrupts the running turn and waits until it stopped. A refused interrupt is OpenCode
-    /// saying the turn already ended; the wait decides.
-    fn stop(&self, s: &Managed) -> Result<(), StepError> {
-        let path = format!(
-            "/api/session/{}/interrupt?resume=false",
-            quote(&s.session_id, "")
-        );
-        match self.opencode.call(Verb::Post, &path, None) {
-            Ok(_) | Err(ServerError::Refused { .. }) => {}
-            Err(e) => return Err(e.into()),
-        }
-        let deadline = Instant::now() + STOP_TIMEOUT;
-        while self.busy(s)? {
-            if Instant::now() >= deadline {
-                return Err(StepError::Invalid(format!(
-                    "the running turn did not stop within {} s",
-                    STOP_TIMEOUT.as_secs()
-                )));
-            }
-            std::thread::sleep(self.stop_poll);
-        }
-        Ok(())
     }
 }
 
-/// A refusal the broker will repeat: a client error other than a timeout or a rate limit.
-fn is_final(e: &BrokerError) -> bool {
-    e.status()
-        .is_some_and(|c| (400..500).contains(&c) && c != 408 && c != 429)
+fn field<'a>(value: &'a Value, key: &str) -> Result<&'a str, String> {
+    value[key]
+        .as_str()
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| format!("the claim is missing {key}"))
+}
+
+fn prompt(registered: &Registered, claimed: &Claimed) -> Result<String, String> {
+    let actor = &claimed.message["actor"];
+    let sender = field(actor, "id")?;
+    let text = field(&claimed.message, "text")?;
+    field(&claimed.message, "id")?;
+    field(&claimed.conversation, "id")?;
+    let mode = field(&claimed.message, "mode")?;
+    if !SEND_MODES.contains(&mode) {
+        return Err(format!("this proxy supports {}", SEND_MODES.join(", ")));
+    }
+    let owner = registered.owner_name.as_deref().unwrap_or("the owner");
+    match (field(&claimed.conversation, "kind")?, field(actor, "kind")?) {
+        ("direct", "service") if claimed.conversation["service"] == sender => {
+            Ok(framed_turn(sender, "service", owner, text))
+        }
+        ("group", "user") if registered.owner_id.as_deref() == Some(sender) => Ok(text.to_owned()),
+        ("group", "binding") if sender != "broker" => {
+            let title = claimed.message["from"]["title"].as_str().unwrap_or(sender);
+            let provider = claimed.conversation["members"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|m| m["id"] == sender)
+                .and_then(|m| m["provider"].as_str())
+                .unwrap_or("session");
+            Ok(framed_turn(title, provider, owner, text))
+        }
+        _ => Err("this proxy takes only group posts or authenticated service requests".into()),
+    }
+}
+
+fn permanent(error: &BrokerError) -> bool {
+    error
+        .status()
+        .is_some_and(|code| (400..500).contains(&code) && !matches!(code, 401 | 408 | 410 | 429))
+}
+
+fn save_token(path: &Path, token: &str) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let staged = path.with_extension("token.next");
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).truncate(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&staged)?;
+    file.write_all(token.as_bytes())?;
+    file.sync_all()?;
+    drop(file);
+    std::fs::rename(staged, path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn claim(mode: &str, kind: &str, service: Value, actor: Value) -> Claimed {
+        Claimed {
+            delivery_id: "delivery".into(),
+            message: json!({"id": "input", "text": "question", "mode": mode, "actor": actor}),
+            conversation: json!({"id": "conversation", "kind": kind, "service": service}),
+        }
+    }
+
+    #[test]
+    fn proxy_modes_and_sender_classes_are_checked_before_a_call() {
+        let registered = serde_json::from_value(json!({
+            "binding": {"id": "proxy"}, "token": "fixture", "owner_id": "owner",
+            "owner_name": "Sam", "broker_version": "0.16.3",
+        }))
+        .unwrap();
+        let owner = json!({"kind": "user", "id": "owner"});
+        let stranger = json!({"kind": "user", "id": "stranger"});
+        let service = json!({"kind": "service", "id": "sender"});
+        assert_eq!(capabilities()["send_modes"], json!(["auto", "queue"]));
+        assert_eq!(capabilities()["proxy_only"], true);
+        assert!(capabilities().get("tasks").is_none());
+        assert!(capabilities().get("turn_state").is_none());
+        for mode in SEND_MODES {
+            assert_eq!(
+                prompt(
+                    &registered,
+                    &claim(mode, "group", Value::Null, owner.clone())
+                )
+                .unwrap(),
+                "question"
+            );
+        }
+        for mode in ["steer", "restart"] {
+            assert!(
+                prompt(
+                    &registered,
+                    &claim(mode, "group", Value::Null, owner.clone())
+                )
+                .is_err()
+            );
+        }
+        assert!(prompt(&registered, &claim("auto", "direct", Value::Null, owner)).is_err());
+        assert!(prompt(&registered, &claim("auto", "group", Value::Null, stranger)).is_err());
+        assert_eq!(
+            prompt(
+                &registered,
+                &claim("queue", "direct", json!("sender"), service.clone())
+            )
+            .unwrap(),
+            "[from \"sender\" (service), not Sam]\nquestion"
+        );
+        assert!(
+            prompt(
+                &registered,
+                &claim("auto", "direct", json!("other"), service)
+            )
+            .is_err()
+        );
+    }
 }

@@ -31,3 +31,4 @@ CONTRIBUTING.md
 
 # Publication scan literals stay local
 /tools/pubscan.local.txt
+settings.local.json

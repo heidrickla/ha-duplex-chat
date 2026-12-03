@@ -1,13 +1,37 @@
-"""Message and conversation IDs as adapters see them."""
+"""Message and conversation IDs as adapters see them, and the form of a session title."""
 
 from __future__ import annotations
 
 import re
+import unicodedata
 from collections.abc import Iterable
 from typing import Any, Protocol
 
 ADDRESSABLE_ID = re.compile(r"[0-9a-f]{32}\Z")
 DISPLAY_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\Z")
+TITLE_MAX = 200  # code points, as the adapter counts them
+
+
+def title_problem(title: str) -> str | None:
+    """What keeps `title` from being a session title in its one normal form, or None. The adapter's
+    `title_form` produces this form; the broker refuses anything else and never normalizes. Outside the
+    control characters, `str.isspace` and Unicode White_Space (Rust's `char::is_whitespace`) are the same
+    set, so an edge that is neither control nor `isspace` is whitespace by neither definition."""
+    if not title:
+        return "a session title cannot be empty"
+    if len(title) > TITLE_MAX:
+        return f"a session title is at most {TITLE_MAX} characters"
+    if any(unicodedata.category(c) == "Cc" for c in title):
+        return "a session title cannot hold a control character"
+    if title[0].isspace() or title[-1].isspace():
+        return "a session title cannot begin or end with whitespace"
+    return None
+
+
+def uses_name(title: str, name: str) -> bool:
+    """Whether a title holds a reserved name as a word, without case (`str.casefold`, the one case rule):
+    how the ChatGPT connector's title is kept to the connector."""
+    return re.search(rf"\b{re.escape(name.casefold())}\b", title.casefold()) is not None
 
 
 def reply_id(value: str) -> str:

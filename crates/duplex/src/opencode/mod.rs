@@ -1,38 +1,35 @@
-//! `duplex opencode`: the adapter for OpenCode sessions the bridge holds, one per model, in the
-//! OpenCode desktop app's own server.
-//!
-//! It finds the app's server from the file the server writes at each launch, keeps the sessions
-//! named in `opencode.json` (creating each once), registers each with the broker as provider
-//! `opencode`, and turns each message the owner sends one of them into an input of that session.
-//! The reply is the final assistant message of the round that took the input in. Peer messages
-//! are refused, as by the Codex app-server adapter: peer text reaches a session only as tool data.
-//!
-//! It reads OpenCode's durable records (the running-session list, the message log, the pending
-//! permission requests) on every pass. Its event stream drops events while a client is
-//! disconnected, so it is not used. Nothing answers while the app is closed: messages wait in the
-//! broker.
-//!
-//! Files, in `~/.duplex-chat`:
-//!   adapter.json           broker_url, enrollment_token (what `duplex setup` writes)
-//!   opencode.json          {"sessions": [{"title", "cwd", "model": "<provider>/<model>"}]}
-//!   opencode-sessions.json title -> OpenCode session id, so a restart holds the same sessions
-//!   bindings/opencode-*.token  each binding's current token
-//!   opencode.log           one UTC line per event; moved to opencode.log.1 past 1 MB
+//! Run configured proxy endpoints with a fresh process for each broker delivery.
 
 pub mod config;
 pub mod replies;
 pub mod server;
 pub mod session;
+#[cfg(target_os = "linux")]
+mod supervisor;
 
 use crate::config::{AdapterConfig, config_dir, default_config_path};
 use crate::redact::redact;
 use duplex_proto::BrokerClient;
-use session::{Managed, Shared};
+use session::Worker;
 use std::fmt::Display;
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+pub(super) const SUPERVISOR_ARG: &str = "--duplex-proxy-child";
+
+/// The Linux delivery supervisor runs before the CLI reads any configuration.
+pub fn maybe_supervise_child() -> Option<std::process::ExitCode> {
+    #[cfg(target_os = "linux")]
+    {
+        let mut args = std::env::args_os().skip(1);
+        if args.next().as_deref() == Some(std::ffi::OsStr::new(SUPERVISOR_ARG)) {
+            return Some(supervisor::run(args));
+        }
+    }
+    None
+}
 
 const LOG_LIMIT: u64 = 1 << 20;
 
@@ -86,27 +83,24 @@ impl Log {
 /// restarted at once can start while the stopped process is still exiting.
 const LOCK_WAIT: Duration = Duration::from_secs(20);
 
-/// Holds `opencode.lock` for the life of the process; a second adapter cannot open it (Windows).
+/// Holds `opencode.lock` for the life of the process, including on Unix.
 fn single_instance(path: &PathBuf) -> std::io::Result<std::fs::File> {
     let mut options = std::fs::OpenOptions::new();
     options.create(true).truncate(false).write(true);
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        options.share_mode(0);
-    }
+    let file = options.open(path)?;
     let deadline = std::time::Instant::now() + LOCK_WAIT;
     loop {
-        match options.open(path) {
-            Err(_) if std::time::Instant::now() < deadline => {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(std::fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
                 std::thread::sleep(Duration::from_millis(250));
             }
-            other => return other,
+            Err(error) => return Err(std::io::Error::other(error)),
         }
     }
 }
 
-/// Runs the adapter until every session is retired. An error is why it could not start.
+/// Runs until every proxy binding is retired.
 pub fn run() -> Result<(), String> {
     let dir = config_dir();
     let _ = std::fs::create_dir_all(&dir);
@@ -124,35 +118,29 @@ pub fn run() -> Result<(), String> {
             adapter_path.display()
         )
     })?;
-    let specs = config::load(&dir.join("opencode.json"))?;
-    let shared = Arc::new(Shared {
-        broker: BrokerClient::new(&adapter.broker_url, Duration::from_secs(20)),
-        enrollment_token: adapter.enrollment_token.clone(),
-        opencode: server::OpenCode::new(
-            server::Discovery::default_paths(),
-            Duration::from_secs(30),
-        ),
-        sessions: config::SessionMap::new(dir.join("opencode-sessions.json")),
-        token_dir: adapter.token_dir.clone(),
-        log,
-        poll: Duration::from_secs_f64(adapter.poll_seconds.max(0.5)),
-        stop_poll: Duration::from_millis(250),
-        turn_timeout: session::TURN_TIMEOUT,
-    });
-    shared.log.info(format!(
-        "duplex opencode {} serving {}",
-        env!("CARGO_PKG_VERSION"),
-        specs
-            .iter()
-            .map(|s| format!("{} ({})", s.title, s.model()))
-            .collect::<Vec<_>>()
-            .join(", ")
-    ));
-    let threads: Vec<_> = specs
+    let executable = std::env::current_exe()
+        .map_err(|e| format!("cannot locate the adapter executable: {}", e.kind()))?;
+    let endpoints = config::load(&dir.join("opencode.json"))?;
+    let old_bindings = config::previous_bindings(&dir.join("opencode-sessions.json"))?;
+    let broker = BrokerClient::new(&adapter.broker_url, Duration::from_secs(20));
+    let poll = Duration::from_secs_f64(adapter.poll_seconds.max(0.5));
+    log.info(format!("serving {} proxy endpoints", endpoints.len()));
+    let log = Arc::new(log);
+    let threads: Vec<_> = endpoints
         .into_iter()
-        .map(|spec| {
-            let shared = Arc::clone(&shared);
-            std::thread::spawn(move || shared.serve(Managed::new(spec)))
+        .map(|endpoint| {
+            let previous = old_bindings.get(&endpoint.title).map(String::as_str);
+            let worker = Worker::new(
+                endpoint,
+                previous,
+                broker.clone(),
+                adapter.enrollment_token.clone(),
+                adapter.token_dir.clone(),
+                session::CALL_TIMEOUT,
+                executable.clone(),
+            );
+            let log = Arc::clone(&log);
+            std::thread::spawn(move || worker.serve(poll, &log))
         })
         .collect();
     for thread in threads {
@@ -161,7 +149,7 @@ pub fn run() -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(all(test, windows))]
+#[cfg(test)]
 mod tests {
     use super::*;
 

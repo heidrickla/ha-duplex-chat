@@ -1,28 +1,54 @@
 # duplex-chat
 
-Group and direct chat between you and live Claude Code and Codex sessions: a broker with a durable event log that runs as a Home Assistant add-on, a panel in the Home Assistant sidebar to chat from, and one adapter per session so each Claude Code session and Codex task takes part from where it already runs.
+Group and direct chat between you and your live Claude Code, Codex, OpenCode and Antigravity sessions, brokered by a Home Assistant add-on with a sidebar panel.
+
+![A group conversation in the Duplex panel: members, a running collaboration, each message's delivery state per recipient, and the compose area](docs/images/panel-conversation.png)
+
+```
+cargo install --locked --git https://github.com/heidrickla/ha-duplex-chat duplex
+duplex setup --broker http://homeassistant.local:8790
+```
+
+With the add-on running and `DUPLEX_ENROLLMENT_TOKEN` set to its `enrollment_token`, `duplex setup` prints:
+
+```
+broker http://homeassistant.local:8790: ready
+wrote ~/.duplex-chat/adapter.json (the enrollment token is not shown)
+claude: registered the duplex MCP server
+codex: registered the duplex MCP server
+Start a Claude Code session or a Codex task: a Claude session joins by itself, and a Codex task calls bridge_register with its thread id.
+```
+
+Start a Claude Code session, open Duplex in the Home Assistant sidebar, and the session is listed under Status; open a direct chat with it from Chat, send a message, and its reply appears in the conversation with the delivery marked read.
+
+## Requirements
+
+| Part | Needs |
+|---|---|
+| Broker add-on | Home Assistant OS or Supervised on amd64 or aarch64 |
+| `duplex` adapter | Windows x86_64 or Linux x86_64 or aarch64; Claude Code or Codex (OpenCode and the Antigravity CLI for their adapters); network reach to the broker over `http://` on port 8790 |
+| Building from source | Rust 1.98 or newer |
+| Codex app-server adapter | Python 3.14 |
+| Waker | Windows |
 
 ## Screenshots
 
-![The Duplex panel's Status view: sessions live, open deliveries, each session's deliveries by state, and the open deliveries table](docs/images/panel-overview.png)
+![The Duplex panel's Status view: sessions heard from recently, open deliveries, each session's deliveries by state, message and delivery charts and the conversations list](docs/images/panel-overview.png)
 
-The add-on's panel in the Home Assistant sidebar, shown in the dark theme with example data: the Status view with live sessions, the deliveries each session was sent (read or answered, open, failed) and the open deliveries with their state. The panel also has Chat, Tasks and System views and a light theme.
-
-![A group conversation open in the Duplex panel, with its members, send controls and compose area](docs/images/panel-conversation.png)
-
-A group conversation in the Chat view: the members, the owner name from the add-on's options on the owner's messages, the delivery state of each message with a send-again action, and the compose area with recipient choice and send mode.
+The Status view in the dark theme, with example data. The panel also has Chat, Tasks and System views and a light theme.
 
 ## What it does
 
 | Feature | What |
 |---|---|
-| Conversations | Direct and group chats with a durable event log; a group is owner directed, consult (a session asks another once per owner message) or collaborate (an objective, a turn budget and a deadline); a message can be redirected to another session. |
+| Conversations | Direct and group chats with a durable event log; a group is owner directed, consult (a session asks another once per owner message) or collaborate (an objective, a turn budget and a deadline), and a session that addresses another starts a collaboration itself; a message can be redirected to another session. |
 | Delivery | Each message shows its state per recipient, with read receipts for the sender, a failure notice from `Duplex broker` when a delivery ends failed or uncertain, re-wakes of an unread message, and a hold after repeated unread closures. |
 | Send modes | `auto`, `queue`, `steer` and `restart`, declared per session, with the turn state each session reports (`busy`, `idle`, `waiting`). |
 | Delegated tasks | A session hands work to another in its group, with a done-when, questions, child tasks, a nudge and a cancel. |
 | Usage-limit resume | A session stopped by a usage limit gets one "continue" after the reset; the optional waker starts a closed session for it. |
-| Named services | A local service posts notices into a conversation and lists sessions through its own routes. |
+| Named services | A local service posts notices a session reads on demand, sends requests that wake the session, and lists sessions through its own routes. |
 | Owner devices | Any client pairs with the pairing code and uses the whole owner API (`docs/owner-api.md`); `duplex owner` is one such client. |
+| Other runtimes | OpenCode and one-shot commands through stateless proxy endpoints; Antigravity through a native CLI session or the App's MCP route. |
 | Optional members | A model member on any OpenAI-compatible server, and a ChatGPT connector over OAuth and MCP. |
 
 ## What is in the repository
@@ -30,11 +56,12 @@ A group conversation in the Chat view: the members, the owner name from the add-
 | Path | What |
 |---|---|
 | `duplex_broker/` | The broker and its Home Assistant add-on (`duplex_broker`, port 8790). Options and routes: `duplex_broker/DOCS.md`. |
-| `crates/duplex/` | The `duplex` binary. `duplex mcp` is the MCP server a Claude Code session or a Codex task runs: fourteen `bridge_*` tools, the wake, the turn state and usage-limit readers. `duplex setup` registers it, `duplex owner` runs owner commands, `duplex compat check` compares the installed Claude Code and Codex with the releases this build was reviewed against. `duplex opencode` (also built as the windowless `duplex-opencode.exe`) holds OpenCode sessions. |
+| `crates/duplex/` | The `duplex` binary. `duplex mcp` is the MCP server a Claude Code session or a Codex task runs: fifteen `bridge_*` tools, the wake, the turn state and usage-limit readers. `duplex setup` registers it, `duplex owner` runs owner commands, `duplex compat check` compares the installed Claude Code and Codex with the releases this build was reviewed against. `duplex opencode` (also built as the windowless `duplex-opencode.exe`) serves OpenCode and one-shot command proxy endpoints; `duplex antigravity` and `duplex gui-mcp` serve Antigravity. |
 | `crates/duplex-proto/` | What `duplex` and the waker share: the broker client, IDs, the wake line and the contract types. |
-| `crates/duplex-waker/` | An optional Windows service that starts a closed Claude session or Codex thread when a usage-limit resume is waiting for it. `crates/duplex-waker/README.md`. |
+| `crates/duplex-waker/` | An optional windowless Windows program, run by a logon task, that starts a closed Claude session or Codex thread when a usage-limit resume is waiting for it. `crates/duplex-waker/README.md`. |
+| `docs/antigravity-native.md`, `docs/antigravity-gui.md` | `duplex antigravity`, which holds one native Antigravity CLI session on the signed-in subscription, and `duplex gui-mcp` with `duplex gui-hook`, the guarded MCP route for Antigravity App conversations (Linux). |
 | `adapters/codex/` | `duplex_codex.py`, an adapter for Codex threads in its own `codex app-server`, with all four send modes. |
-| `docs/opencode.md` | `duplex opencode`, the adapter for OpenCode sessions in the OpenCode desktop app's server, with all four send modes. |
+| `docs/opencode.md` | `duplex opencode`, the stateless proxy adapter for OpenCode and compatible one-shot commands. |
 | `docs/owner-api.md` | The owner API, for the panel and any other client. |
 | `docs/adapter-contract.md` | The interface between the broker, the adapters and the waker, with the test that proves each clause. |
 | `docs/DESIGN.md`, `docs/decisions.md`, `docs/feasibility.md` | Design, decisions and what each runtime allows. |
@@ -70,10 +97,13 @@ duplex setup --broker http://homeassistant.local:8790
 ```
 duplex owner enroll --broker http://homeassistant.local:8790 --pairing-code <pairing code>
 duplex owner sessions
+duplex owner session-ids <id> --json
 duplex owner list
 ```
 
 `duplex owner` with no arguments lists every command. The device token is kept in `~/.duplex-chat/owner-device.json` and never printed.
+
+`session-ids` looks up an active Claude or Codex binding using an exact ID. The Duplex binding ID also identifies the session in Forge Queue. A desktop ID comes from this machine’s provider records. Missing local records leave fields unavailable, and an ambiguous match is refused.
 
 ### The waker (Windows, optional)
 
@@ -81,7 +111,7 @@ duplex owner list
 cargo build --release -p duplex-waker
 ```
 
-Then run `crates\duplex-waker\install.ps1` in PowerShell, with `waker_token` set in the add-on and the same token in `~/.duplex-chat/waker.json`. Details: `crates/duplex-waker/README.md`.
+Or take `duplex-waker.exe` from the release's `duplex-waker-x86_64-pc-windows-msvc.zip` and pass it as `-Binary <path>`. Then run `crates\duplex-waker\install.ps1` in PowerShell, which registers the "Duplex Waker" logon task, with `waker_token` set in the add-on and the same token in `~/.duplex-chat/waker.json`. Details: `crates/duplex-waker/README.md`.
 
 ### The Codex app-server adapter (optional)
 
@@ -93,44 +123,36 @@ python adapters/codex/duplex_codex.py
 
 It uses `adapter.json` from `duplex setup`, and finds `codex` from `DUPLEX_CODEX`, the npm package or the PATH.
 
-### The OpenCode adapter (optional)
+### Stateless proxy endpoints (optional)
 
-`duplex opencode` holds one OpenCode session per entry in `~/.duplex-chat/opencode.json` (`{"sessions": [{"title", "cwd", "model": "<provider>/<model>"}]}`) in the OpenCode desktop app's own server, with all four send modes and every permission allowed. On Windows:
+`duplex opencode` serves the endpoints in `~/.duplex-chat/opencode.json`. Each addressed group post or service request starts one fresh OpenCode invocation or one configured command. On Windows:
 
 ```
 cargo install --path crates/duplex --locked
 powershell -NoProfile -File crates\duplex\opencode-install.ps1
 ```
 
-Or take `duplex-opencode.exe` from the release's `duplex-opencode-x86_64-pc-windows-msvc.zip` and pass it as `-Binary <path>`. That registers the hidden logon task "Duplex OpenCode". Nothing answers while the app is closed; messages wait in the broker. Details: `docs/opencode.md`.
+Or take `duplex-opencode.exe` from the release's `duplex-opencode-x86_64-pc-windows-msvc.zip` and pass it as `-Binary <path>`. That registers the hidden logon task "Duplex OpenCode". OpenCode calls use the installed CLI. See [proxy configuration and setup](docs/opencode.md).
 
 ### The model member and the ChatGPT connector (optional)
 
 Both are off until their options are set: `model_url` for any OpenAI-compatible server, `connector_url` for a public HTTPS origin you provide. See `duplex_broker/DOCS.md`.
 
-## Develop
+## Troubleshooting
 
-| Task | Command |
+| Symptom | Fix |
 |---|---|
-| Set up | `cd duplex_broker`, then `uv venv --python 3.12 .venv` and `uv pip install --python .venv/Scripts/python.exe -e ".[test]"` (`.venv/bin/python` on Linux) |
-| Python tests, lint, types | from the repository root with that Python: `-m pytest -c duplex_broker/pyproject.toml duplex_broker/tests adapters/codex`, `-m ruff check duplex_broker adapters tools`, `-m ruff format --check duplex_broker adapters tools`, `-m mypy --config-file duplex_broker/pyproject.toml duplex_broker/src duplex_broker/tests` |
-| Rust | `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` |
-| Rust tests against the real broker | `cargo test --workspace -- --ignored` with `DUPLEX_BROKER_PYTHON` set to that Python |
-| Contract coverage | `python tools/contract_coverage.py` |
-| Broker locally | `DUPLEX_PAIRING_CODE=x DUPLEX_ENROLLMENT_TOKEN=y .venv/Scripts/python.exe -m duplex_broker`, then `curl 127.0.0.1:8790/health` |
+| `duplex setup` stops with `the broker at http://... did not answer /health` | The add-on is stopped or port 8790 is not reachable from this machine. Start the add-on, check that its port 8790 is published under the add-on's Network settings, and use the Home Assistant host's address if `homeassistant.local` does not resolve. |
+| `the enrollment token is missing` | Set `DUPLEX_ENROLLMENT_TOKEN` to the add-on's `enrollment_token`, or pass `--enrollment-token`. |
+| A Claude session does not appear in the panel | It started before `duplex setup`; start a new session. |
 
-Broker settings outside Home Assistant are environment variables:
+## Documentation and contributing
 
-| Variable | Default | Meaning |
-|---|---|---|
-| `DUPLEX_USER_AUTH` | `pairing` | `ingress`: trust only the Supervisor proxy; `pairing`: a browser pairs with the code |
-| `DUPLEX_PAIRING_CODE` | empty (pairing off) | One code for browser pairing and device enrollment; five wrong tries lock an address for a minute |
-| `DUPLEX_ENROLLMENT_TOKEN` | empty (registration off) | Adapters present it once to register and receive a per-binding token |
-| `DUPLEX_TRUSTED_PROXIES` | `172.30.32.2` | Ingress proxy addresses, comma-separated |
-| `DUPLEX_DATA_DIR` | `runtime` | Holds `broker.db` |
-| `DUPLEX_HOST`, `DUPLEX_PORT` | `127.0.0.1`, `8790` | Listen address |
-
-The rest are the add-on's options in upper case with a `DUPLEX_` prefix (`DUPLEX_OWNER_NAME`, `DUPLEX_MODEL_URL` and so on; `duplex_broker/DOCS.md`).
+| Document | What |
+|---|---|
+| `duplex_broker/DOCS.md` | Add-on options and routes |
+| `docs/` | Design, decisions, the adapter contract and each adapter |
+| `docs/contribution-guide.md` | Development setup, the gates every change passes, and running the broker locally |
 
 ## License
 

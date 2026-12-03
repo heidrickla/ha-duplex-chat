@@ -4,8 +4,12 @@
 //! lines are synthetic (the keys the readers use, with example ids); a new release is added
 //! by copying that shape from a real file by hand.
 
+use duplex_adapter::compat::{manifest, version_key};
+use duplex_adapter::runtime::{Clause, Observation, Verdict, classify};
 use duplex_adapter::watch::reset::epoch;
-use duplex_adapter::watch::sources::{ClaudeSource, CodexSource, claude_answered, claude_limit};
+use duplex_adapter::watch::sources::{
+    ClaudeSource, CodexSource, claude_answered, claude_limit, claude_turn_mark,
+};
 use duplex_adapter::watch::{Event, Source, Turn, TurnState, claude_turn};
 use jiff::tz::TimeZone;
 use serde_json::{Value, json};
@@ -89,6 +93,24 @@ fn session_records_read_as_their_turn_state() {
         .unwrap();
         assert_eq!(claude_turn(&record), turn, "{name}");
     }
+}
+
+#[test]
+fn a_record_s_first_write_shows_nothing_and_a_shell_status_reads_idle() {
+    let folder = replay().join("claude-2.1.332");
+    let read = |name: &str| -> Value {
+        serde_json::from_str(&std::fs::read_to_string(folder.join(name).join("4242.json")).unwrap())
+            .unwrap()
+    };
+    let starting = read("session-starting");
+    assert_eq!(claude_turn(&starting), Turn::UNKNOWN);
+    assert_eq!(classify(&Observation::Record(&starting)), None);
+    let shell = read("session-shell");
+    assert_eq!(claude_turn(&shell), Turn::of(TurnState::Idle));
+    assert_eq!(
+        classify(&Observation::Record(&shell)),
+        Some((Clause::ClaudeRecordStatus, Verdict::Pass))
+    );
 }
 
 #[test]
@@ -178,6 +200,7 @@ fn the_claude_source_reads_the_transcript_as_a_limit_then_an_answer() {
         .map(|e| match e {
             Event::Limit(_) => "limit",
             Event::Answered => "answered",
+            Event::NoticeTaken { .. } => "notice taken",
         })
         .collect();
     assert_eq!(kinds, ["limit", "answered"]);
@@ -204,6 +227,74 @@ fn a_transcript_read_again_from_its_start_gives_each_event_once() {
     assert!(source.sample().1.is_empty());
 }
 
+#[test]
+fn background_work_after_the_turn_ends_reads_as_idle() {
+    // Claude Code 2.1.330: two background agents keep the record busy after the reply's end_turn.
+    let home = Scratch::new("claude-background");
+    let record = Arc::new(|| json!({"cwd": "/home/user/project", "status": "busy"}));
+    let mut source = ClaudeSource::new(SESSION, record, &home.0, 0.0, chicago());
+    let target = home.0.join(".claude/projects/-home-user-project");
+    std::fs::create_dir_all(&target).unwrap();
+    let path = target.join(format!("{SESSION}.jsonl"));
+    let write = |lines: &[Value]| {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .unwrap();
+        for l in lines {
+            writeln!(f, "{l}").unwrap();
+        }
+    };
+    let at = |s: &str| format!("2026-11-23T06:{s}Z");
+    write(&[
+        json!({"type": "user", "uuid": "u1", "timestamp": at("19:40.000"), "message": {"content": "port the engine"}}),
+        json!({"type": "assistant", "uuid": "a1", "timestamp": at("23:30.000"), "message": {"stop_reason": "tool_use", "content": []}}),
+        json!({"type": "user", "uuid": "u2", "timestamp": at("23:31.000"), "message": {"content": [{"type": "tool_result"}]}}),
+    ]);
+    assert_eq!(
+        source.sample().0,
+        Turn::of(TurnState::Busy),
+        "the turn is running"
+    );
+    write(&[
+        json!({"type": "assistant", "uuid": "a2", "timestamp": at("27:18.573"), "message": {"stop_reason": "end_turn", "content": []}}),
+        json!({"type": "system", "subtype": "stop_hook_summary", "uuid": "s1", "timestamp": at("27:19.437")}),
+        json!({"type": "data-flow-records"}),
+    ]);
+    assert_eq!(
+        source.sample().0,
+        Turn::of(TurnState::Idle),
+        "only background work runs"
+    );
+    assert_eq!(source.peek_turn(), Turn::of(TurnState::Idle));
+    write(&[
+        json!({"type": "user", "uuid": "u3", "timestamp": at("40:00.000"), "message": {"content": "<task-notification>done</task-notification>"}}),
+    ]);
+    assert_eq!(
+        source.sample().0,
+        Turn::of(TurnState::Busy),
+        "a new turn runs again"
+    );
+}
+
+#[test]
+fn an_idle_or_waiting_record_is_never_overridden() {
+    assert_eq!(
+        claude_turn_mark(&json!({"type": "data-flow-records"})),
+        None
+    );
+    assert_eq!(
+        claude_turn_mark(&json!({"type": "assistant", "message": {"stop_reason": "end_turn"}})),
+        Some(true)
+    );
+    let home = Scratch::new("claude-waiting");
+    let record = Arc::new(|| json!({"status": "waiting", "waitingFor": "permission_prompt"}));
+    let mut source = ClaudeSource::new(SESSION, record, &home.0, 0.0, chicago());
+    assert_eq!(source.sample().0.state, TurnState::Waiting);
+}
+
 /// A Codex source that has taken its first reading, with the fixture's first `count` lines
 /// then appearing in the rollout of its thread.
 fn stage(home: &Scratch, fixture: &Path, count: usize, local: TimeZone) -> CodexSource {
@@ -225,7 +316,11 @@ fn stage(home: &Scratch, fixture: &Path, count: usize, local: TimeZone) -> Codex
 }
 
 fn fixture(folder: &str) -> PathBuf {
-    let dir = replay().join(format!("codex-0.167.1/{folder}"));
+    fixture_of("0.167.1", folder)
+}
+
+fn fixture_of(version: &str, folder: &str) -> PathBuf {
+    let dir = replay().join(format!("codex-{version}/{folder}"));
     std::fs::read_dir(dir)
         .unwrap()
         .flatten()
@@ -262,6 +357,90 @@ fn a_finished_codex_turn_is_idle() {
         source.sample(),
         (Turn::of(TurnState::Idle), vec![Event::Answered])
     );
+}
+
+#[test]
+fn a_turn_a_codex_0_172_queue_wake_starts_is_read_like_any_other() {
+    // Recorded on Codex 0.172.0: the exec turn ends, the duplex wake's queued line starts a
+    // turn (turn_trigger queue), and exec's exit aborts it.
+    let home = Scratch::new("codex-0172-queued");
+    let path = fixture_of("0.172.0", "codex-queued-turn");
+    let mut source = stage(&home, &path, 3, TimeZone::UTC);
+    assert_eq!(
+        source.sample(),
+        (Turn::of(TurnState::Idle), vec![Event::Answered]),
+        "the exec turn ran and completed"
+    );
+    let raw = std::fs::read_to_string(&path).unwrap();
+    let folder = home.0.join(".codex/sessions/2026/10/09");
+    std::fs::write(folder.join(path.file_name().unwrap()), raw).unwrap();
+    let (turn, events) = source.sample();
+    assert_eq!(turn, Turn::of(TurnState::Idle));
+    let [Event::Answered, Event::NoticeTaken { at }] = events.as_slice() else {
+        panic!("the queued turn started and was aborted, and it took a notice: {events:?}");
+    };
+    assert!((at - 1_795_490_656.993).abs() < 0.001, "{at}");
+}
+
+fn notice_turns(home: &Scratch, lines: usize) -> CodexSource {
+    stage(
+        home,
+        &fixture_of("0.172.0", "codex-queue-drains"),
+        lines,
+        TimeZone::UTC,
+    )
+}
+
+#[test]
+fn a_notice_line_in_the_rollout_is_a_turn_taking_it() {
+    // Synthetic, in the shape of the recorded queue turn: a user turn ends, the notice shows
+    // as a user line, and the turn_trigger queue turn follows 10 ms after.
+    let home = Scratch::new("codex-notice-line");
+    let mut source = notice_turns(&home, 3);
+    let (turn, events) = source.sample();
+    assert_eq!(turn, Turn::of(TurnState::Idle));
+    let [Event::Answered, Event::NoticeTaken { at }] = events.as_slice() else {
+        panic!("{events:?}");
+    };
+    assert!((at - 1_795_496_430.05).abs() < 0.001, "{at}");
+    assert_eq!(
+        source.idle_since(),
+        Some(1_795_496_430.0),
+        "the thread went idle when its turn completed"
+    );
+    assert!(source.sample().1.is_empty(), "each event is given once");
+}
+
+#[test]
+fn a_queue_turn_starting_is_a_notice_taken_and_the_thread_is_busy_until_it_ends() {
+    let home = Scratch::new("codex-notice-turn");
+    let mut source = notice_turns(&home, 3);
+    source.sample();
+    let path = fixture_of("0.172.0", "codex-queue-drains");
+    let raw = std::fs::read_to_string(&path).unwrap();
+    let folder = home.0.join(".codex/sessions/2026/10/09");
+    let name = path.file_name().unwrap();
+    let four: String = raw.split_inclusive('\n').take(4).collect();
+    std::fs::write(folder.join(name), four).unwrap();
+    let (turn, events) = source.sample();
+    assert_eq!(turn, Turn::of(TurnState::Busy));
+    let [Event::Answered, Event::NoticeTaken { at }] = events.as_slice() else {
+        panic!("{events:?}");
+    };
+    assert!((at - 1_795_496_430.06).abs() < 0.001, "{at}");
+    assert_eq!(source.idle_since(), None, "a turn runs");
+    std::fs::write(folder.join(name), raw).unwrap();
+    source.sample();
+    assert_eq!(source.idle_since(), Some(1_795_496_440.0));
+}
+
+#[test]
+fn a_user_line_that_is_not_the_notice_takes_nothing() {
+    let home = Scratch::new("codex-notice-other");
+    let path = fixture_of("0.172.0", "codex-user-turn");
+    let mut source = stage(&home, &path, 3, TimeZone::UTC);
+    let (_, events) = source.sample();
+    assert_eq!(events, [Event::Answered], "a typed prompt is no notice");
 }
 
 #[test]
@@ -341,5 +520,170 @@ fn a_failure_the_rollout_held_before_the_adapter_started_is_history() {
         source.sample(),
         (Turn::of(TurnState::Busy), vec![]),
         "the state comes from history, no events"
+    );
+}
+
+#[test]
+fn every_clause_names_a_check_and_a_replay_fixture() {
+    let manifest = manifest();
+    for clause in Clause::ALL {
+        let name = clause.name();
+        assert!(!clause.check().is_empty(), "{name}");
+        let folder = clause.fixture();
+        let prefix = if clause.runtime() == "codex" {
+            "codex-"
+        } else {
+            "claude-"
+        };
+        assert!(folder.starts_with(prefix), "{name}: {folder}");
+        assert!(
+            replay().join(folder).join("manifest.json").is_file(),
+            "{name}: {folder}"
+        );
+        let verified = &manifest["built_against"][clause.runtime()]["clauses"][name];
+        assert!(
+            verified.as_str().and_then(version_key).is_some(),
+            "{name} names no verified_on version: {verified}"
+        );
+    }
+    for runtime in ["claude_code", "codex"] {
+        for name in manifest["built_against"][runtime]["clauses"]
+            .as_object()
+            .unwrap()
+            .keys()
+        {
+            assert!(
+                Clause::of(runtime).any(|c| c.name() == name),
+                "{runtime} names a clause the adapter does not have: {name}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_claude_history_of_two_prompts_needs_the_turn_between_marked_ended() {
+    let home = Scratch::new("claude-turn-end");
+    let target = home.0.join(".claude/projects/-home-user-project");
+    std::fs::create_dir_all(&target).unwrap();
+    let fixture = replay().join(format!(
+        "{}/{SESSION}.jsonl",
+        Clause::ClaudeTranscriptTurnEnd.fixture()
+    ));
+    let path = target.join(format!("{SESSION}.jsonl"));
+    let record = Arc::new(|| json!({"cwd": "/home/user/project"}));
+    std::fs::copy(&fixture, &path).unwrap();
+    let mut source = ClaudeSource::new(SESSION, record.clone(), &home.0, 0.0, chicago());
+    assert_eq!(
+        source.start_contract(),
+        [(Clause::ClaudeTranscriptTurnEnd, Verdict::Pass)]
+    );
+    assert!(source.start_contract().is_empty(), "taken once");
+    assert!(
+        source.contract().is_empty(),
+        "a start result is no run-time report"
+    );
+
+    let unmarked: Vec<String> = read_lines(&fixture)
+        .iter()
+        .filter(|l| claude_turn_mark(l) != Some(true))
+        .map(Value::to_string)
+        .collect();
+    std::fs::write(&path, unmarked.join("\n") + "\n").unwrap();
+    let mut source = ClaudeSource::new(SESSION, record, &home.0, 0.0, chicago());
+    let found = source.start_contract();
+    assert!(
+        matches!(
+            found.as_slice(),
+            [(Clause::ClaudeTranscriptTurnEnd, Verdict::Breach(_))]
+        ),
+        "{found:?}"
+    );
+    assert!(source.contract().is_empty(), "{found:?}");
+}
+
+#[test]
+fn a_codex_user_line_with_no_turn_event_for_ten_minutes_breaches_the_turn_events() {
+    let home = Scratch::new("codex-user-turn");
+    let fixture = fixture_of("0.172.0", "codex-user-turn");
+    let folder = home.0.join(".codex/sessions/2026/11/24");
+    std::fs::create_dir_all(&folder).unwrap();
+    let path = folder.join(fixture.file_name().unwrap());
+    std::fs::copy(&fixture, &path).unwrap();
+    let thread = "01a00000-0000-7000-8000-000000000004";
+    let mut source = CodexSource::new(thread, &home.0, 0.0, TimeZone::UTC);
+    assert_eq!(
+        source.start_contract(),
+        [(Clause::CodexRolloutTurnEvents, Verdict::Pass)],
+        "the 0.172.0 history marks its turn"
+    );
+    assert!(
+        source.contract().is_empty(),
+        "a start result is no run-time report"
+    );
+    let append = |line: Value| {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        writeln!(f, "{line}").unwrap();
+    };
+    // After the turn completed: a user line 11 minutes old, and no turn began.
+    let user = read_lines(&fixture)[1].clone();
+    let mut late = user.clone();
+    let then = jiff::Timestamp::now() - jiff::SignedDuration::from_secs(660);
+    late["timestamp"] = json!(then.to_string());
+    append(late);
+    source.sample();
+    let found = source.contract();
+    assert!(
+        matches!(
+            found.as_slice(),
+            [(Clause::CodexRolloutTurnEvents, Verdict::Breach(_))]
+        ),
+        "{found:?}"
+    );
+    source.sample();
+    assert!(source.contract().is_empty(), "one breach per silence");
+    let mut started = read_lines(&fixture)[0].clone();
+    started["timestamp"] = json!(jiff::Timestamp::now().to_string());
+    append(started);
+    source.sample();
+    assert_eq!(
+        source.contract(),
+        [(Clause::CodexRolloutTurnEvents, Verdict::Pass)]
+    );
+}
+
+#[test]
+fn a_codex_turn_event_after_a_passing_history_is_still_a_run_check_pass() {
+    let home = Scratch::new("codex-run-pass");
+    let fixture = fixture_of("0.172.0", "codex-user-turn");
+    let folder = home.0.join(".codex/sessions/2026/11/24");
+    std::fs::create_dir_all(&folder).unwrap();
+    let path = folder.join(fixture.file_name().unwrap());
+    std::fs::copy(&fixture, &path).unwrap();
+    let thread = "01a00000-0000-7000-8000-000000000004";
+    let mut source = CodexSource::new(thread, &home.0, 0.0, TimeZone::UTC);
+    assert_eq!(
+        source.start_contract(),
+        [(Clause::CodexRolloutTurnEvents, Verdict::Pass)]
+    );
+    // The broker closes a run breach only on a pass from the run check, which a start pass
+    // is not: the first turn the run sees marked reports its own pass.
+    let mut started = read_lines(&fixture)[0].clone();
+    started["timestamp"] = json!(jiff::Timestamp::now().to_string());
+    {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        writeln!(f, "{started}").unwrap();
+    }
+    source.sample();
+    assert_eq!(
+        source.contract(),
+        [(Clause::CodexRolloutTurnEvents, Verdict::Pass)]
     );
 }

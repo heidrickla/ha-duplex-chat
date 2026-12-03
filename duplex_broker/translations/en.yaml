@@ -52,12 +52,27 @@ configuration:
   hold_after:
     name: Hold after
     description: Unread closures in a row before delivery to that session is held until it reads or registers again.
+  binding_idle_hours:
+    name: Session idle window (hours)
+    description: Hours since the last heartbeat or registration before a session is hidden from pickers. A new claim or registration shows it again.
+  delivery_gone_hours:
+    name: Gone session window (hours)
+    description: An open delivery ends when its session has not been seen, and the delivery has not changed, for this many hours. A queued one ends failed and one in flight uncertain, with the reason, and the sender is told.
   connector_url:
     name: ChatGPT connector origin
     description: The public HTTPS origin ChatGPT reaches the connector at. Empty turns the connector off.
   connector_member_title:
     name: ChatGPT member title
     description: The name the ChatGPT connector goes by in the chat. No other session may take it.
+  connector_allowed_origins:
+    name: ChatGPT connector browser origins
+    description: Browser origins allowed to call the connector's /mcp. A request with any other Origin header gets 403; requests without one, such as ChatGPT's, pass. Empty by default.
+  breach_orchestrators:
+    name: Breach orchestrators
+    description: The workspace folder of the sessions that orchestrate, per provider. A runtime breach of Claude Code is sent first to a live Codex session in the codex folder, one of Codex to a live Claude session in the claude folder.
+  breach_repository:
+    name: Adapter repository
+    description: Where a runtime breach's fixer finds the adapter's source, named in each breach it is sent.
 network:
   8790/tcp: Chat clients and session adapters
   8791/tcp: ChatGPT connector

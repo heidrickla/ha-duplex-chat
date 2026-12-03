@@ -45,7 +45,7 @@ flowchart TB
 | Database | Durable messages, receipts, session bindings, replay cursors | SQLite WAL on local disk |
 | Claude and Codex task adapter | Registration, claim, wake, turn state, usage limits, replies | The `duplex` binary (`crates/duplex`): the adapter and its MCP server in one process per session |
 | Codex app-server adapter | Native thread IDs, turns, streamed items, interruption | `adapters/codex/duplex_codex.py`: JSON-RPC over the stdio of its own `codex app-server` |
-| Collaboration tools | Agent send/receive/status operations | The fourteen `bridge_*` tools of `duplex mcp`, backed by the broker's adapter API |
+| Collaboration tools | Agent send/receive/status operations | The fifteen `bridge_*` tools of `duplex mcp`, backed by the broker's adapter API |
 
 Run the broker independently from the MCP processes: each stdio MCP client has its own process and session state. An in-memory queue inside one MCP instance cannot connect both agents, so the broker is the cross-agent conversation store.
 
@@ -53,7 +53,7 @@ Use one authoritative broker writer and per-session dispatch lock. Do not add Re
 
 ## Direct conversations
 
-A conversation has `kind: group | direct`. A direct conversation has exactly the owner and one specific session binding as members, not every session belonging to that provider. Opening a DM reuses that binding and native session; it does not spawn a replacement model or create a second controller. The same binding may participate in several conversations. A session may also have a DM without participating in any group.
+A conversation has `kind: group | direct | notices`. A notices conversation holds one sender's status notices for one session; it creates no delivery and the session reads it on demand (adapter contract, Notices). A service's request, which a session must answer, goes into the service's direct conversation with that session and is delivered like any message; the session's reply there is the request's answer, which the service reads by the request's key (adapter contract, Service requests). A direct conversation has exactly the owner and one specific session binding as members, not every session belonging to that provider. Opening a DM reuses that binding and native session; it does not spawn a replacement model or create a second controller. The same binding may participate in several conversations. A session may also have a DM without participating in any group.
 
 The sidebar separates Groups from Direct messages. The active header and composer always show the selected conversation and recipient. Direct conversations lock the recipient to that session and hide peer-consultation controls. Switching views preserves separate drafts; arriving background replies increment that conversation's unread count without changing the selected view.
 
@@ -80,6 +80,8 @@ Use a controlled App Server for bridge-managed tasks. For existing tasks, first 
 
 Initialize once per protocol connection. Preserve the returned native task/turn/item identities. Use `turn/steer` with `expectedTurnId`; reject stale-turn requests. Handle approval requests on their originating connection. Bind generated schemas to the tested runtime version. See the [official App Server reference](https://developers.openai.com/codex/app-server/).
 
+A Codex desktop task is woken with `codex queue --resume`, which exits 0 once the line is queued, even when the desktop app holds the thread. The line shows in the rollout only when a turn takes it, as a user line with `turn_trigger` `queue`, which the desktop starts a moment after its own `task_complete`. A line per message, plus the wake ladder's re-wakes, stacked identical lines in one thread, so a Codex task has one line in its queue at a time. The notice names no message (`duplex-chat: you have mail; read it with bridge_receive and reply with bridge_send.`). The line is modelled apart from the session's unread deliveries: queued, taken by a turn, gone when that turn ends; a read does not clear it. While one is queued or running, the broker keeps a handed-over delivery `accepted` with the reason `queued`, the ladder asks for no re-wake and does not close the delivery (up to 12 hours past its close time), and the adapter sends no line. When a session has unread deliveries and no line is queued, a line goes out: after a turn ended unread or a failed send by a sample (at most twice between reads), for a new delivery or a ladder re-wake whatever the count. One `bridge_receive` drains every delivery the broker hands out behind the one it was woken for. Whether the line is still queued is read from Codex's own queue store each sample, not assumed from the send: Codex can drop a queued line without a turn (the desktop deletes or edits queued lines), and a line gone 30 s with no turn taking it is replaced. The clause `codex.queue.drains` (adapter-contract.md, Runtime contract) flags a line Codex's queue still holds after the thread sat idle for 120 s of counted samples, which the broker takes as a guess.
+
 ### Claude
 
 Installed Claude Code observed: `2.1.281`. Its CLI exposes streamed JSON input/output, saved-session resume, background sessions, and terminal attach. Terminal attach alone is not evidence of a supported web protocol.
@@ -90,7 +92,9 @@ The adapter advertises message-level output only. A session reply is its own `br
 
 ### Capability handshake
 
-Each binding declares `receive_messages`, `publish_replies`, `stream_text`, `observe_activity`, `steer`, `interrupt`, `relay_approvals`, `resume_history`, and `attach_live`. Values are `verified`, `unsupported`, or `unverified`, with runtime version and last verification time. The UI enables controls only for verified capabilities. On a version change, invalidate the affected claims and run the adapter compatibility checks.
+Each binding declares `receive_messages`, `publish_replies`, `stream_text`, `observe_activity`, `steer`, `interrupt`, `relay_approvals`, `resume_history`, and `attach_live`. Values are `verified`, `unsupported`, or `unverified`, with runtime version and last verification time. The UI enables controls only for verified capabilities.
+
+A runtime version change invalidates nothing by itself. The adapter checks the runtime contract (`adapter-contract.md`, Runtime contract): named clauses such as `codex.queue.flags` and `claude.inbox.accepts`, probed at start and judged again on each wake or sample. Registration carries the start-check verdicts, a run-time breach goes to `POST /api/adapter/runtime`, and a host that cannot bind reports its start-check breach to `POST /api/adapter/unbound`. The broker records one live breach per runtime, version, clause and check (`start` or `run`), and a pass counts only toward a breach of its own check. A breach is open, fixed or closed, and one transition function announces each change once. Only the adapter's own breach verdict holds sessions: the session that reported it, and the whole version once a second session confirms the same clause from the same check, never an adapter newer than the newest that showed it; faults on several sessions, correlated failed reads and stale records are advisory and only logged and flagged. The first newer adapter that passes the clause fixes the breach and sets an adapter floor for that runtime version and clause; a session below a floor is held at registration and claim until its adapter is updated, whatever the breach's state, and the floor stays until the owner drops it. The breach is flagged to a working session of the other provider so it can fix the adapter. A release whose clauses hold runs unreviewed, with no warning.
 
 No automatic process termination or duplicate resume on attach failure. A registry file, PID, or old transcript establishes a candidate session only. Bind an endpoint, native session identity, process start identity, workspace, and broker-issued lease generation together; validate liveness before delivery.
 
@@ -114,7 +118,7 @@ Peer output is attributed external data, not a new instruction from the owner. A
 
 | Table | Essential fields and constraints |
 |---|---|
-| `conversations` | ID, kind `group` or `direct`, title, owner, mode, policy version, budget, paused state; direct mode excludes peer relay |
+| `conversations` | ID, kind `group`, `direct` or `notices`, title, read mark (`read_seq`, notices only), owner, mode, policy version, budget, paused state; direct mode excludes peer relay |
 | `session_bindings` | participant, provider, native ID, workspace, endpoint reference, capabilities, heartbeat, lease generation; one active controlling binding per native session, independent of conversation membership |
 | `conversation_members` | conversation, user or binding, role; a DM has exactly its owner and one binding; unique active DM per `(owner, binding)` |
 | `messages` | ID, conversation, actor, text, recipients, causal parent, timestamp; unique `(actor, client_message_id)`; retries with different content or conversation are rejected |
@@ -155,7 +159,7 @@ Server events carry `event_id`, `conversation_id`, `seq`, `type`, `timestamp`, `
 | `POST /api/approvals/{id}/decision` | Human-only scoped allow/deny; reject stale or duplicate decisions |
 | `POST /api/conversations/{id}/collaboration` | Group-only, human-only start/pause/stop and budget changes |
 
-MCP tools (`duplex mcp`, fourteen in all): `bridge_status`, `bridge_send`, `bridge_receive`, `bridge_members`, `bridge_history`, `bridge_message` and `bridge_register` carry messages, and the seven `bridge_task_*` tools handle delegated work. Callers are restricted to their conversation memberships and permitted recipients. Replies are bound to the originating delivery; a different conversation, a group destination for a DM reply, or a peer recipient from a DM is refused. Browser authentication, approval decisions and arbitrary session control are not agent tools.
+MCP tools (`duplex mcp`, fifteen in all): `bridge_status`, `bridge_send`, `bridge_receive`, `bridge_members`, `bridge_history`, `bridge_message` and `bridge_register` carry messages, `bridge_notices` reads the status notices services post, and the seven `bridge_task_*` tools handle delegated work. Callers are restricted to their conversation memberships and permitted recipients. Replies are bound to the originating delivery; a different conversation, a group destination for a DM reply, or a peer recipient from a DM is refused. Browser authentication, approval decisions and arbitrary session control are not agent tools.
 
 ## Delivery and recovery
 

@@ -1,0 +1,1 @@
+{"runtime": "claude", "version": "2.1.321", "source": "~/.claude/projects/<cwd slug>/<session id>.jsonl", "constructed": true, "note": "Synthetic: two prompts with the turn between them ended by the reply's end_turn and the stop hooks, the shapes the background-work replay writes, with example ids."}

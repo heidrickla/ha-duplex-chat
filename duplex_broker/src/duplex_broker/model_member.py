@@ -224,9 +224,12 @@ def _post(
         method="POST",
     )
     try:
+        # nosemgrep: dynamic-urllib-use-detected -- the model URL comes from the add-on's settings
         with urllib.request.urlopen(request, timeout=config.timeout) as response:
             doc = json.loads(response.read())
     except urllib.error.HTTPError as exc:
+        # An HTTPError holds the response's file; Python 3.14 warns when one is left to the collector.
+        exc.close()
         if exc.code == 503:
             raise ModelRefused(f"{config.title} is busy. Try again in a minute.") from exc
         if exc.code == 400:

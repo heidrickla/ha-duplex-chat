@@ -19,3 +19,6 @@
 *.jpg  binary
 *.pdf  binary
 *.db   binary
+
+# Recorded runtime output stays byte for byte, trailing spaces included.
+crates/duplex/tests/fixtures/replay/** -whitespace

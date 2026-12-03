@@ -102,6 +102,59 @@ def test_the_gate_keeps_fifo_behind_a_held_head(store: Store) -> None:
     assert claimed is not None and claimed[0].id == held
 
 
+# A service request is a turn of its own.
+
+REQUEST_CASES = [
+    (head, in_flight, mode, turn)
+    for head in ("owner", "request")
+    for in_flight in ("none", "dispatching", "owner accepted", "request accepted")
+    for mode in (("auto", "queue", "restart", "steer") if head == "owner" else ("queue",))
+    for turn in ("idle", "busy", "waiting", "unknown")
+]
+
+
+def request_expected(head: str, in_flight: str, mode: str, turn: str) -> bool:
+    """The claim gate with requests, as the contract states it: nothing goes out while a request is in flight,
+    and a request goes out only with nothing in flight and no busy or waiting turn."""
+    if in_flight == "request accepted":
+        return False
+    if head == "request":
+        return in_flight == "none" and turn not in ("busy", "waiting")
+    return expected(True, "accepted" if in_flight == "owner accepted" else in_flight, mode, turn)
+
+
+def ask(store: Store, binding: Binding, key: str) -> str:
+    record, _ = store.post_request("forge-queue", binding.id, key, f"question {key}")
+    return str(record["delivery"]["id"])
+
+
+@pytest.mark.parametrize(("head", "in_flight", "mode", "turn"), REQUEST_CASES)
+def test_a_request_never_shares_a_turn(store: Store, head: str, in_flight: str, mode: str, turn: str) -> None:
+    binding = bind(store, WITH_STEER)
+    if in_flight != "none":
+        if in_flight == "request accepted":
+            ask(store, binding, "first")
+        else:
+            send(store, binding, "auto", "first")
+        first = store.claim_next(binding.id, binding.lease_generation)
+        assert first is not None
+        if in_flight != "dispatching":
+            store.transition(first[0].id, binding.id, binding.lease_generation, "accepted")
+    queued = ask(store, binding, "head") if head == "request" else send(store, binding, mode, "head")
+    store.set_turn_state(binding.id, turn, None)
+    claimed = store.claim_next(binding.id, binding.lease_generation)
+    assert (claimed is not None) == request_expected(head, in_flight, mode, turn)
+    if claimed is not None:
+        assert claimed[0].id == queued
+
+
+def test_a_request_is_stored_in_queue_mode(store: Store) -> None:
+    binding = bind(store, WITH_STEER)
+    ask(store, binding, "one")
+    claimed = store.claim_next(binding.id, binding.lease_generation)
+    assert claimed is not None and claimed[1].mode == "queue"
+
+
 # A claim carries the adapter's current reading of its turn.
 
 

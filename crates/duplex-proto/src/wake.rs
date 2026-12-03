@@ -13,9 +13,28 @@ pub fn wake_line(session: &str, message: &str, kind: &str) -> String {
     )
 }
 
+/// The one wake line a Codex thread gets while none is outstanding: no message and no id, so a
+/// thread holds at most one however many messages wait. The messages reach the session through
+/// `bridge_receive`.
+pub const NOTICE_LINE: &str =
+    "duplex-chat: you have mail; read it with bridge_receive and reply with bridge_send.";
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_notice_names_no_message() {
+        assert_eq!(
+            NOTICE_LINE,
+            "duplex-chat: you have mail; read it with bridge_receive and reply with bridge_send."
+        );
+        assert!(
+            !NOTICE_LINE.chars().any(|c| c.is_ascii_digit()),
+            "no session, message or conversation id"
+        );
+        assert!(NOTICE_LINE.contains("bridge_receive"));
+    }
 
     #[test]
     fn the_line_carries_only_ids_and_the_kind() {

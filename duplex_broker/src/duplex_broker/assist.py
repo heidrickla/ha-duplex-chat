@@ -76,9 +76,11 @@ class AssistClient:
             self.url, data=json.dumps(body).encode(), headers=self._headers, method="POST"
         )
         try:
+            # nosemgrep: dynamic-urllib-use-detected -- the assist URL comes from the add-on's settings
             with urllib.request.urlopen(request, timeout=self._timeout) as response:
                 text = response.read().decode()
         except urllib.error.HTTPError as exc:
+            exc.close()
             raise AssistUnavailable(f"HTTP {exc.code} from Home Assistant") from exc
         except (urllib.error.URLError, OSError) as exc:
             raise AssistUnavailable("Home Assistant is not reachable") from exc

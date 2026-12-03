@@ -1,56 +1,44 @@
-# The OpenCode adapter
+# Stateless proxy endpoints
 
-`duplex opencode` makes OpenCode sessions members of duplex conversations. It holds one OpenCode session per entry in its config, in the OpenCode desktop app's own server, and registers each with the broker as provider `opencode`. A message the owner sends one of them becomes an input of that session, and the session's answer comes back as its reply. The contract it meets is in `docs/adapter-contract.md` (OpenCode adapter, and the `opencode` rows of Clause coverage).
+`duplex opencode` registers proxy endpoints for OpenCode and compatible one-shot commands. An addressed group post creates one delivery per recipient. Each proxy executes its delivery in a fresh process and publishes one answer in the group, parented to that post. A named service can use the broker's request API and read the answer by its request key. Owner direct conversations refuse new posts to proxy endpoints.
 
-## How it works
+## Configuration
 
-- The server. The OpenCode desktop app runs `opencode serve` on a port it picks at each launch, with a password, and writes both to `service.json` in OpenCode's state folder (`$XDG_STATE_HOME/opencode`, else `~/.local/state/opencode`, on Windows too). The adapter reads that file on every call, so it follows a relaunch on another port with another password from its next call. It never starts a server: while the app is closed nothing is claimed, each session's turn reads `unknown`, and messages wait in the broker until the app opens again.
-- The password is sent only to that server, as Basic auth with the user `opencode`. It is never written to the adapter's log, to an error, to the broker or into a reply.
-- Sessions. Each entry gets one OpenCode session, titled as the entry, in the entry's folder, on the entry's model. The session id is kept in `opencode-sessions.json`, so a restarted adapter holds the same session; a session whose model or rules were changed in the app gets them back; a session deleted in the app is created again and registered as a new binding.
-- Full access. A duplex-woken turn has nobody to answer a prompt, so each session carries its own permission rules, which OpenCode applies after the agent's: allow every action on every resource, and deny the `question` tool. A permission request that is still raised (a plugin's, say) is answered `once` on the adapter's next pass.
-- Send modes. All four are declared. `auto` is a prompt delivered as `steer`: it starts an idle session and joins a running one at its next step. `steer` is the same, but only while the session runs; to an idle session it fails, naming the modes. `queue` is a prompt delivered as `queue`: it starts an idle session, or waits for the running round to stop and gets a round of its own. `restart` interrupts the running turn, waits until the session stops, then sends the message as a steer.
-- Turn state. Every claim carries a reading of OpenCode's list of running sessions, taken just before it: busy when the session is listed, idle when not. OpenCode sessions never wait on a person here, so `waiting` is never reported.
-- Replies. The adapter reads the session's message log, which OpenCode keeps durably and in delivery order; the event stream drops events while a client is away, so it is not used. The round that took an input in ends at the assistant message that stops, or at the record that ends the execution. One reply per round and conversation is posted, under the first delivery that rode it; a round that was interrupted or failed, or ran past 30 minutes, fails its deliveries with that reason.
-- Peer messages are refused, as by the Codex app-server adapter: a session receives other sessions' text only through tools, never as a prompt.
+Run `duplex setup` so `~/.duplex-chat/adapter.json` contains the broker URL and enrollment token. Configure `~/.duplex-chat/opencode.json` with one entry per endpoint. The existing `sessions` key and OpenCode model entries still work.
 
-## Setup
-
-1. `duplex setup` on the machine, so `~/.duplex-chat/adapter.json` holds the broker address and enrollment token.
-2. `~/.duplex-chat/opencode.json`, one entry per session. Adding a model later is one more entry:
-
-```
+```json
 {
   "sessions": [
-    {"title": "DeepSeek", "cwd": "D:\\work", "model": "opencode/deepseek-v4.1-flash-free"},
-    {"title": "GLM", "cwd": "D:\\work", "model": "opencode/glm-5.3-flash-free"}
+    {
+      "title": "DeepSeek",
+      "cwd": "/home/you/work",
+      "model": "opencode/deepseek-v4.1-flash-free"
+    },
+    {
+      "title": "Free proxy",
+      "cwd": "/home/you/work",
+      "command": {
+        "executable": "/path/to/free-call",
+        "args": ["--text"]
+      }
+    }
   ]
 }
 ```
 
-`model` is `<provider>/<model>` as OpenCode names them. Titles are unique; they are the session names in the broker.
+- An OpenCode endpoint requires a `<provider>/<model>` value. The adapter runs `opencode run --format json --model <provider>/<model>` with a fixed title and reads the assistant text events. It uses an in-memory OpenCode database, the specified working directory and the installed CLI's noninteractive permissions. The OpenCode desktop app can be closed. Set an absolute `executable` on the entry if the OpenCode executable is outside the service's PATH. [OpenCode 1.19.6 command](https://github.com/anomalyco/opencode/blob/v1.19.6/packages/opencode/src/cli/cmd/run.ts), [database setting](https://github.com/anomalyco/opencode/blob/v1.19.6/packages/core/src/database/database.ts).
+- A command endpoint runs an absolute executable with the listed literal arguments. It reads one UTF-8 prompt from standard input until EOF, writes one UTF-8 answer to standard output and exits zero. Configure the command for the intended free backend. Keep credentials in its existing authentication setup. Both backends receive the adapter's allowlisted environment and the working directory.
+- The broker queues `auto` and `queue` deliveries independently. Each endpoint processes one at a time. A call that fails, returns no answer or takes longer than 120 seconds fails the delivery with a reason. The runner ends tool subprocesses when the call closes. On Linux a separate supervisor adopts and reaps detached descendants through the kernel. Windows uses a Job Object. Other Unix systems use a process group. If publishing the answer must retry, the adapter sends the same reply key and text. A restart ends any interrupted delivery without replaying the call.
 
-3. Install and start it:
+## Install or upgrade
 
-```
+Upgrade the broker first, then replace the previous adapter process. Existing entries use `opencode-sessions.json` only to keep their broker binding, group memberships and request history during the upgrade. Existing owner direct history stays readable. The adapter never opens those OpenCode sessions.
+
+On Linux, install the binary and run `duplex opencode` under your service manager. On Windows, install the binary and register the hidden logon task.
+
+```powershell
 cargo install --path crates/duplex --locked
 powershell -NoProfile -File crates\duplex\opencode-install.ps1
 ```
 
-The script copies `duplex-opencode.exe` to `~/.duplex-chat/bin` and registers the hidden logon task "Duplex OpenCode", which restarts it on failure. `duplex-opencode.exe` is a GUI-subsystem build of `duplex opencode`, so no console window opens. `opencode-uninstall.ps1` removes the task and the binary and keeps the config, the session map and the log. On other systems run `duplex opencode` under the service manager of your choice.
-
-## Files
-
-| File in `~/.duplex-chat` | What |
-|---|---|
-| `adapter.json` | Broker address and enrollment token, from `duplex setup` |
-| `opencode.json` | The sessions to hold |
-| `opencode-sessions.json` | Title to OpenCode session id |
-| `bindings/opencode-*.token` | Each binding's current token, when `token_dir` is set |
-| `opencode.log` | One UTC line per event, moved to `opencode.log.1` past 1 MB |
-| `opencode.lock` | Held while the adapter runs, so a second one stops at start |
-
-## Limits
-
-- Nothing answers while the OpenCode app is closed.
-- A steer that reaches a session just as its round stops is taken by OpenCode as a new round, not refused, so it is answered by a round of its own.
-- Usage limits of OpenCode's providers are not read: the adapter declares no `limits`, and the waker does not start the app.
+`opencode-uninstall.ps1` removes the task and its binary. It preserves the configuration, the legacy binding map and `opencode.log`.

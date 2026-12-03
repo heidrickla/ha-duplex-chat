@@ -173,52 +173,65 @@ def trio(store: Store, mode: Mode = "user_directed") -> tuple[Binding, Binding, 
     return claude, codex, third, group.id
 
 
-def test_a_directed_group_delivers_no_peer_message(store: Store) -> None:
+def test_a_session_addresses_a_peer_without_a_grant(store: Store) -> None:
     claude, codex, _, group = trio(store)
     agent = Actor.binding(claude.id)
     asked = store.post_message(OWNER, group, cid(), "status?", [claude.id])
 
     reply = store.post_message(agent, group, cid(), "a reply to the group", parent_id=asked.message.id)
     assert reply.deliveries == ()
-    with pytest.raises(Forbidden):
-        store.post_message(agent, group, cid(), "ask codex", [codex.id], asked.message.id)
+    assert store.get_conversation(OWNER, group).mode == "user_directed"
     with pytest.raises(Invalid):
         store.post_message(agent, group, cid(), "ask myself", [claude.id], asked.message.id)
 
+    peer = store.post_message(agent, group, cid(), "ask codex\nabout the backup", [codex.id])
+    assert [d.binding_id for d in peer.deliveries] == [codex.id]
+    assert store.get_conversation(OWNER, group).mode == "collaborate"
+    started = store.collaboration(OWNER, group)
+    assert started is not None
+    assert (started.objective, started.max_turns, started.turns_used, started.active) == (
+        f"{claude.title}: ask codex",
+        12,
+        1,
+        True,
+    )
+    assert started.expires_at - started.started_at == 60 * 60
+    [event] = [e for e in store.events_after(OWNER, group) if e.type == "collaboration.started"]
+    assert event.actor == agent
+
 
 def test_consult_is_one_question_and_one_answer_per_owner_message(store: Store) -> None:
-    claude, codex, third, group = trio(store, "consult")
+    claude, codex, _, group = trio(store, "consult")
     a, b = Actor.binding(claude.id), Actor.binding(codex.id)
     root = store.post_message(OWNER, group, cid(), "is the backup current?", [claude.id]).message
 
-    with pytest.raises(Forbidden):
-        store.post_message(a, group, cid(), "no parent", [codex.id])
-    with pytest.raises(Forbidden):
-        store.post_message(b, group, cid(), "not asked of me", [claude.id], root.id)
     question = store.post_message(a, group, cid(), "codex, when did it last run?", [codex.id], root.id)
     assert [d.binding_id for d in question.deliveries] == [codex.id]
     assert (question.message.root_id, question.message.depth) == (root.id, 1)
-    with pytest.raises(Forbidden):
-        store.post_message(a, group, cid(), "a second question", [third.id], root.id)
-
-    with pytest.raises(Forbidden):
-        store.post_message(b, group, cid(), "answer to a bystander", [third.id], question.message.id)
-    with pytest.raises(Forbidden):
-        store.post_message(
-            Actor.binding(third.id), group, cid(), "not mine", [claude.id], question.message.id
-        )
     answer = store.post_message(b, group, cid(), "04:31 today", [claude.id], question.message.id)
     assert [d.binding_id for d in answer.deliveries] == [claude.id]
     assert (answer.message.root_id, answer.message.depth) == (root.id, 2)
-    with pytest.raises(Forbidden):
-        store.post_message(b, group, cid(), "a second answer", [claude.id], question.message.id)
-    with pytest.raises(Forbidden):
-        store.post_message(a, group, cid(), "a third hop", [codex.id], answer.message.id)
-
     summary = store.post_message(a, group, cid(), "Backup ran at 04:31.", parent_id=answer.message.id)
     assert summary.deliveries == ()
+    assert store.get_conversation(OWNER, group).mode == "consult"
+    assert store.collaboration(OWNER, group) is None
     fresh = store.post_message(OWNER, group, cid(), "and the one before?", [claude.id]).message
     assert store.post_message(a, group, cid(), "codex, the previous run?", [codex.id], fresh.id).deliveries
+    assert store.collaboration(OWNER, group) is None
+
+
+def test_a_peer_message_outside_consult_starts_a_collaboration(store: Store) -> None:
+    claude, codex, third, group = trio(store, "consult")
+    a, b = Actor.binding(claude.id), Actor.binding(codex.id)
+    root = store.post_message(OWNER, group, cid(), "is the backup current?", [claude.id]).message
+    question = store.post_message(a, group, cid(), "when did it last run?", [codex.id], root.id).message
+
+    bystander = store.post_message(b, group, cid(), "third, do you know?", [third.id], question.id)
+    assert [d.binding_id for d in bystander.deliveries] == [third.id]
+    collaboration = store.collaboration(OWNER, group)
+    assert collaboration is not None and collaboration.active and collaboration.turns_used == 1
+    assert store.post_message(a, group, cid(), "a second question", [third.id], root.id).deliveries
+    assert store.collaboration(OWNER, group).turns_used == 2  # type: ignore[union-attr]
 
 
 def test_a_paused_group_delivers_no_peer_message(store: Store) -> None:
@@ -269,9 +282,25 @@ def test_a_collaboration_stops_at_its_turn_limit(store: Store) -> None:
     assert (stopped.active, stopped.turns_used, stopped.stopped_reason) == (False, 3, "turn limit")
     assert store.get_conversation(OWNER, group).mode == "user_directed"
     assert event_types(store, group).count("collaboration.stopped") == 1
+    # The turn limit closes a window, not the coordination: the next peer message opens another at once.
+    assert store.post_message(b, group, cid(), "agreed", [claude.id]).deliveries
+    renewed = store.collaboration(OWNER, group)
+    assert renewed is not None and renewed.active and renewed.turns_used == 1
+    assert store.get_conversation(OWNER, group).mode == "collaborate"
+
+
+def test_a_session_cannot_restart_what_the_owner_stopped(tmp_path: Path) -> None:
+    # The clock stands still: the stop and the owner's next message share one reading, as they can on Windows.
+    store = Store(tmp_path / "broker.db", now=Clock())
+    claude, codex, _, group = trio(store)
+    a = Actor.binding(claude.id)
+    store.post_message(a, group, cid(), "codex, a question", [codex.id])
+    store.stop_collaboration(OWNER, group)
     with pytest.raises(Forbidden):
-        store.post_message(b, group, cid(), "agreed", [claude.id])
-    assert store.post_message(b, group, cid(), "Agreed on 05:00.").deliveries == ()
+        store.post_message(a, group, cid(), "and again", [codex.id])
+    store.post_message(OWNER, group, cid(), "go on", [claude.id])
+    assert store.post_message(a, group, cid(), "and again", [codex.id]).deliveries
+    store.close()
 
 
 def test_a_collaboration_stops_at_its_deadline(tmp_path: Path) -> None:
@@ -284,13 +313,13 @@ def test_a_collaboration_stops_at_its_deadline(tmp_path: Path) -> None:
     assert store.expire_collaborations() == 0
 
     clock.t += 5 * 60
-    with pytest.raises(Forbidden):
-        store.post_message(a, group, cid(), "after the deadline", [codex.id])
-    stopped = store.collaboration(OWNER, group)
-    assert stopped is not None
-    assert (stopped.active, stopped.stopped_reason, stopped.turns_used) == (False, "time limit", 1)
+    late = store.post_message(a, group, cid(), "after the deadline", [codex.id])
+    assert late.deliveries
+    stops = [e for e in store.events_after(OWNER, group) if e.type == "collaboration.stopped"]
+    assert [(e.payload["reason"], e.payload["turns_used"]) for e in stops] == [("time limit", 1)]
+    restarted = store.collaboration(OWNER, group)
+    assert restarted is not None and restarted.active and restarted.turns_used == 1
     assert store.expire_collaborations() == 0
-    assert event_types(store, group).count("collaboration.stopped") == 1
     store.close()
 
 
@@ -306,7 +335,7 @@ def test_the_sweep_stops_an_expired_collaboration_without_traffic(tmp_path: Path
 
 
 def test_only_the_owner_steers_modes_and_only_in_groups(store: Store) -> None:
-    claude, codex, _, group = trio(store)
+    claude, _, _, group = trio(store)
     agent = Actor.binding(claude.id)
     direct = store.open_direct("owner", claude.id)
 
@@ -331,8 +360,6 @@ def test_only_the_owner_steers_modes_and_only_in_groups(store: Store) -> None:
     collaboration = store.collaboration(OWNER, group)
     assert collaboration is not None
     assert (collaboration.active, collaboration.stopped_reason) == (False, "mode changed")
-    with pytest.raises(Forbidden):
-        store.post_message(agent, group, cid(), "no owner message to consult on", [codex.id])
 
     store.start_collaboration(OWNER, group, "second objective")
     assert store.stop_collaboration(OWNER, group).mode == "user_directed"
@@ -473,7 +500,7 @@ def test_one_active_binding_per_native_session(store: Store) -> None:
     c = bind(store, "claude", native="thread-1")
     assert a.id == b.id
     assert c.id != a.id
-    store.deactivate_binding(a.id)
+    store.retire_binding(OWNER, a.id)
     fresh = bind(store, "codex", native="thread-1")
     assert fresh.id != a.id
     with pytest.raises(Invalid):
@@ -489,7 +516,7 @@ def test_reconnect_rotates_the_adapter_token(store: Store) -> None:
     assert store.authenticate(new_token).lease_generation == again.lease_generation
     with pytest.raises(Forbidden):
         store.authenticate(old_token)
-    store.deactivate_binding(first.id)
+    store.retire_binding(OWNER, first.id)
     with pytest.raises(Gone):
         store.authenticate(new_token)
 
@@ -634,14 +661,16 @@ def test_a_reopened_group_does_not_resume_a_collaboration_past_its_deadline(tmp_
     store.set_archived(OWNER, group, True)
 
     clock.t += 6 * 60
-    with pytest.raises(Forbidden):
-        store.post_message(a, group, cid(), "too late to address", [claude.id])
-    assert store.get_conversation(OWNER, group).archived  # the refused post changed nothing
     store.post_message(a, group, cid(), "a reply to the group")
     conversation = store.get_conversation(OWNER, group)
     assert not conversation.archived and conversation.mode == "user_directed"
     stopped = store.collaboration(OWNER, group)
     assert stopped is not None and not stopped.active and stopped.stopped_reason == "group removed"
+
+    fresh = store.post_message(a, group, cid(), "claude, a new question", [claude.id])
+    assert fresh.deliveries
+    started = store.collaboration(OWNER, group)
+    assert started is not None and started.active and started.objective.startswith(codex.title)
     store.close()
 
 
@@ -935,15 +964,18 @@ def test_the_owner_is_not_told_of_deliveries_his_own_retire_ended(store: Store) 
     assert [c.title for c in store.conversations_for(OWNER) if c.title == "Duplex broker"] == []
 
 
-def test_another_users_message_gets_no_notice(store: Store) -> None:
+def test_a_services_message_gets_no_notice(store: Store) -> None:
     claude = bind(store)
     direct = store.open_direct("job-queue", claude.id)
-    store.post_message(Actor.user("job-queue"), direct.id, cid(), "[job-queue status data] ok", [claude.id])
+    store.post_message(
+        Actor.service("job-queue"), direct.id, cid(), "[job-queue status data] ok", [claude.id]
+    )
     claimed = store.claim_next(claude.id, claude.lease_generation)
     assert claimed is not None
     store.transition(claimed[0].id, claude.id, claude.lease_generation, "failed", None, "wake failed")
-    assert store.conversations_for(OWNER) == []
-    assert len(accepted(store, Actor.user("job-queue"), direct.id)) == 1
+    # The owner sees the service's own conversation, and no failure notice was posted to the owner.
+    assert [c.id for c in store.conversations_for(OWNER)] == [direct.id]
+    assert len(accepted(store, Actor.service("job-queue"), direct.id)) == 1
 
 
 @pytest.mark.parametrize(

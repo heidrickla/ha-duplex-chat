@@ -12,10 +12,13 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+mod session_ids;
+
 pub const USAGE: &str = "\
 duplex owner enroll --broker <url> --pairing-code <code> [--name <device name>]
                                                    enroll this machine as an owner device
-duplex owner sessions [--json]                     each with its adapter version and \"behind\"
+duplex owner sessions [--idle] [--json]            live sessions, or idle sessions with --idle
+duplex owner session-ids <id> [--json]            desktop, transcript and active binding IDs
 duplex owner release <session>                     its next registration takes the binding
 duplex owner retire <session>                      retire a binding, named by id or title
 duplex owner group <title> <session>...            create a group with those sessions
@@ -107,13 +110,17 @@ impl Device {
         self.call(Method::Post, path, body)
     }
 
-    /// The id of the one active session a typed name picks out, by the broker's rule.
+    /// The id of the one registered session a typed name picks out from the given list.
     fn resolve(&self, sessions: &Value, name: &str) -> Result<String, Failure> {
         let active: Vec<&Value> = sessions
             .as_array()
             .into_iter()
             .flatten()
-            .filter(|s| s.get("active").is_none_or(|a| a != &Value::Bool(false)))
+            .filter(|s| {
+                s["kind"] != "user"
+                    && s["kind"] != "service"
+                    && s.get("active").is_none_or(|a| a != &Value::Bool(false))
+            })
             .collect();
         let pairs: Vec<(String, String)> = active
             .iter()
@@ -252,8 +259,22 @@ fn enroll(args: &[String], out: &mut dyn Write, path: &Path) -> Done {
 }
 
 fn sessions(device: &Device, args: &[String], out: &mut dyn Write) -> Done {
-    let all = device.get("/api/sessions")?;
-    if args.first().map(String::as_str) == Some("--json") {
+    let idle = args.iter().any(|arg| arg == "--idle");
+    let all = device.get(if idle {
+        "/api/sessions?idle=true"
+    } else {
+        "/api/sessions"
+    })?;
+    if idle
+        && all
+            .as_array()
+            .is_some_and(|sessions| sessions.iter().any(|s| s["idle"] != true))
+    {
+        return Err(Failure::Said(
+            "the broker does not list idle sessions".into(),
+        ));
+    }
+    if args.iter().any(|arg| arg == "--json") {
         show(out, &all);
         return Ok(());
     }
@@ -267,7 +288,9 @@ fn sessions(device: &Device, args: &[String], out: &mut dyn Write) -> Done {
                 || if built_in { "-" } else { "0" }.to_owned(),
                 str::to_owned,
             );
-        let state = if s["active"].as_bool().unwrap_or(false) {
+        let state = if s["idle"] == true {
+            "idle"
+        } else if s["active"] == true {
             "active"
         } else {
             "retired"
@@ -395,8 +418,10 @@ fn deliveries(device: &Device, conversation: &str, out: &mut dyn Write) -> Done 
             _ => {}
         }
     }
-    let titles: std::collections::HashMap<String, String> = rows(device.get("/api/sessions")?)
-        .iter()
+    let detail = device.get(&format!("/api/conversations/{}", quote(conversation, "")))?;
+    let titles: std::collections::HashMap<String, String> = rows(detail["members"].clone())
+        .into_iter()
+        .filter(|m| m["kind"] == "binding")
         .map(|s| (text(&s["id"]), text(&s["title"])))
         .collect();
     for (delivery, (message, binding, state)) in latest {
@@ -484,12 +509,15 @@ fn collaborate(device: &Device, args: &[String], out: &mut dyn Write) -> Done {
 }
 
 fn post(device: &Device, args: &[String], out: &mut dyn Write) -> Done {
-    let conversation = arg(args, 0)?;
-    let body = json!({"client_message_id": client_message_id(), "text": arg(args, 1)?, "recipients": device.session_ids(&args[2..])?});
-    let result = device.post(
-        &format!("/api/conversations/{}/messages", quote(conversation, "")),
-        Some(&body),
-    )?;
+    let path = format!("/api/conversations/{}", quote(arg(args, 0)?, ""));
+    let message = arg(args, 1)?;
+    let detail = device.get(&path)?;
+    let recipients = args[2..]
+        .iter()
+        .map(|name| device.resolve(&detail["members"], name))
+        .collect::<Result<Vec<_>, _>>()?;
+    let body = json!({"client_message_id": client_message_id(), "text": message, "recipients": recipients});
+    let result = device.post(&format!("{path}/messages"), Some(&body))?;
     let bindings: Vec<String> = rows(result["deliveries"].clone())
         .iter()
         .map(|d| text(&d["binding_id"]))
@@ -523,9 +551,18 @@ pub fn run(args: &[String], out: &mut dyn Write, path: &Path) -> Done {
     let conversation = |i: usize| -> Result<String, Failure> { Ok(quote(arg(rest, i)?, "")) };
     match verb.as_str() {
         "sessions" => sessions(&device, rest, out)?,
+        "session-ids" => session_ids::run(&device, rest, out)?,
         "release" | "retire" => {
-            let ids = device.session_ids(&rest[..rest.len().min(1)])?;
-            let id = ids.first().ok_or(Failure::Usage)?;
+            let name = arg(rest, 0)?;
+            let all = rows(device.get("/api/sessions")?)
+                .into_iter()
+                .chain(
+                    rows(device.get("/api/sessions?idle=true")?)
+                        .into_iter()
+                        .filter(|s| s["idle"] == true),
+                )
+                .collect();
+            let id = device.resolve(&Value::Array(all), name)?;
             let done = device.post(&format!("/api/sessions/{id}/{verb}"), None)?;
             let past = if verb == "release" {
                 "released"

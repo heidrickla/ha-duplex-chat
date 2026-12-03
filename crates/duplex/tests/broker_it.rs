@@ -3,118 +3,26 @@
 //! uvicorn, websockets), named by `DUPLEX_BROKER_PYTHON`; run with
 //! `cargo nextest run --run-ignored only`.
 
+mod common;
+
 use duplex_adapter::adapter::Adapter;
 use duplex_adapter::config::AdapterConfig;
-use duplex_adapter::identity::{CodexTask, Participant, SessionIdentity};
+use duplex_adapter::identity::{
+    CodexTask, GuiConversation, Participant, SessionIdentity, fold_case,
+};
+use duplex_adapter::runtime::Exit;
 use duplex_adapter::watch::{Event, Limit, Source, Turn, TurnState};
+use duplex_proto::wake::NOTICE_LINE;
 use serde_json::{Value, json};
-use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-const ENROLL: &str = "it-enroll-token-91c2";
-const PAIRING: &str = "it-pairing-5d0a";
+#[path = "common/broker.rs"]
+mod real_broker;
 
-const SERVE: &str = r#"
-import os, sys, uvicorn
-from duplex_broker.api import Settings, create_app
-from duplex_broker.store import Store
-store = Store(sys.argv[1], owner="owner")
-settings = Settings(enrollment_token=os.environ["IT_ENROLL"], pairing_code=os.environ["IT_PAIRING"],
-                    owner_name="Sam", collaboration_sweep=0.2)
-uvicorn.run(create_app(store, settings), host="127.0.0.1", port=int(sys.argv[2]), log_level="warning")
-"#;
-
-struct Scratch(PathBuf);
-
-impl Scratch {
-    fn new(name: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!("duplex-it-{}-{name}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        Self(dir)
-    }
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-struct Served {
-    child: Child,
-    url: String,
-}
-
-impl Drop for Served {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-fn serve(dir: &Path) -> Served {
-    let python = std::env::var("DUPLEX_BROKER_PYTHON")
-        .expect("DUPLEX_BROKER_PYTHON names a Python with the broker's dependencies");
-    let src = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("..")
-        .join("..")
-        .join("duplex_broker")
-        .join("src");
-    assert!(src.join("duplex_broker").is_dir(), "{}", src.display());
-    let port = TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
-    let script = dir.join("serve.py");
-    std::fs::write(&script, SERVE).unwrap();
-    let child = Command::new(python)
-        .arg(&script)
-        .arg(dir.join("broker.db"))
-        .arg(port.to_string())
-        .env("PYTHONPATH", &src)
-        .env("IT_ENROLL", ENROLL)
-        .env("IT_PAIRING", PAIRING)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    let served = Served {
-        child,
-        url: format!("http://127.0.0.1:{port}"),
-    };
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while ureq::get(&format!("{}/health", served.url)).call().is_err() {
-        assert!(
-            Instant::now() < deadline,
-            "the broker did not answer /health"
-        );
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    served
-}
-
-fn call(method: &str, url: &str, bearer: &str, body: Option<Value>) -> Value {
-    let auth = format!("Bearer {bearer}");
-    let answer = match (method, body) {
-        ("GET", _) => ureq::get(url).header("authorization", &auth).call(),
-        (_, Some(body)) => ureq::post(url)
-            .header("authorization", &auth)
-            .send_json(&body),
-        (_, None) => ureq::post(url).header("authorization", &auth).send_empty(),
-    };
-    let mut answer = answer.unwrap_or_else(|e| panic!("{method} {url}: {e}"));
-    let text = answer.body_mut().read_to_string().unwrap();
-    if text.trim().is_empty() {
-        Value::Null
-    } else {
-        serde_json::from_str(&text).unwrap()
-    }
-}
+use real_broker::{ENROLL, PAIRING, Scratch, Served, call, serve};
 
 /// A scripted session reader.
 struct Scripted {
@@ -134,9 +42,11 @@ impl Source for Scripted {
     }
 }
 
+/// Fields drop in order: the broker stops before its scratch folder is removed, so its
+/// database is no longer held open.
 struct Harness {
-    _scratch: Scratch,
     served: Served,
+    _scratch: Scratch,
     owner: String,
     adapter: Adapter,
     woken: Arc<Mutex<Vec<String>>>,
@@ -145,6 +55,11 @@ struct Harness {
 }
 
 fn harness(name: &str, participant: Participant) -> Harness {
+    harness_waking(name, participant, Exit::clean())
+}
+
+/// The harness with every wake ending as `answer`.
+fn harness_waking(name: &str, participant: Participant, answer: Exit) -> Harness {
     let scratch = Scratch::new(name);
     let served = serve(&scratch.0);
     let owner = call(
@@ -179,7 +94,7 @@ fn harness(name: &str, participant: Participant) -> Harness {
         source,
         Box::new(move |text| {
             sink.lock().unwrap().push(text.to_owned());
-            Ok(())
+            Ok(answer.clone())
         }),
     );
     Harness {
@@ -213,6 +128,30 @@ fn claude() -> Participant {
     )
 }
 
+#[test]
+#[ignore = "needs the real broker: DUPLEX_BROKER_PYTHON"]
+fn a_gui_conversation_registers_on_demand_without_a_rewake_route() {
+    let h = harness(
+        "gui-on-demand",
+        Participant::Gui(GuiConversation {
+            id: "0063b1c0-7632-447f-aacf-6cdd6fa58a39".into(),
+            workspace: "/workspace".into(),
+        }),
+    );
+    h.adapter
+        .register()
+        .expect("GUI registration accepted by broker");
+    let sessions = call("GET", &h.url("/api/sessions"), &h.owner, None);
+    let binding = sessions
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"] == h.adapter.binding_id().as_str())
+        .expect("GUI binding listed");
+    assert_eq!(binding["capabilities"]["delivery"], "on_demand");
+    assert!(binding["capabilities"].get("rewake").is_none());
+}
+
 impl Harness {
     fn url(&self, path: &str) -> String {
         format!("{}{path}", self.served.url)
@@ -237,6 +176,16 @@ impl Harness {
         (id, sent["message"]["id"].as_str().unwrap().to_owned())
     }
 
+    /// The owner says `text` again in `conversation`, as message number `n`.
+    fn say_more(&self, conversation: &str, n: usize, text: &str) {
+        call(
+            "POST",
+            &self.url(&format!("/api/conversations/{conversation}/messages")),
+            &self.owner,
+            Some(json!({"client_message_id": format!("c-{n}"), "text": text})),
+        );
+    }
+
     fn deliveries(&self, conversation: &str) -> Vec<String> {
         call(
             "GET",
@@ -251,6 +200,192 @@ impl Harness {
         .map(|e| e["payload"]["state"].as_str().unwrap().to_owned())
         .collect()
     }
+}
+
+/// A status notice from a service, through the new route or the old one, never wakes the
+/// session; `bridge_notices` reads it, and a reply into the notices conversation is refused.
+#[test]
+#[ignore = "needs the real broker: DUPLEX_BROKER_PYTHON"]
+fn a_service_notice_never_wakes_the_session_and_is_read_on_demand() {
+    let h = harness("notices", claude());
+    h.adapter.register().unwrap();
+    let binding = h.adapter.binding_id();
+    for (route, n) in [("notices", 1), ("notices", 2), ("notify", 3)] {
+        call(
+            "POST",
+            &format!("{}/api/service/forge-queue/{route}", h.served.url),
+            "it-service-fq",
+            Some(
+                json!({"binding_id": binding, "client_message_id": format!("n{n}"), "text": format!("job {n}")}),
+            ),
+        );
+    }
+    assert!(!h.adapter.poll_once().unwrap(), "nothing is handed over");
+    assert!(
+        h.woken.lock().unwrap().is_empty(),
+        "nothing woke the session"
+    );
+    let listed = h.adapter.notices(None, None, 20).unwrap();
+    assert_eq!(listed["senders"][0]["sender"], "forge-queue");
+    assert_eq!(listed["senders"][0]["unread"], 3);
+    let page = h.adapter.notices(Some("forge-queue"), None, 2).unwrap();
+    let texts: Vec<&str> = page["notices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| n["text"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        texts,
+        [
+            "[forge-queue status data] job 1",
+            "[forge-queue status data] job 2"
+        ]
+    );
+    assert!(page["next_after"].is_u64());
+    let rest = h.adapter.notices(Some("forge-queue"), None, 20).unwrap();
+    assert_eq!(rest["notices"].as_array().unwrap().len(), 1);
+    assert_eq!(rest["unread"], 0);
+    let conversation = rest["conversation_id"].as_str().unwrap();
+    let refused = h
+        .adapter
+        .send(conversation, "thanks", None, None, None)
+        .expect_err("nobody reads a reply here");
+    assert_eq!(refused.status(), Some(422));
+    assert!(
+        refused
+            .detail()
+            .contains("forge-queue reads nothing in its notices"),
+        "{}",
+        refused.detail()
+    );
+}
+
+/// A second adapter for the same session, as a shell in the session would start, does not
+/// register; and a session whose stored token is gone gets its binding back only once the owner
+/// releases it.
+#[test]
+#[ignore = "needs the real broker: DUPLEX_BROKER_PYTHON"]
+fn a_session_keeps_its_binding_from_a_second_adapter_and_recovers_a_lost_token_by_release() {
+    let h = harness("binding-kept", claude());
+    h.adapter.register().unwrap();
+    let binding = h.adapter.binding_id();
+    let config = AdapterConfig {
+        broker_url: h.served.url.clone(),
+        enrollment_token: ENROLL.to_owned(),
+        poll_seconds: 0.1,
+        token_dir: Some(h._scratch.0.join("bindings")),
+    };
+    let other = || {
+        Adapter::with_parts(
+            config.clone(),
+            claude(),
+            h._scratch.0.clone(),
+            Box::new(Scripted {
+                turn: Arc::new(Mutex::new(Turn::of(TurnState::Idle))),
+                events: Arc::new(Mutex::new(Vec::new())),
+            }),
+            Box::new(|_| Ok(Exit::clean())),
+        )
+    };
+    let second = other();
+    let refused = second
+        .register()
+        .expect_err("the second adapter does not register");
+    assert!(
+        refused.to_string().contains("another duplex adapter"),
+        "{refused}"
+    );
+    drop(second);
+    assert!(
+        !h.adapter.poll_once().unwrap(),
+        "the first still holds a live lease"
+    );
+
+    // The first exits and its stored token is lost: the next adapter cannot prove the binding.
+    let Harness {
+        served,
+        _scratch: scratch,
+        owner,
+        adapter,
+        ..
+    } = h;
+    drop(adapter);
+    std::fs::remove_dir_all(scratch.0.join("bindings")).unwrap();
+    let lost = Adapter::with_parts(
+        config.clone(),
+        claude(),
+        scratch.0.clone(),
+        Box::new(Scripted {
+            turn: Arc::new(Mutex::new(Turn::of(TurnState::Idle))),
+            events: Arc::new(Mutex::new(Vec::new())),
+        }),
+        Box::new(|_| Ok(Exit::clean())),
+    );
+    let err = lost.register().expect_err("refused without the token");
+    assert_eq!(err.status(), Some(409));
+    let status = lost.status();
+    assert_eq!(status["recovery"]["state"], "requested", "{status}");
+    assert_eq!(status["recovery"]["binding_id"], binding.as_str());
+    assert!(lost.register().is_err(), "asking moved nothing");
+
+    call(
+        "POST",
+        &format!("{}/api/sessions/{binding}/release", served.url),
+        &owner,
+        None,
+    );
+    lost.register().expect("registered after the release");
+    assert_eq!(lost.binding_id(), binding);
+    assert_eq!(lost.status()["recovery"], Value::Null);
+    drop(lost);
+    drop(served);
+    drop(scratch);
+}
+
+/// duplex folds a name's case as the broker does (`str.casefold`), for every code point.
+#[test]
+#[ignore = "needs the real broker: DUPLEX_BROKER_PYTHON"]
+fn names_fold_their_case_as_the_broker_folds_them() {
+    let python = std::env::var("DUPLEX_BROKER_PYTHON")
+        .expect("DUPLEX_BROKER_PYTHON names a Python with the broker's dependencies");
+    let script = "import json, sys, unicodedata\n\
+        print(json.dumps({'unicode': unicodedata.unidata_version, 'folds': [[c, chr(c).casefold()]\n\
+        for c in range(sys.maxunicode + 1)\n\
+        if not 0xD800 <= c < 0xE000 and chr(c).casefold() != chr(c)]}))";
+    let out = std::process::Command::new(python)
+        .args(["-I", "-c", script])
+        .output()
+        .expect("runs Python");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let answer: Value = serde_json::from_slice(&out.stdout).unwrap();
+    // The folding is the Unicode version's, so a Python of another version (3.12 is Unicode
+    // 15.0) folds differently by design: name that before comparing code points.
+    let header = include_str!("../src/casefold.rs").lines().next().unwrap();
+    let theirs = answer["unicode"].as_str().unwrap();
+    assert!(
+        header.contains(&format!("(Unicode {theirs})")),
+        "the broker's Python is Unicode {theirs} and the table is not ({header}): the broker \
+         requires the Python the table was written with; with a new one, run \
+         tools/casefold_table.py with it"
+    );
+    let broker: Vec<(u32, String)> = serde_json::from_value(answer["folds"].clone()).unwrap();
+    let ours: Vec<(u32, String)> = (0..=u32::from(char::MAX))
+        .filter_map(char::from_u32)
+        .filter_map(|c| {
+            let folded = fold_case(&c.to_string());
+            (folded != c.to_string()).then(|| (u32::from(c), folded))
+        })
+        .collect();
+    assert!(broker.len() > 1000, "{}", broker.len());
+    assert!(
+        ours == broker,
+        "the broker's Python folds case differently: run tools/casefold_table.py with it"
+    );
 }
 
 #[test]
@@ -418,19 +553,19 @@ fn the_watch_reports_the_turn_and_a_limit_failure() {
     assert_eq!(mine["turn_state"], "waiting");
 }
 
-/// The `duplex mcp` binary on stdio.
+/// The `duplex mcp` binary on stdio, started by the system shell linked as `codex`, so
+/// the server sees a Codex parent as it does under Codex.
 struct Mcp {
     child: Child,
-    input: std::process::ChildStdin,
+    input: Option<std::process::ChildStdin>,
     output: std::io::BufReader<std::process::ChildStdout>,
     next: u64,
 }
 
 impl Mcp {
-    fn start(envs: &[(&str, String)]) -> Self {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_duplex"));
+    fn start(dir: &Path, envs: &[(&str, String)]) -> Self {
+        let mut command = codex_parent(dir);
         command
-            .arg("mcp")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
@@ -445,7 +580,7 @@ impl Mcp {
             command.env(k, v);
         }
         let mut child = command.spawn().unwrap();
-        let input = child.stdin.take().unwrap();
+        let input = child.stdin.take();
         let output = std::io::BufReader::new(child.stdout.take().unwrap());
         Self {
             child,
@@ -459,8 +594,9 @@ impl Mcp {
         use std::io::{BufRead, Write};
         self.next += 1;
         let line = json!({"jsonrpc": "2.0", "id": self.next, "method": method, "params": params});
-        writeln!(self.input, "{line}").unwrap();
-        self.input.flush().unwrap();
+        let input = self.input.as_mut().unwrap();
+        writeln!(input, "{line}").unwrap();
+        input.flush().unwrap();
         let mut answer = String::new();
         self.output.read_line(&mut answer).unwrap();
         let answer: Value =
@@ -481,10 +617,45 @@ impl Mcp {
     }
 }
 
+/// Closing stdin ends the server and then its shell; a shell still there after 5 s is killed.
 impl Drop for Mcp {
     fn drop(&mut self) {
+        self.input.take();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if let Ok(Some(_)) = self.child.try_wait() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
         let _ = self.child.kill();
         let _ = self.child.wait();
+    }
+}
+
+/// `duplex mcp` under the system shell, linked as `codex` in `dir`.
+fn codex_parent(dir: &Path) -> Command {
+    let duplex = env!("CARGO_BIN_EXE_duplex");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_owned());
+        let shell = dir.join("codex.exe");
+        std::fs::copy(Path::new(&root).join(r"System32\cmd.exe"), &shell).unwrap();
+        let mut command = Command::new(shell);
+        command.raw_arg(format!("/d /s /c \"\"{duplex}\" mcp\""));
+        command
+    }
+    #[cfg(not(windows))]
+    {
+        // A link, not a copy: a copy is a file this process writes, and a test thread forking
+        // meanwhile holds it open for writing, so exec fails with ETXTBSY. The parent's name is
+        // its comm, which a link sets as a copy does.
+        let shell = dir.join("codex");
+        std::os::unix::fs::symlink("/bin/sh", &shell).unwrap();
+        let mut command = Command::new(shell);
+        command.args(["-c", "\"$0\" mcp; exit $?", duplex]);
+        command
     }
 }
 
@@ -502,12 +673,7 @@ fn fake_codex(dir: &Path) -> PathBuf {
         )
     };
     let path = dir.join(name);
-    std::fs::write(&path, body).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    common::write_executable(&path, body);
     path
 }
 
@@ -535,12 +701,15 @@ fn the_mcp_server_serves_a_codex_task_from_registration_to_reply() {
     let home = scratch.0.join("home");
     std::fs::create_dir_all(&home).unwrap();
     let codex = fake_codex(&scratch.0);
-    let mut mcp = Mcp::start(&[
-        ("DUPLEX_ADAPTER_CONFIG", config.display().to_string()),
-        ("DUPLEX_CODEX", codex.display().to_string()),
-        ("USERPROFILE", home.display().to_string()),
-        ("HOME", home.display().to_string()),
-    ]);
+    let mut mcp = Mcp::start(
+        &scratch.0,
+        &[
+            ("DUPLEX_ADAPTER_CONFIG", config.display().to_string()),
+            ("DUPLEX_CODEX", codex.display().to_string()),
+            ("USERPROFILE", home.display().to_string()),
+            ("HOME", home.display().to_string()),
+        ],
+    );
     let hello = mcp.rpc("initialize", json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "it", "version": "0"}}));
     assert_eq!(hello["result"]["serverInfo"]["name"], "duplex");
     assert_eq!(
@@ -548,7 +717,7 @@ fn the_mcp_server_serves_a_codex_task_from_registration_to_reply() {
             .as_array()
             .unwrap()
             .len(),
-        14
+        15
     );
     let (inactive, status) = mcp.tool("bridge_status", json!({}));
     assert!(!inactive && status["active"] == false, "{status}");
@@ -583,8 +752,8 @@ fn the_mcp_server_serves_a_codex_task_from_registration_to_reply() {
 
     let woke = codex.parent().unwrap().join("woke.txt");
     let deadline = Instant::now() + Duration::from_secs(20);
-    // Registration asked for `--version` first; the wake is the line that queues.
-    while !std::fs::read_to_string(&woke).is_ok_and(|text| text.contains("queue")) {
+    // Registration asked for `--version` and probed `queue --help` first; the wake queues.
+    while !std::fs::read_to_string(&woke).is_ok_and(|text| text.contains("queue --thread")) {
         assert!(Instant::now() < deadline, "codex queue was never run");
         std::thread::sleep(Duration::from_millis(100));
     }
@@ -592,7 +761,7 @@ fn the_mcp_server_serves_a_codex_task_from_registration_to_reply() {
     assert!(
         args.contains("queue --thread")
             && args.contains(thread)
-            && args.contains("[duplex-chat] You've got mail"),
+            && args.contains("duplex-chat: you have mail"),
         "{args}"
     );
     assert!(
@@ -750,11 +919,14 @@ fn a_fresh_profile_goes_from_nothing_to_a_registered_session_and_the_owner_comma
 
     // A Codex task joins with the config setup wrote: no environment, no flags.
     let codex = fake_codex(&scratch.0);
-    let mut mcp = Mcp::start(&[
-        ("USERPROFILE", home.display().to_string()),
-        ("HOME", home.display().to_string()),
-        ("DUPLEX_CODEX", codex.display().to_string()),
-    ]);
+    let mut mcp = Mcp::start(
+        &scratch.0,
+        &[
+            ("USERPROFILE", home.display().to_string()),
+            ("HOME", home.display().to_string()),
+            ("DUPLEX_CODEX", codex.display().to_string()),
+        ],
+    );
     mcp.rpc("initialize", json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "it", "version": "0"}}));
     let (failed, registered) = mcp.tool("bridge_register", json!({"thread_id": "01a00000-0000-7000-8000-00000000000b", "title": "Codex fresh", "workspace": "/work"}));
     assert!(!failed && registered["registered"] == true, "{registered}");
@@ -766,7 +938,10 @@ fn a_fresh_profile_goes_from_nothing_to_a_registered_session_and_the_owner_comma
     };
     let sessions = owner(&["owner", "sessions"]);
     assert!(
-        sessions.contains("codex Codex fresh active adapter 0.11.0"),
+        sessions.contains(&format!(
+            "codex Codex fresh active adapter {}",
+            env!("CARGO_PKG_VERSION")
+        )),
         "{sessions}"
     );
     assert!(owner(&["owner", "sessions", "--json"]).contains("\"title\": \"Codex fresh\""));
@@ -788,4 +963,236 @@ fn a_fresh_profile_goes_from_nothing_to_a_registered_session_and_the_owner_comma
     assert!(!ok && why.contains("matches 0 active sessions"), "{why}");
     let (ok, _, why) = duplex(&["owner", "bogus"], &home, &[]);
     assert!(!ok && why.contains("duplex owner sessions"), "{why}");
+}
+
+#[test]
+#[ignore = "needs the real broker: DUPLEX_BROKER_PYTHON"]
+fn owner_discovery_hides_an_idle_binding_but_existing_chats_keep_it() {
+    let scratch = Scratch::new("binding-expiry");
+    let served = serve(&scratch.0);
+    let owner = |args: &[&str]| {
+        let (ok, said, why) = duplex(args, &scratch.0, &[]);
+        assert!(ok, "{args:?}: {said}{why}");
+        said
+    };
+    owner(&[
+        "owner",
+        "enroll",
+        "--broker",
+        &served.url,
+        "--pairing-code",
+        PAIRING,
+    ]);
+    let register = |title: &str| {
+        call(
+            "POST",
+            &format!("{}/api/adapter/register", served.url),
+            ENROLL,
+            Some(json!({
+                "provider": "claude", "native_id": title, "title": title, "workspace": "/work",
+                "endpoint_ref": "test", "capabilities": {"send_modes": ["auto"]},
+            })),
+        )
+    };
+    let target = register("worker");
+    let id = target["binding"]["id"].as_str().unwrap();
+    let detail: Value =
+        serde_json::from_str(&owner(&["owner", "group", "Work", "worker"])).unwrap();
+    let conversation = detail["id"].as_str().unwrap();
+    let aged = Command::new(std::env::var("DUPLEX_BROKER_PYTHON").unwrap())
+        .args(["-c", r#"
+import sqlite3, sys, time
+with sqlite3.connect(sys.argv[1]) as db:
+    at = time.time() - 7 * 3600
+    db.execute("UPDATE session_bindings SET heartbeat_at = ?, created_at = ? WHERE id = ?", (at, at, sys.argv[2]))
+"#])
+        .arg(scratch.0.join("broker.db"))
+        .arg(id)
+        .status()
+        .unwrap();
+    assert!(aged.success());
+    assert!(!owner(&["owner", "sessions"]).contains("worker"));
+    assert!(owner(&["owner", "sessions", "--idle"]).contains("worker idle"));
+    let idle: Value =
+        serde_json::from_str(&owner(&["owner", "sessions", "--json", "--idle"])).unwrap();
+    assert_eq!(idle[0]["id"], id);
+    owner(&["owner", "post", conversation, "while idle", "worker"]);
+    assert!(owner(&["owner", "deliveries", conversation]).contains("queued worker while idle"));
+
+    let config = scratch.0.join("adapter.json");
+    std::fs::write(
+        &config,
+        json!({"broker_url": served.url, "enrollment_token": ENROLL}).to_string(),
+    )
+    .unwrap();
+    let codex = fake_codex(&scratch.0);
+    let mut mcp = Mcp::start(
+        &scratch.0,
+        &[
+            ("DUPLEX_ADAPTER_CONFIG", config.display().to_string()),
+            ("DUPLEX_CODEX", codex.display().to_string()),
+            ("USERPROFILE", scratch.0.display().to_string()),
+            ("HOME", scratch.0.display().to_string()),
+        ],
+    );
+    mcp.rpc("initialize", json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "it", "version": "0"}}));
+    let (failed, joined) = mcp.tool("bridge_register", json!({
+        "thread_id": "01a00000-0000-7000-8000-00000000000c", "title": "peer", "workspace": "/work",
+    }));
+    assert!(!failed && joined["registered"] == true, "{joined}");
+    let device: Value = serde_json::from_str(
+        &std::fs::read_to_string(scratch.0.join(".duplex-chat/owner-device.json")).unwrap(),
+    )
+    .unwrap();
+    call(
+        "POST",
+        &format!("{}/api/conversations/{conversation}/members", served.url),
+        device["token"].as_str().unwrap(),
+        Some(json!({"binding_id": joined["binding_id"]})),
+    );
+    let (failed, members) = mcp.tool("bridge_members", json!({"conversation_id": conversation}));
+    assert!(!failed, "{members}");
+    assert_eq!(members["other_sessions"][0]["title"], "worker");
+    assert_eq!(members["other_sessions"][0]["idle"], true);
+
+    let claimed = call(
+        "POST",
+        &format!("{}/api/adapter/claim", served.url),
+        target["token"].as_str().unwrap(),
+        None,
+    );
+    assert_eq!(claimed["message"]["text"], "while idle");
+    assert!(owner(&["owner", "sessions"]).contains("worker active"));
+    assert!(!owner(&["owner", "sessions", "--idle"]).contains("worker"));
+}
+
+/// A `codex` that answers `--version` as 0.172.0 and `queue --help` with the recorded help.
+fn codex_0_172(dir: &Path) -> PathBuf {
+    let help = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/replay/codex-0.172.0/codex-queue-help/help.txt");
+    std::fs::copy(help, dir.join("help.txt")).unwrap();
+    let (name, body) = if cfg!(windows) {
+        (
+            "codex.cmd",
+            "@echo off\r\nif \"%1\"==\"--version\" (echo codex-cli 0.172.0) else (type \"%~dp0help.txt\")\r\n",
+        )
+    } else {
+        (
+            "codex",
+            "#!/bin/sh\nif [ \"$1\" = --version ]; then echo codex-cli 0.172.0; else cat \"$(dirname \"$0\")/help.txt\"; fi\n",
+        )
+    };
+    let path = dir.join(name);
+    common::write_executable(&path, body);
+    path
+}
+
+#[test]
+#[ignore = "needs the real broker: DUPLEX_BROKER_PYTHON"]
+fn a_breached_wake_requeues_instead_of_failing() {
+    let bin = Scratch::new("codex-bin");
+    let task = CodexTask {
+        thread_id: "01a00000-0000-7000-8000-00000000000b".into(),
+        title_text: "Codex breach".into(),
+        cwd: "/work".into(),
+        codex_argv: vec![codex_0_172(&bin.0).display().to_string()],
+    };
+    let refused = Exit {
+        code: Some(2),
+        stderr: "error: unexpected argument '--resume' found\n".into(),
+    };
+    let h = harness_waking("breach", Participant::Codex(task), refused);
+    h.adapter.register().unwrap();
+    let (dm, _) = h.say("hello");
+    assert!(
+        !h.adapter.poll_once().unwrap(),
+        "the delivery went back to the queue"
+    );
+    let states = h.deliveries(&dm);
+    assert_eq!(
+        states.last().map(String::as_str),
+        Some("queued"),
+        "{states:?}"
+    );
+    assert!(!states.iter().any(|s| s == "failed"), "{states:?}");
+    let breaches = call("GET", &h.url("/api/runtime/breaches"), &h.owner, None);
+    let open: Vec<&Value> = breaches.as_array().unwrap().iter().collect();
+    assert_eq!(open.len(), 1, "{breaches}");
+    assert_eq!(open[0]["clause"], "codex.queue.flags");
+    assert_eq!(open[0]["runtime_version"], "0.172.0");
+    assert_eq!(open[0]["check"], "run", "a wake is the run check");
+    assert_eq!(open[0]["state"], "open");
+    // The status reads the broker's breach and the hold it places on this session.
+    let mut status = h.adapter.status();
+    h.adapter.standing(&mut status);
+    assert_eq!(status["runtime_hold"]["kind"], "breach", "{status}");
+    assert_eq!(status["runtime_hold"]["breach_id"], open[0]["id"]);
+    let codex = &status["runtime_contract"]["codex"];
+    assert_eq!(codex["open_breaches"][0]["id"], open[0]["id"], "{codex}");
+    assert_eq!(codex["standing"], "contract breached");
+    // The broker holds the breached version: the next claim hands nothing over.
+    assert!(!h.adapter.poll_once().unwrap());
+    assert_eq!(h.woken.lock().unwrap().len(), 1);
+    assert_eq!(h.deliveries(&dm).last().map(String::as_str), Some("queued"));
+}
+
+#[test]
+#[ignore = "needs the real broker: DUPLEX_BROKER_PYTHON"]
+fn twenty_messages_to_a_codex_session_are_one_notice_and_one_read() {
+    let task = CodexTask {
+        thread_id: "01a00000-0000-7000-8000-00000000000d".into(),
+        title_text: "Codex notice".into(),
+        cwd: "/work".into(),
+        codex_argv: vec!["codex".into()],
+    };
+    let h = harness("notice", Participant::Codex(task));
+    h.adapter.register().unwrap();
+    let (dm, _) = h.say("message 1");
+    assert!(h.adapter.poll_once().unwrap());
+    for n in 2..=20 {
+        h.say_more(&dm, n, &format!("message {n}"));
+    }
+    // The broker keeps the rest behind the delivery the notice waits on: nothing more to wake.
+    assert!(!h.adapter.poll_once().unwrap());
+    assert_eq!(*h.woken.lock().unwrap(), [NOTICE_LINE]);
+    let events = call(
+        "GET",
+        &h.url(&format!("/api/conversations/{dm}/events")),
+        &h.owner,
+        None,
+    );
+    let queued = events
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|e| e["type"] == "delivery.changed" && e["payload"]["reason"] == "queued");
+    assert!(queued, "accepted with the reason queued: {events}");
+
+    let read = h.adapter.receive(None, None).unwrap();
+    assert_eq!(read.len(), 20, "one read drains every queued delivery");
+    let texts: Vec<&str> = read.iter().map(|e| e["text"].as_str().unwrap()).collect();
+    assert_eq!(texts[0], "message 1");
+    assert_eq!(texts[19], "message 20");
+    let consumed = call(
+        "GET",
+        &h.url(&format!("/api/conversations/{dm}/events")),
+        &h.owner,
+        None,
+    )
+    .as_array()
+    .unwrap()
+    .iter()
+    .filter(|e| e["type"] == "delivery.changed" && e["payload"]["state"] == "consumed")
+    .count();
+    assert_eq!(consumed, 20);
+    assert_eq!(h.woken.lock().unwrap().len(), 1, "no line after the read");
+    assert_eq!(
+        h.adapter.status()["notice"],
+        "queued",
+        "no turn took the line, so the read leaves it queued"
+    );
+    // The line is still in the thread's queue: the next message waits behind it.
+    h.say_more(&dm, 21, "message 21");
+    assert!(h.adapter.poll_once().unwrap());
+    assert_eq!(h.woken.lock().unwrap().len(), 1);
 }

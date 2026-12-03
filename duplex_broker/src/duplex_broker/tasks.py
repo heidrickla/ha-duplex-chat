@@ -177,6 +177,7 @@ def list_tasks(store: Store, reader: Binding, role: str, open_only: bool) -> lis
 
 def owner_tasks(store: Store, open_only: bool) -> list[dict[str, Any]]:
     with store._read() as db:
+        # nosemgrep: formatted-sql-query -- the WHERE clause is the module constant OPEN
         rows = db.execute(
             f"SELECT * FROM tasks{' WHERE ' + OPEN if open_only else ''} ORDER BY created_at, id"
         ).fetchall()
@@ -318,7 +319,9 @@ def _withdraw_open(
 
 
 def _resolve_assignee(store: Store, db: sqlite3.Connection, requester: Binding, to: str) -> Binding:
-    found = match_sessions([b for b in store._active_bindings(db) if b.provider in ADAPTER_PROVIDERS], to)
+    found = match_sessions(
+        [b for b in store._active_bindings(db, state="live") if b.provider in ADAPTER_PROVIDERS], to
+    )
     if not found:
         raise Invalid(f"no active claude, codex or opencode session is named {to!r}")
     if len(found) > 1:

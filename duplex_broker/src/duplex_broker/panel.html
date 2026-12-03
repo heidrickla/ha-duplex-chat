@@ -4,235 +4,135 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Duplex</title>
+<link rel="stylesheet" href="airgap-theme/theme.css">
+<script src="airgap-theme/theme.js"></script>
 <style>
-:root {
-  color-scheme: dark;
-  --page: #0d0d0d;
-  --surface: #1a1a19;
-  --raised: #222220;
-  --text: #f0efec;
-  --text-2: #c3c2b7;
-  --muted: #898781;
-  --grid: #2c2c2a;
-  --axis: #383835;
-  --ring: rgba(255, 255, 255, 0.10);
-  --s1: #3987e5;
-  --s2: #d95926;
-  --s3: #199e70;
-  --s4: #c98500;
-  --good: #0ca30c;
-  --warn: #fab219;
-  --bad: #d03b3b;
-  --quiet: #5f5e5a;
-  --track: #2a2a28;
-}
-:root[data-theme="light"] {
-  color-scheme: light;
-  --page: #f9f9f7;
-  --surface: #fcfcfb;
-  --raised: #f0efec;
-  --text: #0b0b0b;
-  --text-2: #52514e;
-  --muted: #898781;
-  --grid: #e1e0d9;
-  --axis: #c3c2b7;
-  --ring: rgba(11, 11, 11, 0.10);
-  --s1: #2a78d6;
-  --s2: #eb6834;
-  --s3: #1baf7a;
-  --s4: #eda100;
-  --quiet: #b5b4ad;
-  --track: #ecebe6;
-}
-* { box-sizing: border-box; }
-[hidden] { display: none !important; }
-html, body { margin: 0; }
-body {
-  background: var(--page);
-  color: var(--text);
-  font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif;
-  padding: 16px;
-}
-main { max-width: 1180px; margin: 0 auto; display: grid; gap: 16px; }
-header { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
-header h1 { font-size: 20px; font-weight: 600; margin: 0; }
-.mark { width: 28px; height: 28px; flex: none; }
-.mark rect { fill: var(--s1); }
-.mark path { fill: none; stroke: #fff; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
-.chips { display: flex; gap: 8px; flex-wrap: wrap; margin-left: auto; align-items: center; }
-.chip {
-  display: inline-flex; align-items: center; gap: 6px;
-  border: 1px solid var(--ring); border-radius: 999px; padding: 3px 10px;
-  color: var(--text-2); font-size: 12px; background: var(--surface);
-}
-.dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); flex: none; display: inline-block; }
-.dot.good { background: var(--good); }
-.dot.warn { background: var(--warn); }
-.dot.bad { background: var(--bad); }
-.dot.info { background: var(--quiet); }
-button, select {
-  font: inherit; color: var(--text-2); background: var(--surface);
-  border: 1px solid var(--ring); border-radius: 8px; padding: 5px 12px; cursor: pointer;
-}
-button:hover, select:hover { background: var(--raised); color: var(--text); }
-.seg { display: inline-flex; border: 1px solid var(--ring); border-radius: 8px; overflow: hidden; }
-.seg button { border: 0; border-radius: 0; padding: 5px 12px; }
-.seg button + button { border-left: 1px solid var(--ring); }
-.seg button[aria-pressed="true"] { background: var(--raised); color: var(--text); }
-.toolbar { display: flex; align-items: center; gap: 10px; color: var(--muted); font-size: 12px; flex-wrap: wrap; }
-.card {
-  background: var(--surface); border: 1px solid var(--ring); border-radius: 14px;
-  padding: 16px 18px; min-width: 0;
-}
-.card h2 { font-size: 15px; font-weight: 600; margin: 0; }
-.card .sub { color: var(--muted); font-size: 12px; margin: 2px 0 10px; }
-.kpis { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 16px; }
-.kpi .label { color: var(--text-2); font-size: 13px; display: flex; align-items: center; gap: 6px; }
-.kpi .value { font-size: 30px; font-weight: 600; margin-top: 2px; font-variant-numeric: tabular-nums; }
-.kpi .value small { font-size: 14px; color: var(--text-2); font-weight: 500; margin-left: 4px; }
-.kpi .note { color: var(--muted); font-size: 12px; margin-top: 2px; }
-.grid2 { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 16px; }
+/* Duplex panel layout on airgap-theme (airgap-theme/theme.css): tokens, buttons, inputs, cards, badges,
+   tables, banners and the background come from the theme; this file places them. */
+main { padding-bottom: var(--sp-5); }
+.view, #body { display: grid; gap: var(--sp-4); }
+.mark rect { fill: var(--cyan); }
+.mark path { fill: none; stroke: var(--on-accent); stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+.header .pill { max-width: 100%; white-space: normal; text-transform: none; letter-spacing: .02em; }
+.tabs { margin-bottom: var(--sp-4); }
+.card .sub, .sub { color: var(--faint); font-size: var(--fs-md); margin: 0 0 10px; }
 .chart { position: relative; }
 .chart svg { display: block; width: 100%; overflow: visible; }
-svg text { fill: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; }
+svg text { fill: var(--faint); font-size: 11px; font-variant-numeric: tabular-nums; }
 svg text.ink { fill: var(--text); font-weight: 600; }
-svg text.ink2 { fill: var(--text-2); }
+svg text.ink2 { fill: var(--dim); }
 .tip {
   position: absolute; pointer-events: none; z-index: 2;
-  background: var(--raised); border: 1px solid var(--ring); border-radius: 8px;
-  padding: 8px 10px; font-size: 12px; color: var(--text-2); white-space: nowrap;
-  box-shadow: 0 6px 24px rgba(0, 0, 0, 0.35); display: none; max-width: 420px;
+  background: var(--raised); border: 1px solid var(--line2); border-radius: var(--r-md);
+  padding: var(--sp-2) 10px; font-size: var(--fs-md); color: var(--dim); white-space: nowrap;
+  box-shadow: 0 6px 24px rgba(var(--shade-rgb), .35); display: none; max-width: 420px;
 }
-.tip .t { color: var(--muted); margin-bottom: 4px; }
-.tip .row { display: flex; align-items: center; gap: 8px; }
-.tip .row b { color: var(--text); font-size: 14px; }
+.tip .t { color: var(--faint); margin-bottom: var(--sp-1); }
+.tip .row { gap: var(--sp-2); }
+.tip .row b { color: var(--text); font-size: var(--fs-base); }
 .tip .row span { overflow: hidden; text-overflow: ellipsis; }
 .tip .key { width: 10px; height: 10px; border-radius: 2px; flex: none; }
-.legend { display: flex; gap: 6px 16px; color: var(--text-2); font-size: 12px; margin: 0 0 6px; flex-wrap: wrap; }
+.legend { margin: 0 0 6px; }
 .legend span { display: inline-flex; align-items: center; gap: 6px; }
 .legend .sw { width: 10px; height: 10px; border-radius: 2px; }
-.sessions { display: grid; gap: 0; }
 .session {
   display: grid; grid-template-columns: 14px minmax(0, 1.4fr) minmax(0, 1fr) 150px; gap: 4px 12px;
-  align-items: center; padding: 8px 0; border-top: 1px solid var(--grid);
+  align-items: center; padding: var(--sp-2) 0; border-top: 1px solid var(--line-soft);
 }
 .session:first-child { border-top: 0; }
 .session .who { min-width: 0; }
-.session .title { color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.session .ws { color: var(--muted); font: 11px ui-monospace, "Cascadia Mono", Consolas, monospace; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.session .seen { color: var(--text-2); font-size: 12px; display: flex; align-items: center; gap: 6px; }
-.session .seen small { color: var(--muted); white-space: nowrap; }
-.mini { height: 8px; border-radius: 4px; background: var(--track); display: flex; gap: 2px; overflow: hidden; }
+.session .title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.session .ws { color: var(--faint); font: var(--fs-sm) var(--mono); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.session .seen { color: var(--dim); font-size: var(--fs-md); display: flex; align-items: center; gap: 6px; }
+.session .seen small { color: var(--faint); white-space: nowrap; }
+.mini { height: 8px; border-radius: var(--r-xs); background: var(--track); display: flex; gap: 2px; overflow: hidden; }
 .mini i { display: block; height: 100%; }
-.mini-note { color: var(--muted); font-size: 11px; margin-top: 3px; font-variant-numeric: tabular-nums; }
+.mini-note { color: var(--faint); font-size: var(--fs-sm); margin-top: 3px; font-variant-numeric: tabular-nums; }
 .pdot { width: 10px; height: 10px; border-radius: 3px; }
-details.more { margin-top: 8px; }
-details.more > summary { cursor: pointer; color: var(--muted); font-size: 12px; }
-.convs { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 10px; }
-.conv {
-  border: 1px solid var(--ring); border-radius: 10px; padding: 10px 12px; background: var(--page);
-  text-align: left; cursor: pointer; display: grid; gap: 4px; color: var(--text-2); min-width: 0;
+details.more { margin-top: var(--sp-2); }
+details.more > summary { cursor: pointer; color: var(--faint); font-size: var(--fs-md); }
+.convs { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(260px, 100%), 1fr)); gap: 10px; }
+.conv, .chat-item {
+  display: grid; justify-content: stretch; gap: var(--sp-1); width: 100%; min-width: 0; text-align: left;
+  font: var(--fs-base) var(--sans); letter-spacing: normal; text-transform: none; white-space: normal;
+  color: var(--dim); background: transparent; border: 1px solid var(--line); border-radius: var(--r-lg); padding: 10px var(--sp-3);
 }
-.conv:hover { background: var(--raised); }
-.conv[aria-expanded="true"] { border-color: var(--s1); }
-.conv .ct { color: var(--text); font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.conv .cm { font-size: 12px; color: var(--muted); display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
-.conv .members { display: flex; gap: 4px; }
-.tag { font-size: 11px; border: 1px solid var(--ring); border-radius: 999px; padding: 0 7px; color: var(--text-2); }
-.transcript { margin-top: 12px; border-top: 1px solid var(--grid); padding-top: 10px; }
-.transcript h3 { font-size: 14px; margin: 0 0 6px; font-weight: 600; }
-.msg { display: grid; grid-template-columns: 170px minmax(0, 1fr); gap: 2px 12px; padding: 6px 0; border-top: 1px solid var(--grid); }
+.conv { background: var(--sunken); }
+.conv:hover, .chat-item:hover { background: var(--hover); box-shadow: none; }
+.conv[aria-expanded="true"], .chat-item[aria-current="true"] { border-color: var(--cyan); background: var(--hover); }
+.chat-item { border-color: transparent; }
+.conv .ct, .chat-item .ct { color: var(--text); font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.conv .cm, .chat-item .cm { font-size: var(--fs-md); color: var(--faint); display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+.conv .members { display: flex; gap: var(--sp-1); }
+.transcript { margin-top: var(--sp-3); border-top: 1px solid var(--line-soft); padding-top: 10px; }
+.transcript h3 { font-size: var(--fs-base); margin: 0 0 6px; }
+.msg { display: grid; grid-template-columns: 170px minmax(0, 1fr); gap: 2px 12px; padding: 6px 0; border-top: 1px solid var(--line-soft); }
 .msg:first-of-type { border-top: 0; }
-.msg .from { display: flex; align-items: center; gap: 6px; color: var(--text-2); font-size: 12px; }
-.msg .at { color: var(--muted); font-size: 11px; grid-column: 1; }
-.msg .body { grid-row: 1 / span 2; grid-column: 2; color: var(--text); white-space: pre-wrap; overflow-wrap: anywhere; font-size: 13px; max-height: 7.5em; overflow: hidden; cursor: pointer; }
+.msg .from { display: flex; align-items: center; gap: 6px; color: var(--dim); font-size: var(--fs-md); }
+.msg .at { color: var(--faint); font-size: var(--fs-sm); grid-column: 1; }
+.msg .body { grid-row: 1 / span 2; grid-column: 2; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 13px; max-height: 7.5em; overflow: hidden; cursor: pointer; }
 .msg .body.full { max-height: none; }
-table { border-collapse: collapse; margin-top: 4px; font-size: 12px; font-variant-numeric: tabular-nums; width: 100%; }
-th, td { padding: 4px 14px 4px 0; text-align: right; white-space: nowrap; }
-th:first-child, td:first-child { text-align: left; }
-td.l, th.l { text-align: left; }
+th:not(.l):not(:first-child), td:not(.l):not(:first-child) { text-align: right; }
+td { white-space: nowrap; }
 td.clip { max-width: 260px; overflow: hidden; text-overflow: ellipsis; }
-th { color: var(--muted); font-weight: normal; }
 .tablewrap { max-height: 320px; overflow: auto; }
-.empty { color: var(--muted); padding: 24px 0; text-align: center; }
-.gate { text-align: center; padding: 48px 16px; color: var(--text-2); }
-.gate b { color: var(--text); display: block; font-size: 16px; margin-bottom: 6px; }
-footer { color: var(--muted); font-size: 12px; display: flex; gap: 18px; flex-wrap: wrap; }
-input, textarea {
-  font: inherit; color: var(--text); background: var(--page);
-  border: 1px solid var(--ring); border-radius: 8px; padding: 6px 10px; min-width: 0;
-}
-textarea { width: 100%; resize: vertical; }
-button.primary { background: var(--s1); color: #fff; border-color: transparent; }
-button.primary:hover { background: var(--s1); color: #fff; filter: brightness(1.1); }
-button.danger { color: var(--bad); }
-button:disabled { opacity: 0.5; cursor: default; }
-button.small { padding: 2px 8px; font-size: 12px; }
-.notice {
-  position: sticky; top: 8px; z-index: 5; border: 1px solid var(--bad); border-radius: 10px;
-  background: var(--surface); color: var(--text); padding: 8px 12px; cursor: pointer;
-}
-.notice.ok { border-color: var(--good); }
-.inline { display: flex; gap: 8px; justify-content: center; flex-wrap: wrap; margin-top: 12px; }
-.err { color: var(--bad); margin-top: 8px; min-height: 1.2em; }
-.row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.empty { padding: var(--sp-5) 0; text-align: center; }
+.gate { text-align: center; padding: 48px var(--sp-4); color: var(--dim); }
+.gate b { display: block; font-size: var(--fs-lg); margin-bottom: 6px; }
+footer { display: flex; gap: 18px; flex-wrap: wrap; justify-content: center; }
+textarea { resize: vertical; }
+button.small { padding: 2px var(--sp-2); }
+#notice { position: sticky; top: var(--sp-2); z-index: 5; cursor: pointer; }
+#pair-form { justify-content: center; margin-top: var(--sp-3); }
+#pair-form input { width: auto; }
+.err { margin-top: var(--sp-2); min-height: 1.2em; }
 .row .grow { flex: 1; min-width: 0; }
-.chat { display: grid; grid-template-columns: 300px minmax(0, 1fr); gap: 16px; align-items: start; }
-.chat-list .row { justify-content: space-between; margin-bottom: 8px; }
-.chat-item {
-  display: grid; gap: 2px; width: 100%; text-align: left; border: 1px solid transparent; border-radius: 10px;
-  padding: 8px 10px; background: transparent; color: var(--text-2);
-}
-.chat-item:hover { background: var(--raised); }
-.chat-item[aria-current="true"] { border-color: var(--s1); background: var(--raised); }
-.chat-item .ct { color: var(--text); font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.chat-item .cm { font-size: 12px; color: var(--muted); display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+.chat { display: grid; grid-template-columns: 300px minmax(0, 1fr); gap: var(--sp-4); align-items: start; }
+.chat-list .row { justify-content: space-between; margin-bottom: var(--sp-2); }
 .chat-main { display: grid; gap: 10px; min-height: 320px; }
-.cv-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-.cv-head h2 { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cv-head { display: flex; align-items: center; gap: var(--sp-2); flex-wrap: wrap; }
+.cv-head h2 { flex: 1; min-width: 0; margin: 0; font-size: var(--fs-lg); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .cv-back { display: none; }
-.cv-tools { display: grid; gap: 8px; border-top: 1px solid var(--grid); padding-top: 8px; }
-.cv-tools .row > .label { color: var(--muted); font-size: 12px; min-width: 64px; }
-.collab { color: var(--text-2); font-size: 12px; }
+.cv-tools { display: grid; gap: var(--sp-2); border-top: 1px solid var(--line-soft); padding-top: var(--sp-2); }
+.cv-tools .row > .label { color: var(--faint); font-size: var(--fs-md); min-width: 64px; }
+.collab { color: var(--dim); font-size: var(--fs-md); }
 .collab-form { display: grid; gap: 6px; margin-top: 6px; }
-.collab-form .row label { color: var(--muted); font-size: 12px; display: inline-flex; gap: 6px; align-items: center; }
+.collab-form .row label { color: var(--faint); font-size: var(--fs-md); display: inline-flex; gap: 6px; align-items: center; }
 .collab-form input[type="number"] { width: 80px; }
-.cv-msgs { display: grid; gap: 8px; max-height: 56vh; overflow: auto; padding: 4px 2px; align-content: start; }
-.bubble { border: 1px solid var(--ring); border-radius: 12px; padding: 8px 12px; background: var(--page); max-width: 88%; min-width: 0; }
-.bubble.mine { justify-self: end; background: var(--raised); }
-.bubble .who { display: flex; gap: 6px; align-items: center; color: var(--text-2); font-size: 12px; }
-.bubble .who small { color: var(--muted); }
-.bubble .txt { white-space: pre-wrap; overflow-wrap: anywhere; margin-top: 4px; }
-.bubble .to { color: var(--muted); font-size: 12px; margin-top: 4px; }
+.cv-msgs { display: grid; gap: var(--sp-2); max-height: 56vh; overflow: auto; padding: var(--sp-1) 2px; align-content: start; }
+.bubble { border: 1px solid var(--line); border-radius: var(--r-lg); padding: var(--sp-2) var(--sp-3); background: var(--sunken); max-width: 88%; min-width: 0; }
+.bubble.mine { justify-self: end; background: var(--hover); }
+.bubble .who { display: flex; gap: 6px; align-items: center; color: var(--dim); font-size: var(--fs-md); }
+.bubble .who small { color: var(--faint); }
+.bubble .txt { white-space: pre-wrap; overflow-wrap: anywhere; margin-top: var(--sp-1); }
+.bubble .to { color: var(--faint); font-size: var(--fs-md); margin-top: var(--sp-1); }
+.dels .badge, .cm .badge { display: inline-flex; gap: 5px; align-items: center; flex-wrap: wrap; white-space: normal; max-width: 100%; }
 .dels { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 6px; align-items: center; }
-.dels .tag { display: inline-flex; gap: 5px; align-items: center; }
-.sysline { color: var(--muted); font-size: 12px; text-align: center; }
-.detail { margin-top: 6px; font-size: 12px; color: var(--text-2); }
+.sysline { color: var(--faint); font-size: var(--fs-md); text-align: center; }
+.detail { margin-top: 6px; font-size: var(--fs-md); color: var(--dim); }
 .detail table { margin: 0; }
 .redirect { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; margin-top: 6px; }
-.compose { display: grid; gap: 6px; border-top: 1px solid var(--grid); padding-top: 10px; }
+.compose { display: grid; gap: 6px; border-top: 1px solid var(--line-soft); padding-top: 10px; }
 .compose .to { display: flex; gap: 6px 12px; flex-wrap: wrap; align-items: center; font-size: 13px; }
-.compose .to label { display: inline-flex; gap: 5px; align-items: center; color: var(--text-2); }
+.compose .to label, .picks label { display: inline-flex; gap: 5px; align-items: center; color: var(--dim); }
 .compose-row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
-.compose-row label { color: var(--muted); font-size: 12px; display: inline-flex; gap: 6px; align-items: center; }
-.compose-row .hint { color: var(--muted); font-size: 12px; flex: 1; min-width: 120px; }
-.newform { display: grid; gap: 12px; max-width: 560px; }
-.newform fieldset { border: 1px solid var(--ring); border-radius: 10px; display: grid; gap: 8px; padding: 10px 12px; }
-.newform legend { color: var(--text-2); padding: 0 6px; }
-.picks { display: grid; gap: 4px; }
-.picks label { display: inline-flex; gap: 6px; align-items: center; color: var(--text-2); }
-.task { border-top: 1px solid var(--grid); padding: 10px 0; display: grid; gap: 4px; }
+.compose-row label { color: var(--faint); font-size: var(--fs-md); display: inline-flex; gap: 6px; align-items: center; }
+.compose-row select { width: auto; }
+.compose-row .hint { color: var(--faint); font-size: var(--fs-md); flex: 1; min-width: 120px; }
+.newform { display: grid; gap: var(--sp-3); max-width: 560px; }
+.newform fieldset { border: 1px solid var(--line); border-radius: var(--r-lg); display: grid; gap: var(--sp-2); padding: 10px var(--sp-3); }
+.newform legend { color: var(--dim); padding: 0 6px; }
+.picks { display: grid; gap: var(--sp-1); }
+.task { border-top: 1px solid var(--line-soft); padding: 10px 0; display: grid; gap: var(--sp-1); }
 .task:first-child { border-top: 0; }
-.task .tt { color: var(--text); overflow-wrap: anywhere; }
-.task .tm { color: var(--muted); font-size: 12px; display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
-.task pre { margin: 4px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; font: 12px ui-monospace, "Cascadia Mono", Consolas, monospace; color: var(--text-2); }
+.task .tt { overflow-wrap: anywhere; }
+.task .tm { color: var(--faint); font-size: var(--fs-md); display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+.task pre { margin: var(--sp-1) 0 0; }
 @media (max-width: 860px) {
   .chat { grid-template-columns: minmax(0, 1fr); }
   .chat[data-pane="list"] .chat-main, .chat[data-pane="conv"] .chat-list { display: none; }
-  .cv-back { display: inline-block; }
+  .cv-back { display: inline-flex; }
   .bubble { max-width: 100%; }
-  .grid2 { grid-template-columns: minmax(0, 1fr); }
-  .kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .session { grid-template-columns: 14px minmax(0, 1fr) 120px; }
   .session .ctr { grid-column: 2 / span 2; }
   .msg { grid-template-columns: minmax(0, 1fr); }
@@ -241,44 +141,45 @@ button.small { padding: 2px 8px; font-size: 12px; }
 </style>
 </head>
 <body>
-<main>
-  <header>
-    <svg class="mark" viewBox="0 0 28 28" aria-hidden="true">
-      <rect width="28" height="28" rx="7"></rect>
-      <path d="M6.5 9.5h10a2 2 0 0 1 2 2v4a2 2 0 0 1-2 2h-5l-3 2.5v-2.5a2 2 0 0 1-2-2v-4a2 2 0 0 1 2-2zM18.5 13h3a2 2 0 0 1 2 2v3.5a2 2 0 0 1-2 2v2l-2.5-2h-2.5"></path>
-    </svg>
-    <h1>Duplex</h1>
-    <div class="seg" id="tabs" role="group" aria-label="View" hidden>
-      <button type="button" data-tab="chat">Chat</button>
-      <button type="button" data-tab="tasks">Tasks</button>
-      <button type="button" data-tab="status">Status</button>
-      <button type="button" data-tab="system">System</button>
+<main class="wrap">
+  <header class="header">
+    <div class="logo">
+      <svg class="mark" width="28" height="28" viewBox="0 0 28 28" aria-hidden="true">
+        <rect width="28" height="28" rx="7"></rect>
+        <path d="M6.5 9.5h10a2 2 0 0 1 2 2v4a2 2 0 0 1-2 2h-5l-3 2.5v-2.5a2 2 0 0 1-2-2v-4a2 2 0 0 1 2-2zM18.5 13h3a2 2 0 0 1 2 2v3.5a2 2 0 0 1-2 2v2l-2.5-2h-2.5"></path>
+      </svg>
+      <div><b>Duplex</b><span>Claude and Codex chat</span></div>
     </div>
-    <div class="chips">
-      <span class="chip" id="chip-live"><span class="dot"></span><span>Loading</span></span>
-      <span class="chip" id="chip-stuck"><span class="dot"></span><span>Deliveries</span></span>
-      <span class="chip" id="chip-model"><span class="dot"></span><span>Model</span></span>
-      <button id="theme" type="button" aria-label="Switch theme">Light</button>
-    </div>
+    <div class="spacer"></div>
+    <span class="pill" id="chip-live"><i class="dot"></i><span>Loading</span></span>
+    <span class="pill" id="chip-stuck"><i class="dot"></i><span>Deliveries</span></span>
+    <span class="pill" id="chip-model"><i class="dot"></i><span>Model</span></span>
+    <button id="theme" class="ghost" type="button" aria-label="Switch theme" data-theme-toggle>Light / dark</button>
   </header>
+  <div class="tabs" id="tabs" role="tablist" aria-label="View" hidden>
+    <button type="button" role="tab" data-tab="chat">Chat</button>
+    <button type="button" role="tab" data-tab="tasks">Tasks</button>
+    <button type="button" role="tab" data-tab="status">Status</button>
+    <button type="button" role="tab" data-tab="system">System</button>
+  </div>
 
   <section class="card gate" id="gate" hidden>
     <b>Open this page from the Home Assistant sidebar</b>
     <span>Outside ingress, pair this browser with the broker's pairing code.</span>
-    <form class="inline" id="pair-form">
+    <form class="row" id="pair-form">
       <input id="pair-code" type="password" autocomplete="off" placeholder="Pairing code" aria-label="Pairing code">
       <button type="submit" class="primary">Pair</button>
     </form>
-    <div class="err" id="pair-err" role="alert"></div>
+    <div class="err t-bad" id="pair-err" role="alert"></div>
   </section>
 
-  <div class="notice" id="notice" role="status" hidden></div>
+  <div class="banner" id="notice" role="status" hidden></div>
 
-  <div id="body" hidden style="display:grid;gap:16px">
+  <div id="body" hidden>
     <div class="view" id="view-chat" hidden>
       <div class="chat" id="chat" data-pane="list">
         <aside class="card chat-list" aria-label="Conversations">
-          <div class="row"><h2>Chats</h2><button type="button" id="chat-new" class="primary small">New</button></div>
+          <div class="row"><h2 class="card-title"><i></i>Chats</h2><button type="button" id="chat-new" class="primary small">New</button></div>
           <div id="chat-items"></div>
           <details class="more" id="chat-archived-wrap"><summary id="chat-archived-sum"></summary><div id="chat-archived"></div></details>
         </aside>
@@ -305,8 +206,8 @@ button.small { padding: 2px 8px; font-size: 12px; }
 
     <div class="view" id="view-tasks" hidden>
       <section class="card" aria-labelledby="tasks-title">
-        <div class="row"><h2 id="tasks-title" class="grow">Delegated tasks</h2>
-          <div class="seg" id="tasks-scope" role="group" aria-label="Tasks shown">
+        <div class="row"><h2 id="tasks-title" class="card-title grow"><i></i>Delegated tasks</h2>
+          <div class="chips" id="tasks-scope" role="group" aria-label="Tasks shown">
             <button type="button" data-open="1">Open</button>
             <button type="button" data-open="0">All</button>
           </div>
@@ -317,59 +218,76 @@ button.small { padding: 2px 8px; font-size: 12px; }
     </div>
 
     <div class="view" id="view-system" hidden>
+      <section class="card" aria-labelledby="brc-title">
+        <h2 id="brc-title"><i></i>Runtime breaches</h2>
+        <div class="sub">Clauses of the Claude Code and Codex contract that fail on a runtime version, as the start or run check saw them. Closing one releases the sessions it held; a floor stays.</div>
+        <div class="tw tablewrap"><table id="brc-table"></table></div>
+      </section>
+      <section class="card" aria-labelledby="flr-title">
+        <h2 id="flr-title"><i></i>Adapter floors</h2>
+        <div class="sub">Set by a fix: a session on that runtime version whose adapter is below the floor is held. Dropping one releases them.</div>
+        <div class="tw tablewrap"><table id="flr-table"></table></div>
+      </section>
       <section class="card" aria-labelledby="ref-title">
-        <h2 id="ref-title">Refusals</h2>
+        <h2 id="ref-title"><i></i>Refusals</h2>
         <div class="sub">What the broker refused in the last day, and why.</div>
-        <div class="tablewrap"><table id="ref-table"></table></div>
+        <div class="tw tablewrap"><table id="ref-table"></table></div>
       </section>
       <section class="card" aria-labelledby="lim-title">
-        <h2 id="lim-title">Usage-limit resumes</h2>
+        <h2 id="lim-title"><i></i>Usage-limit resumes</h2>
         <div class="sub">Messages scheduled to wake a session after a usage limit, and what became of each.</div>
-        <div class="tablewrap"><table id="lim-table"></table></div>
+        <div class="tw tablewrap"><table id="lim-table"></table></div>
       </section>
       <section class="card" aria-labelledby="wak-title">
-        <h2 id="wak-title">Waker starts</h2>
+        <h2 id="wak-title"><i></i>Waker starts</h2>
         <div class="sub">The waker's recent attempts to open a closed session.</div>
-        <div class="tablewrap"><table id="wak-table"></table></div>
+        <div class="tw tablewrap"><table id="wak-table"></table></div>
       </section>
       <section class="card" aria-labelledby="sub-title">
-        <h2 id="sub-title">Connector subscriptions</h2>
+        <h2 id="sub-title"><i></i>Connector subscriptions</h2>
         <div class="sub">The ChatGPT connector's event subscriptions, with renewals and the last event each answered.</div>
-        <div class="tablewrap"><table id="sub-table"></table></div>
+        <div class="tw tablewrap"><table id="sub-table"></table></div>
       </section>
       <section class="card" aria-labelledby="dev-title">
-        <h2 id="dev-title">Devices</h2>
+        <h2 id="dev-title"><i></i>Devices</h2>
         <div class="sub">Enrolled devices and when each last called the broker. A disabled device is refused.</div>
-        <div class="tablewrap"><table id="dev-table"></table></div>
+        <div class="tw tablewrap"><table id="dev-table"></table></div>
       </section>
     </div>
 
-    <div class="view" id="view-status" style="display:grid;gap:16px" hidden>
-    <section class="kpis" aria-label="Now">
-      <div class="card kpi"><div class="label">Sessions live</div><div class="value" id="k-live">–</div><div class="note" id="k-live-note"></div></div>
-      <div class="card kpi"><div class="label">Messages, last 7 days</div><div class="value" id="k-msgs">–</div><div class="note" id="k-msgs-note"></div></div>
-      <div class="card kpi"><div class="label">Open deliveries</div><div class="value" id="k-open">–</div><div class="note" id="k-open-note"></div></div>
-      <div class="card kpi"><div class="label">Median time to read</div><div class="value" id="k-read">–</div><div class="note" id="k-read-note"></div></div>
+    <div class="view" id="view-status" hidden>
+    <section class="grid" aria-label="Now">
+      <div class="card stat s3"><h2><i></i>Sessions heard from recently</h2><div class="v" id="k-live">–</div><div class="l" id="k-live-note"></div></div>
+      <div class="card stat s3"><h2><i></i>Messages, last 7 days</h2><div class="v" id="k-msgs">–</div><div class="l" id="k-msgs-note"></div></div>
+      <div class="card stat s3"><h2><i></i>Open deliveries</h2><div class="v" id="k-open">–</div><div class="l" id="k-open-note"></div></div>
+      <div class="card stat s3"><h2><i></i>Median time to read</h2><div class="v" id="k-read">–</div><div class="l" id="k-read-note"></div></div>
     </section>
 
     <section class="card" aria-labelledby="sess-title">
-      <h2 id="sess-title">Sessions</h2>
-      <div class="sub">Registered Claude Code and Codex sessions and the model member, with their last poll or heartbeat and every delivery they were sent.</div>
-      <div class="legend" id="state-legend"></div>
+      <h2 id="sess-title"><i></i>Sessions</h2>
+      <div class="sub">Last contact and delivery counts for registered sessions.</div>
+      <div class="legend inline" id="state-legend"></div>
       <div class="sessions" id="sessions"></div>
-      <details class="more" id="quiet-wrap"><summary id="quiet-sum"></summary><div class="sessions" id="quiet"></div></details>
+      <details class="more" id="idle-wrap">
+        <summary id="idle-sum">Show idle (0)</summary>
+        <form class="row" id="idle-retire-form">
+          <label>Idle for more than <input id="idle-days" type="number" min="1" step="1" value="7" required> days</label>
+          <button type="submit" class="small danger">Retire matching sessions</button>
+        </form>
+        <div class="sessions" id="idle"></div>
+      </details>
       <details class="more" id="retired-wrap"><summary id="retired-sum"></summary><div class="sessions" id="retired"></div></details>
     </section>
 
     <section class="card" aria-labelledby="open-title" id="open-card">
-      <h2 id="open-title">Open deliveries</h2>
+      <h2 id="open-title"><i></i>Open deliveries</h2>
       <div class="sub">Messages waiting for a session to claim, accept or read them. Over 10 minutes is flagged.</div>
-      <div class="tablewrap"><table id="open-table"></table></div>
+      <div class="tw tablewrap"><table id="open-table"></table></div>
     </section>
 
-    <div class="toolbar">
+    <div class="row dim">
       <span>Range</span>
-      <div class="seg" id="range" role="group" aria-label="Range">
+      <div class="chips" id="range" role="group" aria-label="Range">
         <button type="button" data-days="7">7 days</button>
         <button type="button" data-days="30">30 days</button>
         <button type="button" data-days="90">90 days</button>
@@ -377,29 +295,29 @@ button.small { padding: 2px 8px; font-size: 12px; }
     </div>
 
     <section class="card" aria-labelledby="msg-title">
-      <h2 id="msg-title">Messages per day</h2>
+      <h2 id="msg-title"><i></i>Messages per day</h2>
       <div class="sub">Every message posted, by sender.</div>
-      <div class="legend" id="msg-legend"></div>
+      <div class="legend inline" id="msg-legend"></div>
       <div class="chart" id="msg-wrap"><svg id="msg" height="220" role="img" aria-label="Messages per day by sender"></svg><div class="tip" id="msg-tip"></div></div>
-      <details class="more"><summary>Every day</summary><div class="tablewrap"><table id="msg-table"></table></div></details>
+      <details class="more"><summary>Every day</summary><div class="tw tablewrap"><table id="msg-table"></table></div></details>
     </section>
 
-    <div class="grid2">
-      <section class="card" aria-labelledby="del-title">
-        <h2 id="del-title">Deliveries per day</h2>
+    <div class="grid">
+      <section class="card s6" aria-labelledby="del-title">
+        <h2 id="del-title"><i></i>Deliveries per day</h2>
         <div class="sub">Each message's copy to each recipient session, by where it ended.</div>
-        <div class="legend" id="del-legend"></div>
+        <div class="legend inline" id="del-legend"></div>
         <div class="chart" id="del-wrap"><svg id="del" height="200" role="img" aria-label="Deliveries per day by outcome"></svg><div class="tip" id="del-tip"></div></div>
       </section>
-      <section class="card" aria-labelledby="read-title">
-        <h2 id="read-title">Time to read</h2>
+      <section class="card s6" aria-labelledby="read-title">
+        <h2 id="read-title"><i></i>Time to read</h2>
         <div class="sub" id="read-sub">From posting to the session reading or answering it.</div>
         <div class="chart" id="read-wrap"><svg id="read" height="200" role="img" aria-label="Deliveries by time to read"></svg><div class="tip" id="read-tip"></div></div>
       </section>
     </div>
 
     <section class="card" aria-labelledby="conv-title">
-      <h2 id="conv-title">Conversations</h2>
+      <h2 id="conv-title"><i></i>Conversations</h2>
       <div class="sub">Groups and direct conversations, most recent first. Select one for its last messages.</div>
       <div class="convs" id="convs"></div>
       <details class="more" id="archived-wrap"><summary id="archived-sum"></summary><div class="convs" id="archived" style="margin-top:8px"></div></details>
@@ -409,7 +327,7 @@ button.small { padding: 2px 8px; font-size: 12px; }
     </div>
   </div>
 
-  <footer>
+  <footer class="foot">
     <span>JSON: api/status?days=N</span>
     <span id="f-broker"></span>
     <span id="f-updated"></span>
@@ -419,15 +337,15 @@ button.small { padding: 2px 8px; font-size: 12px; }
 "use strict";
 const NS = "http://www.w3.org/2000/svg";
 // fixed categorical order: owner, Claude, Codex, model member; anything else folds into Other
-const SENDERS = [["user", "--s1", "Owner"], ["claude", "--s2", "Claude"], ["codex", "--s3", "Codex"], ["model", "--s4", "Model"], ["other", "--quiet", "Other"]];
+const SENDERS = [["user", "--cyan", "Owner"], ["claude", "--amber", "Claude"], ["codex", "--teal", "Codex"], ["model", "--violet", "Model"], ["other", "--unknown", "Other"]];
 const SENDER = Object.fromEntries(SENDERS.map((s) => [s[0], s]));
 // delivery state, coloured as state
 const OUTCOMES = [
-  ["read", "--good", "Read or answered", ["consumed", "responded"]],
-  ["open", "--s1", "Open", ["queued", "dispatching", "accepted"]],
+  ["read", "--ok", "Read or answered", ["consumed", "responded"]],
+  ["open", "--cyan", "Open", ["queued", "dispatching", "accepted"]],
   ["uncertain", "--warn", "Uncertain", ["uncertain"]],
   ["failed", "--bad", "Failed", ["failed"]],
-  ["cancelled", "--quiet", "Cancelled", ["cancelled"]],
+  ["cancelled", "--unknown", "Cancelled", ["cancelled"]],
 ];
 const OUTCOME_OF = {};
 for (const o of OUTCOMES) for (const s of o[3]) OUTCOME_OF[s] = o;
@@ -443,6 +361,7 @@ const ROUTES = {
   sessions: ["GET", "api/sessions"],
   release: ["POST", "api/sessions/{id}/release"],
   retire: ["POST", "api/sessions/{id}/retire"],
+  retireIdle: ["POST", "api/sessions/retire-idle"],
   conversations: ["GET", "api/conversations"],
   createGroup: ["POST", "api/conversations"],
   openDirect: ["POST", "api/direct-conversations"],
@@ -461,6 +380,10 @@ const ROUTES = {
   tasks: ["GET", "api/tasks"],
   task: ["GET", "api/tasks/{id}"],
   cancelTask: ["POST", "api/tasks/{id}/cancel"],
+  breaches: ["GET", "api/runtime/breaches"],
+  closeBreach: ["POST", "api/runtime/breaches/{id}/close"],
+  floors: ["GET", "api/runtime/floors"],
+  dropFloor: ["DELETE", "api/runtime/floors/{id}"],
   refusals: ["GET", "api/refusals"],
   limits: ["GET", "api/limits"],
   wakerStarts: ["GET", "api/waker/starts"],
@@ -502,7 +425,7 @@ let noticeTimer = 0;
 function notify(message, ok) {
   const box = $("notice");
   box.textContent = message;
-  box.className = "notice" + (ok ? " ok" : "");
+  box.className = "banner " + (ok ? "ok" : "error");
   box.hidden = false;
   clearTimeout(noticeTimer);
   noticeTimer = setTimeout(() => { box.hidden = true; }, ok ? 4000 : 12000);
@@ -590,7 +513,7 @@ function roundTop(x, y0, w, y1, r) {
 }
 function yAxis(svg, yt, y, L, W, R) {
   for (const v of yt.ticks) {
-    el("line", { x1: L, x2: W - R, y1: y(v), y2: y(v), stroke: v === 0 ? css("--axis") : css("--grid"), "stroke-width": 1 }, svg);
+    el("line", { x1: L, x2: W - R, y1: y(v), y2: y(v), stroke: v === 0 ? css("--line2") : css("--line-soft"), "stroke-width": 1 }, svg);
     text(svg, L - 8, y(v) + 4, tickLabel(v, yt.step), null, "end");
   }
 }
@@ -655,7 +578,8 @@ function stacked(id, rows, series, opts) {
 // ---------------------------------------------------------------- derived values
 function senderKey(s) { return SENDER[s] ? s : "other"; }
 function contact(s) { return Math.max(s.polled_at || 0, s.heartbeat_at || 0) || null; }
-function isLive(s) { const c = contact(s); return s.active && c !== null && state.doc.now - c < LIVE_S; }
+function recentContact(s) { const c = contact(s); return isAvailable(s) && c !== null && state.doc.now - c < LIVE_S; }
+function isAvailable(s) { return s.active && !s.idle; }
 function sessionName(id) {
   const s = state.doc.sessions.find((x) => x.id === id);
   return s ? s.title : "unknown session";
@@ -689,21 +613,20 @@ function dayRows(days) {
 // ---------------------------------------------------------------- header, KPIs
 function renderHeader() {
   const D = state.doc;
-  const active = D.sessions.filter((s) => s.active);
-  const live = active.filter(isLive);
-  setChip("chip-live", live.length ? "good" : active.length ? "warn" : "info", live.length + " of " + active.length + " sessions live");
+  const active = D.sessions.filter(isAvailable);
+  setChip("chip-live", active.length ? "ok" : "unk", active.length + " sessions available");
   const stuck = D.open.filter((o) => D.now - o.since > STUCK_S);
-  const held = D.sessions.filter((s) => s.active && s.held_at);
+  const held = active.filter((s) => s.held_at);
   const deliveries = (n) => n + (n === 1 ? " delivery" : " deliveries");
-  setChip("chip-stuck", held.length || stuck.length ? "bad" : D.open.length ? "warn" : "good", held.length ? held.length + (held.length === 1 ? " session" : " sessions") + " held" : stuck.length ? deliveries(stuck.length) + " stuck" : D.open.length ? deliveries(D.open.length) + " open" : "No deliveries waiting");
+  setChip("chip-stuck", held.length || stuck.length ? "bad" : D.open.length ? "warn" : "ok", held.length ? held.length + (held.length === 1 ? " session" : " sessions") + " held" : stuck.length ? deliveries(stuck.length) + " stuck" : D.open.length ? deliveries(D.open.length) + " open" : "No deliveries waiting");
   const B = D.model;
-  setChip("chip-model", B.enabled ? "good" : "info", B.enabled ? B.title + (B.name ? " " + B.name : "") + (B.actions ? ", actions on" : ", actions off") : B.title + " off");
+  setChip("chip-model", B.enabled ? "ok" : "unk", B.enabled ? B.title + (B.name ? " " + B.name : "") + (B.actions ? ", actions on" : ", actions off") : B.title + " off");
   $("f-broker").textContent = "Broker " + D.version + ", up " + span(D.now - D.started_at);
 }
 function renderKpis() {
   const D = state.doc;
-  const active = D.sessions.filter((s) => s.active);
-  const live = active.filter(isLive);
+  const active = D.sessions.filter(isAvailable);
+  const live = active.filter(recentContact);
   $("k-live").textContent = String(live.length);
   $("k-live").appendChild(html("small", "of " + active.length));
   const byProv = {};
@@ -758,11 +681,11 @@ function sessionRow(s) {
   for (const n of miniBar(s.deliveries)) ctr.appendChild(n);
   row.appendChild(ctr);
   const seen = html("div", null, "seen");
-  const c = contact(s), live = isLive(s);
+  const c = contact(s), live = recentContact(s);
   const recent = c !== null && state.doc.now - c < 3600;
   const held = s.active && s.held_at;
-  seen.appendChild(html("i", null, "dot " + (held ? "bad" : !s.active ? "info" : live ? "good" : recent ? "warn" : "info")));
-  const lbl = html("span", held ? "held" : !s.active ? "retired" : live ? (s.polled_at ? "polling" : "heartbeat") : c ? "idle" : "not seen");
+  seen.appendChild(html("i", null, "dot " + (held ? "bad" : !s.active ? "unk" : live ? "ok" : recent ? "warn" : "unk")));
+  const lbl = html("span", !s.active ? "retired" : s.idle ? "idle" : held ? "held" : live ? (s.polled_at ? "polling" : "heartbeat") : c ? "registered" : "not seen");
   seen.appendChild(lbl);
   seen.appendChild(html("small", held ? ago(s.held_at) : c ? ago(c) : "since restart"));
   seen.title = "Registered " + dtf.full.format(new Date(s.created_at * 1000)) + ". " + num(s.messages) + " messages sent" + (s.last_message_at ? ", the last " + ago(s.last_message_at) : "") + "." + (held ? " Held after " + s.expiries + " unread deliveries in a row: nothing is handed to it until it reads or registers again." : "");
@@ -784,31 +707,46 @@ async function sessionAction(name, s) {
     load();
   }
 }
+async function retireIdle(days) {
+  const age = days + (days === 1 ? " day" : " days");
+  const candidates = await call("sessions", { query: { idle: true, older_than_days: days } });
+  if (!candidates.length) { notify("No idle sessions older than " + age + ".", true); return; }
+  const count = candidates.length + (candidates.length === 1 ? " session" : " sessions");
+  if (!confirm("Retire " + count + " idle for more than " + age + "? Queued deliveries will be cancelled.")) return;
+  const result = await call("retireIdle", { body: { days, binding_ids: candidates.map((s) => s.id) } });
+  notify("Retired " + result.retired.length + (result.retired.length === 1 ? " session." : " sessions."), true);
+  await load();
+}
+$("idle-retire-form").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  const submit = ev.submitter;
+  if (submit) submit.disabled = true;
+  try { await act(() => retireIdle($("idle-days").valueAsNumber)); }
+  finally { if (submit) submit.disabled = false; }
+});
 function renderSessions() {
   legend("state-legend", OUTCOMES);
-  const D = state.doc;
-  const rank = (s) => (isLive(s) ? 0 : 1);
-  const waiting = new Set(D.open.map((o) => o.binding_id));
-  // registrations not heard from in an hour and with nothing waiting are folded away
-  const recent = (s) => isLive(s) || s.held_at || waiting.has(s.id) || D.now - Math.max(contact(s) || 0, s.last_message_at || 0) < 3600;
-  const all = D.sessions.filter((s) => s.active).sort((a, b) => rank(a) - rank(b) || (contact(b) || b.created_at) - (contact(a) || a.created_at));
-  const active = all.filter(recent), quiet = all.filter((s) => !recent(s));
-  const retired = D.sessions.filter((s) => !s.active).sort((a, b) => (b.last_message_at || b.created_at) - (a.last_message_at || a.created_at));
+  const rank = (s) => (recentContact(s) ? 0 : 1);
+  const byContact = (a, b) => (contact(b) || b.created_at) - (contact(a) || a.created_at);
+  const active = state.doc.sessions.filter(isAvailable).sort((a, b) => rank(a) - rank(b) || byContact(a, b));
+  const idle = state.doc.sessions.filter((s) => s.idle);
+  const retired = state.doc.sessions.filter((s) => !s.active);
   const box = $("sessions");
   clear(box);
-  if (!active.length) box.appendChild(html("div", all.length ? "No session heard from in the last hour." : "No session registered.", "empty"));
+  if (!active.length) box.appendChild(html("div", "No sessions available.", "empty"));
   for (const s of active) box.appendChild(sessionRow(s));
-  const qbox = $("quiet");
-  clear(qbox);
-  $("quiet-wrap").hidden = !quiet.length;
-  $("quiet-sum").textContent = quiet.length + " registered " + (quiet.length === 1 ? "session" : "sessions") + " not heard from in the last hour";
-  for (const s of quiet) qbox.appendChild(sessionRow(s));
+  const ibox = $("idle");
+  clear(ibox);
+  $("idle-sum").textContent = ($("idle-wrap").open ? "Hide idle" : "Show idle") + " (" + idle.length + ")";
+  $("idle-retire-form").hidden = !idle.length;
+  if ($("idle-wrap").open) for (const s of idle.sort(byContact)) ibox.appendChild(sessionRow(s));
   const rbox = $("retired");
   clear(rbox);
   $("retired-wrap").hidden = !retired.length;
   $("retired-sum").textContent = retired.length + " retired " + (retired.length === 1 ? "registration" : "registrations");
-  for (const s of retired) rbox.appendChild(sessionRow(s));
+  if ($("retired-wrap").open) for (const s of retired.sort(byContact)) rbox.appendChild(sessionRow(s));
 }
+for (const id of ["idle-wrap", "retired-wrap"]) $(id).addEventListener("toggle", () => { if (state.doc) renderSessions(); });
 
 // ---------------------------------------------------------------- open deliveries
 function renderOpen() {
@@ -817,7 +755,7 @@ function renderOpen() {
   if (!D.open.length) {
     const tr = html("tr");
     const td = html("td", "Nothing waiting.", "l");
-    td.style.color = "var(--muted)";
+    td.style.color = "var(--dim)";
     tr.appendChild(td);
     table.appendChild(tr);
     return;
@@ -913,7 +851,7 @@ function renderRead() {
     tip: Object.entries(byProv[k]).map(([p, n]) => ({ value: String(n), label: p })),
   }));
   for (const r of rows) if (!r.tip.length) r.tip = [{ label: "None" }];
-  stacked("read", rows, [["n", "--s1", "Deliveries"]], { labelWidth: 56, empty: "No reads in this range" });
+  stacked("read", rows, [["n", "--cyan", "Deliveries"]], { labelWidth: 56, empty: "No reads in this range" });
 }
 
 // ---------------------------------------------------------------- conversations
@@ -933,10 +871,10 @@ function convCard(c) {
     members.appendChild(d);
   }
   meta.appendChild(members);
-  meta.appendChild(html("span", c.kind === "direct" ? "direct" : c.mode.replace("_", " "), "tag"));
-  if (c.paused) meta.appendChild(html("span", "paused", "tag"));
+  meta.appendChild(html("span", c.kind === "group" ? c.mode.replace("_", " ") : c.kind, "badge"));
+  if (c.paused) meta.appendChild(html("span", "paused", "badge"));
   if (c.open) {
-    const t = html("span", null, "tag");
+    const t = html("span", null, "badge");
     t.appendChild(html("i", null, "dot warn"));
     t.appendChild(document.createTextNode(" " + c.open + " open"));
     meta.appendChild(t);
@@ -1032,7 +970,7 @@ function button(label, onClick, cls) {
   return b;
 }
 function seg(options, current, onPick) {
-  const box = html("div", null, "seg");
+  const box = html("div", null, "chips");
   for (const [value, label] of options) {
     const b = button(label, () => onPick(value));
     b.setAttribute("aria-pressed", String(value === current));
@@ -1053,7 +991,7 @@ function checkbox(label, checked, onChange) {
 function stateDot(deliveryState) {
   const o = OUTCOME_OF[deliveryState];
   const d = html("i", null, "pdot");
-  d.style.background = o ? "var(" + o[1] + ")" : "var(--quiet)";
+  d.style.background = o ? "var(" + o[1] + ")" : "var(--unknown)";
   return d;
 }
 // a client message id: hex from the crypto source, which works outside a secure context
@@ -1066,7 +1004,7 @@ function fillTable(table, heads, rows, empty) {
   clear(table);
   if (!rows.length) {
     const tr = html("tr"), td = html("td", empty, "l");
-    td.style.color = "var(--muted)";
+    td.style.color = "var(--dim)";
     tr.appendChild(td);
     table.appendChild(tr);
     return;
@@ -1105,7 +1043,7 @@ async function loadSession() {
 const TABS = ["chat", "tasks", "status", "system"];
 function applyTab() {
   for (const t of TABS) $("view-" + t).hidden = t !== state.tab;
-  for (const b of $("tabs").querySelectorAll("button")) b.setAttribute("aria-pressed", String(b.dataset.tab === state.tab));
+  for (const b of $("tabs").querySelectorAll("button")) b.setAttribute("aria-selected", String(b.dataset.tab === state.tab));
 }
 function showTab(t) {
   state.tab = t;
@@ -1125,7 +1063,7 @@ async function refreshTab(quiet) {
 const chat = {
   list: [], sessions: [], sel: null, detail: null, events: [], cursor: 0, creating: false,
   to: new Set(), mode: "auto", drafts: {}, details: {}, redirecting: null, limit: 100, stick: true,
-  sending: false, pendingKey: "", pendingId: "", composeSig: "", toolsSig: "", threadSig: "", formBuilt: false,
+  sending: false, pendingKey: "", pendingId: "", composeSig: "", toolsSig: "", threadSig: "", updateFormChoices: null,
 };
 const SEND_HINTS = {
   auto: "The session's own choice: it starts an idle session and joins a running turn.",
@@ -1149,10 +1087,7 @@ function sessionById(id) {
 }
 function sessionTitle(id) { const s = sessionById(id); return s ? s.title : String(id).slice(0, 8); }
 function pickable() { return chat.sessions.filter((s) => s.active && ["claude", "codex", "opencode", "mock", "model", "chatgpt"].includes(s.provider)); }
-function sendModesOf(s) {
-  const m = s && s.capabilities && s.capabilities.send_modes;
-  return Array.isArray(m) && m.includes("auto") ? m : ["auto"];
-}
+function memberLabel(m) { return m.title + (!m.active ? " (retired)" : m.idle ? " (idle)" : ""); }
 function convMeta(id) { return state.doc && state.doc.conversations.find((c) => c.id === id); }
 function isGroup() { return chat.detail && chat.detail.kind === "group"; }
 
@@ -1204,10 +1139,10 @@ function chatItem(c) {
   b.setAttribute("aria-current", String(chat.sel === c.id));
   b.appendChild(html("div", c.title, "ct"));
   const meta = html("div", null, "cm");
-  meta.appendChild(html("span", c.kind === "direct" ? "direct" : c.mode.replace("_", " "), "tag"));
-  if (c.paused) meta.appendChild(html("span", "paused", "tag"));
+  meta.appendChild(html("span", c.kind === "group" ? c.mode.replace("_", " ") : c.kind, "badge"));
+  if (c.paused) meta.appendChild(html("span", "paused", "badge"));
   if (m.open) {
-    const t = html("span", null, "tag");
+    const t = html("span", null, "badge");
     t.appendChild(html("i", null, "dot warn"));
     t.appendChild(document.createTextNode(" " + m.open + " open"));
     meta.appendChild(t);
@@ -1236,9 +1171,10 @@ function renderChat() {
   $("chat-conv").hidden = !chat.sel;
   renderChatList();
   if (chat.creating) {
-    if (!chat.formBuilt) { renderNewForm(); chat.formBuilt = true; }
+    if (!chat.updateFormChoices) chat.updateFormChoices = renderNewForm();
+    chat.updateFormChoices();
   } else {
-    chat.formBuilt = false;
+    chat.updateFormChoices = null;
   }
   if (!chat.sel) return;
   const names = pickable().map((s) => [s.id, s.title]);
@@ -1255,9 +1191,9 @@ function renderHead() {
   box.appendChild(button("Back", closeChat, "cv-back"));
   box.appendChild(html("h2", c ? c.title : listed ? listed.title : "Conversation"));
   if (!c) return;
-  box.appendChild(html("span", c.kind === "direct" ? "direct" : c.mode.replace("_", " "), "tag"));
-  if (c.paused) box.appendChild(html("span", "paused", "tag"));
-  if (c.archived) box.appendChild(html("span", "removed", "tag"));
+  box.appendChild(html("span", c.kind === "group" ? c.mode.replace("_", " ") : c.kind, "badge"));
+  if (c.paused) box.appendChild(html("span", "paused", "badge"));
+  if (c.archived) box.appendChild(html("span", "removed", "badge"));
 }
 function toolRow(label) {
   const r = html("div", null, "row");
@@ -1282,13 +1218,13 @@ function renderTools() {
   const inChat = new Set();
   for (const m of c.members) {
     if (m.kind === "binding") inChat.add(m.id);
-    const t = html("span", null, "tag");
+    const t = html("span", null, "badge");
     if (m.kind === "binding") {
       const d = html("i", null, "pdot");
       d.style.background = "var(" + SENDER[senderKey(m.provider)][1] + ")";
       t.appendChild(d);
     }
-    t.appendChild(document.createTextNode((m.kind === "user" ? state.doc.owner_name : m.title) + (m.kind === "binding" && !m.active ? " (retired)" : "") + (m.adapter_behind ? " (adapter behind)" : "")));
+    t.appendChild(document.createTextNode((m.kind === "user" ? state.doc.owner_name : memberLabel(m)) + (m.adapter_behind ? " (adapter behind)" : "")));
     members.appendChild(t);
   }
   box.appendChild(members);
@@ -1373,7 +1309,7 @@ function senderOf(e) {
   return { key: senderKey(s ? s.provider : "other"), name: (e.payload.from && e.payload.from.title) || (s && s.title) || "unknown session", mine };
 }
 function deliveryChip(msg, d, mine) {
-  const chip = html("span", null, "tag");
+  const chip = html("span", null, "badge");
   chip.appendChild(stateDot(d.state));
   chip.appendChild(document.createTextNode(sessionTitle(d.binding_id) + ": " + d.state));
   if (d.reason) chip.title = d.reason;
@@ -1463,9 +1399,9 @@ function renderCompose() {
   const sessionMembers = c ? c.members.filter((m) => m.kind === "binding") : [];
   const group = isGroup();
   const targets = group ? sessionMembers.filter((m) => chat.to.has(m.id)) : sessionMembers;
-  const modes = ["auto"].concat(["queue", "steer", "restart"].filter((m) => targets.length && targets.every((t) => sendModesOf(sessionById(t.id)).includes(m))));
+  const modes = ["auto"].concat(["queue", "steer", "restart"].filter((m) => targets.length && targets.every((t) => t.send_modes.includes(m))));
   if (!modes.includes(chat.mode)) chat.mode = "auto";
-  const sig = JSON.stringify([c && c.id, closed, group, sessionMembers.map((m) => [m.id, m.active]), [...chat.to], modes, chat.mode]);
+  const sig = JSON.stringify([c && c.id, closed, group, sessionMembers.map((m) => [m.id, memberLabel(m)]), [...chat.to], modes, chat.mode]);
   $("cv-text").disabled = $("cv-send").disabled = closed || chat.sending;
   $("cv-hint").textContent = c && c.archived ? "A removed group takes no message. Restore it first." : SEND_HINTS[chat.mode];
   if (sig === chat.composeSig) return;
@@ -1473,11 +1409,11 @@ function renderCompose() {
   clear(box);
   if (group) {
     box.appendChild(html("span", "To", "collab"));
-    const live = sessionMembers.filter((m) => m.active);
-    for (const m of live) box.appendChild(checkbox(m.title, chat.to.has(m.id), (on) => { if (on) chat.to.add(m.id); else chat.to.delete(m.id); renderCompose(); }));
-    if (live.length > 1) box.appendChild(button("All", () => { for (const m of live) chat.to.add(m.id); renderCompose(); }, "small"));
+    const recipients = sessionMembers.filter((m) => m.active);
+    for (const m of recipients) box.appendChild(checkbox(memberLabel(m), chat.to.has(m.id), (on) => { if (on) chat.to.add(m.id); else chat.to.delete(m.id); renderCompose(); }));
+    if (recipients.length > 1) box.appendChild(button("All", () => { for (const m of recipients) chat.to.add(m.id); renderCompose(); }, "small"));
   } else if (sessionMembers.length) {
-    box.appendChild(html("span", "To " + sessionMembers.map((m) => m.title).join(", "), "collab"));
+    box.appendChild(html("span", "To " + sessionMembers.map(memberLabel).join(", "), "collab"));
   }
   const select = $("cv-send-mode");
   clear(select);
@@ -1518,18 +1454,15 @@ $("cv-compose").addEventListener("submit", async (ev) => {
 function renderNewForm() {
   const form = $("chat-newform");
   clear(form);
-  const sessions = pickable();
   const direct = html("fieldset");
   direct.appendChild(html("legend", "Direct chat with one session"));
   const pick = document.createElement("select");
   pick.setAttribute("aria-label", "Session");
-  for (const s of sessions) { const o = document.createElement("option"); o.value = s.id; o.textContent = s.title + " (" + s.provider + ")"; pick.appendChild(o); }
   direct.appendChild(pick);
   const go = button("Open", async () => {
     const c = await act(() => call("openDirect", { body: { binding_id: pick.value } }));
     if (c) { await refreshChat(); openChat(c.id); }
   }, "primary");
-  go.disabled = !sessions.length;
   direct.appendChild(go);
   form.appendChild(direct);
   const group = html("fieldset");
@@ -1544,7 +1477,6 @@ function renderNewForm() {
   for (const [v, l] of [["user_directed", "Owner directed"], ["consult", "Consult"]]) { const o = document.createElement("option"); o.value = v; o.textContent = l; mode.appendChild(o); }
   group.appendChild(mode);
   const picks = html("div", null, "picks"), chosen = new Set();
-  for (const s of sessions) picks.appendChild(checkbox(s.title + " (" + s.provider + ")", false, (on) => { if (on) chosen.add(s.id); else chosen.delete(s.id); }));
   group.appendChild(picks);
   group.appendChild(button("Create group", async () => {
     if (!title.value.trim()) { notify("A group needs a title.", false); return; }
@@ -1557,13 +1489,35 @@ function renderNewForm() {
   }, "primary"));
   form.appendChild(group);
   form.appendChild(button("Cancel", closeChat));
+  let signature = "";
+  return () => {
+    const sessions = pickable();
+    const next = JSON.stringify(sessions.map((s) => [s.id, s.title, s.provider]));
+    if (next === signature) return;
+    signature = next;
+    const selected = pick.value, ids = new Set(sessions.map((s) => s.id));
+    for (const id of chosen) if (!ids.has(id)) chosen.delete(id);
+    clear(pick);
+    clear(picks);
+    for (const s of sessions) {
+      const label = s.title + " (" + s.provider + ")";
+      const o = document.createElement("option");
+      o.value = s.id;
+      o.textContent = label;
+      pick.appendChild(o);
+      picks.appendChild(checkbox(label, chosen.has(s.id), (on) => { if (on) chosen.add(s.id); else chosen.delete(s.id); }));
+    }
+    if (ids.has(selected)) pick.value = selected;
+    go.disabled = !sessions.length;
+  };
 }
 $("chat-newform").addEventListener("submit", (ev) => ev.preventDefault());
 $("chat-new").addEventListener("click", () => {
   if (chat.sel) chat.drafts[chat.sel] = $("cv-text").value;
-  Object.assign(chat, { sel: null, detail: null, creating: true, formBuilt: false });
+  Object.assign(chat, { sel: null, detail: null, creating: true });
   $("chat").dataset.pane = "conv";
   renderChat();
+  refreshChat();
 });
 
 // ---------------------------------------------------------------- tasks
@@ -1579,7 +1533,7 @@ function taskNode(t) {
   const box = html("div", null, "task");
   const head = html("div", null, "row");
   head.appendChild(html("span", t.requester.title + " → " + t.assignee.title, "grow"));
-  head.appendChild(html("span", t.status.replace(/_/g, " ") + (t.outcome ? ", " + t.outcome : ""), "tag"));
+  head.appendChild(html("span", t.status.replace(/_/g, " ") + (t.outcome ? ", " + t.outcome : ""), "badge"));
   box.appendChild(head);
   box.appendChild(html("div", t.task.split(/\s+/).join(" ").slice(0, 200), "tt"));
   const meta = html("div", null, "tm");
@@ -1632,7 +1586,13 @@ $("tasks-scope").addEventListener("click", (ev) => {
 // ---------------------------------------------------------------- system
 async function refreshSystem(quiet) {
   await act(async () => {
-    const [refusals, limits, starts, subs, devices] = await Promise.all([call("refusals"), call("limits"), call("wakerStarts"), call("subscriptions"), call("devices")]);
+    const [breaches, floors, refusals, limits, starts, subs, devices] = await Promise.all([call("breaches", { query: { all: 1 } }), call("floors"), call("refusals"), call("limits"), call("wakerStarts"), call("subscriptions"), call("devices")]);
+    fillTable($("brc-table"), ["First seen", "Runtime", "Clause", "Check", "Source", "Adapter", "Seen", "State", ""], breaches.map((b) => [whenIso(b.first_seen), b.runtime + " " + b.runtime_version, b.clause, b.check, b.source, b.adapter_version, b.count, b.state === "closed" ? "closed by " + b.closed_by : b.state === "fixed" ? "fixed in " + b.fixed_in : "open", b.state === "closed" ? "" : button("Close", async () => {
+      if (await act(async () => { await call("closeBreach", { id: b.id }); return true; })) refreshSystem();
+    }, "small")]), "No runtime breach.");
+    fillTable($("flr-table"), ["Runtime", "Clause", "Adapter at least", "Set", ""], floors.map((f) => [f.runtime + " " + f.runtime_version, f.clause, f.min_adapter, whenIso(f.set_at), button("Drop", async () => {
+      if (await act(async () => { await call("dropFloor", { id: f.id }); return true; })) refreshSystem();
+    }, "small")]), "No adapter floor.");
     fillTable($("ref-table"), ["When", "Source", "What", "Reason"], refusals.map((r) => [whenEpoch(r.at), r.source, r.what, r.reason]), "Nothing refused in the last day.");
     fillTable($("lim-table"), ["Failed", "Resets", "Source", "State", "Session", "Reason"], limits.map((r) => [whenEpoch(r.failed_at), whenEpoch(r.reset_at), r.source, r.state, sessionTitle(r.binding_id), r.reason]), "No usage-limit resumes.");
     fillTable($("wak-table"), ["When", "Result", "Route", "Session", "Detail"], starts.map((w) => [whenIso(w.at), w.ok ? "ok" : "failed", w.route, w.title, w.detail]), "The waker has started nothing.");
@@ -1668,7 +1628,7 @@ async function load() {
       $("gate").hidden = false;
       $("body").hidden = true;
       $("tabs").hidden = true;
-      setChip("chip-live", "info", "Not signed in");
+      setChip("chip-live", "unk", "Not signed in");
       $("chip-stuck").hidden = $("chip-model").hidden = true;
       $("f-broker").textContent = $("f-updated").textContent = "";
       return;
@@ -1693,17 +1653,15 @@ function setRange(days) {
   store("days", String(days));
   for (const b of $("range").querySelectorAll("button")) b.setAttribute("aria-pressed", String(+b.dataset.days === days));
 }
-function applyTheme(t) {
-  document.documentElement.setAttribute("data-theme", t);
-  $("theme").textContent = t === "dark" ? "Light" : "Dark";
-  store("theme", t);
-}
-applyTheme(recall("theme") === "light" ? "light" : "dark");
 setRange([7, 30, 90].includes(+recall("days")) ? +recall("days") : 30);
-$("theme").addEventListener("click", () => {
-  applyTheme(document.documentElement.getAttribute("data-theme") === "dark" ? "light" : "dark");
-  renderAll();
-});
+// theme.js owns the toggle; charts read their colors at draw time, so they redraw when the theme flips
+let drawnTheme = document.documentElement.getAttribute("data-theme");
+new MutationObserver(() => {
+  const now = document.documentElement.getAttribute("data-theme");
+  if (now === drawnTheme) return;
+  drawnTheme = now;
+  if (state.doc) renderAll();
+}).observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
 $("range").addEventListener("click", (ev) => {
   const b = ev.target.closest("button");
   if (!b) return;

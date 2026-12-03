@@ -302,3 +302,16 @@ def test_a_write_without_the_csrf_token_is_refused_so_the_panel_fetches_it_first
     sign_in(client)
     refused = client.post("/api/conversations", json={"title": "g"})
     assert refused.status_code == 403 and "CSRF" in refused.json()["detail"]
+
+
+def test_the_panel_links_the_vendored_airgap_theme_before_its_own_styles(client: TestClient) -> None:
+    # `theme-sync check duplex_broker/src/duplex_broker/static/airgap-theme` proves the copy is the pinned
+    # theme; this proves the page links it ahead of its own <style> and the broker serves both files.
+    page = client.get("/").text
+    assert page.index('href="airgap-theme/theme.css"') < page.index("<style>")
+    assert 'src="airgap-theme/theme.js"' in page and "data-theme-toggle" in page
+    for name, kind in (("theme.css", "text/css"), ("theme.js", "text/javascript")):
+        served = client.get(f"/airgap-theme/{name}")
+        assert served.status_code == 200 and served.headers["content-type"].startswith(kind), name
+        assert served.text.startswith("/* airgap-theme 1."), name
+    assert client.get("/airgap-theme/other.css").status_code == 404

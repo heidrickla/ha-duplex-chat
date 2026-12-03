@@ -17,7 +17,7 @@ from fastapi.testclient import TestClient
 
 from duplex_broker.__main__ import PublicOnly
 from duplex_broker.api import Settings, create_app
-from duplex_broker.connector import EVENT, Connector, sign
+from duplex_broker.connector import EVENT, MODERN, PROTOCOLS, SUPPORTED, Connector, sign
 from duplex_broker.ids import reply_id
 from duplex_broker.store import Actor, Store
 
@@ -257,6 +257,203 @@ def test_dynamic_registration_accepts_only_chatgpt_redirects(client: TestClient)
 # MCP and events
 
 
+def post_mcp(
+    client: TestClient, token: str, method: str, params: dict[str, Any], version: str | None = None
+) -> Any:
+    headers = {"authorization": f"Bearer {token}"}
+    if version is not None:
+        headers["mcp-protocol-version"] = version
+    return client.post(
+        "/mcp", json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params}, headers=headers
+    )
+
+
+@pytest.mark.parametrize("asked", ["2026-07-28", "2025-11-25", "2025-03-26", "1900-01-01", None])
+def test_initialize_answers_the_newest_supported_version_for_one_it_does_not_implement(
+    client: TestClient, asked: str | None
+) -> None:
+    token = link(client)["access_token"]
+    init = rpc(client, token, "initialize", {"protocolVersion": asked, "capabilities": {}})["result"]
+    assert init["protocolVersion"] == PROTOCOLS[0]
+
+
+@pytest.mark.parametrize("asked", PROTOCOLS)
+def test_initialize_echoes_a_supported_version(client: TestClient, asked: str) -> None:
+    token = link(client)["access_token"]
+    init = rpc(client, token, "initialize", {"protocolVersion": asked, "capabilities": {}})["result"]
+    assert init["protocolVersion"] == asked
+
+
+META = "io.modelcontextprotocol/"
+
+
+def modern(
+    client: TestClient,
+    token: str,
+    method: str,
+    params: dict[str, Any] | None = None,
+    headers: dict[str, str] | None = None,
+    meta: dict[str, Any] | None = None,
+    request_id: int | None = 1,
+) -> Any:
+    """A 2026-07-28 request: _meta and the three headers as a conforming client sends them."""
+    params = dict(params or {})
+    params["_meta"] = (
+        {f"{META}protocolVersion": MODERN[0], f"{META}clientCapabilities": {}} if meta is None else meta
+    )
+    sent = {"authorization": f"Bearer {token}", "mcp-protocol-version": MODERN[0], "mcp-method": method}
+    if method == "tools/call":
+        sent["mcp-name"] = str(params.get("name"))
+    sent.update(headers or {})
+    body: dict[str, Any] = {"jsonrpc": "2.0", "method": method, "params": params}
+    if request_id is not None:
+        body["id"] = request_id
+    return client.post("/mcp", json=body, headers={k: v for k, v in sent.items() if v})
+
+
+def test_a_modern_client_discovers_and_calls_tools_without_initialize(client: TestClient) -> None:
+    """2026-07-28: server/discover, resultType on every result, cache hints on discover and tools/list."""
+    token = link(client)["access_token"]
+    r = modern(client, token, "server/discover")
+    assert r.status_code == 200
+    found = r.json()["result"]
+    assert found["supportedVersions"] == list(MODERN) and found["resultType"] == "complete"
+    assert found["ttlMs"] > 0 and found["cacheScope"] == "private" and "tools" in found["capabilities"]
+    assert found["_meta"][f"{META}serverInfo"]["name"] == "duplex-broker"
+    assert "events" in found["capabilities"]
+    assert found["capabilities"]["extensions"] == {"io.modelcontextprotocol/events": {}}
+    events = modern(client, token, "events/list").json()["result"]
+    assert events["resultType"] == "complete" and events["events"][0]["name"] == EVENT
+    listed = modern(client, token, "tools/list").json()["result"]
+    assert listed["tools"] and listed["resultType"] == "complete" and listed["cacheScope"] == "private"
+    called = modern(client, token, "tools/call", {"name": "guide", "arguments": {}}).json()["result"]
+    assert called["resultType"] == "complete" and called["isError"] is False
+
+
+def test_a_modern_notification_is_accepted(client: TestClient) -> None:
+    token = link(client)["access_token"]
+    assert modern(client, token, "notifications/cancelled", request_id=None).status_code == 202
+
+
+def test_a_modern_unknown_method_and_ping_are_404(client: TestClient) -> None:
+    token = link(client)["access_token"]
+    for method in ("nope/nothing", "ping"):
+        r = modern(client, token, method)
+        assert r.status_code == 404 and r.json()["error"]["code"] == -32601
+
+
+@pytest.mark.parametrize(
+    ("headers", "params"),
+    [
+        ({"mcp-protocol-version": "2025-06-18"}, {}),
+        ({"mcp-method": "tools/call"}, {}),
+        ({"mcp-method": ""}, {}),
+        ({"mcp-name": "inbox"}, {"name": "guide", "arguments": {}}),
+        ({"mcp-name": ""}, {"name": "guide", "arguments": {}}),
+    ],
+)
+def test_a_modern_request_whose_headers_disagree_with_its_body_is_a_header_mismatch(
+    client: TestClient, headers: dict[str, str], params: dict[str, Any]
+) -> None:
+    token = link(client)["access_token"]
+    method = "tools/call" if params else "tools/list"
+    r = modern(client, token, method, params, headers)
+    assert r.status_code == 400 and r.json()["error"]["code"] == -32020
+
+
+def test_an_encoded_mcp_name_header_is_decoded_before_comparing(client: TestClient) -> None:
+    token = link(client)["access_token"]
+    encoded = "=?base64?" + base64.b64encode(b"guide").decode() + "?="
+    r = modern(client, token, "tools/call", {"name": "guide", "arguments": {}}, {"mcp-name": encoded})
+    assert r.status_code == 200 and r.json()["result"]["isError"] is False
+
+
+def test_a_modern_request_without_client_capabilities_is_invalid_params(client: TestClient) -> None:
+    token = link(client)["access_token"]
+    r = modern(client, token, "tools/list", meta={f"{META}protocolVersion": MODERN[0]})
+    assert r.status_code == 400 and r.json()["error"]["code"] == -32602
+
+
+def test_a_modern_header_without_meta_is_invalid_params(client: TestClient) -> None:
+    token = link(client)["access_token"]
+    r = post_mcp(client, token, "tools/list", {}, MODERN[0])
+    assert r.status_code == 400 and r.json()["error"]["code"] == -32602
+
+
+@pytest.mark.parametrize("where", ["header", "meta"])
+def test_an_unknown_version_is_an_unsupported_protocol_version_error(client: TestClient, where: str) -> None:
+    """-32022 lists every version served, so a client retries with one or falls back to initialize."""
+    token = link(client)["access_token"]
+    if where == "header":
+        r = post_mcp(client, token, "tools/list", {}, "1900-01-01")
+    else:
+        meta = {f"{META}protocolVersion": "1900-01-01", f"{META}clientCapabilities": {}}
+        r = modern(client, token, "tools/list", meta=meta, headers={"mcp-protocol-version": "1900-01-01"})
+    assert r.status_code == 400
+    assert r.json()["error"] == {
+        "code": -32022,
+        "message": "Unsupported protocol version",
+        "data": {"supported": list(SUPPORTED), "requested": "1900-01-01"},
+    }
+
+
+def test_legacy_requests_carry_no_modern_fields(client: TestClient) -> None:
+    """initialize still selects 2025-06-18, whatever header comes with it, and its era stays legacy."""
+    token = link(client)["access_token"]
+    r = post_mcp(client, token, "initialize", {"protocolVersion": MODERN[0], "capabilities": {}}, MODERN[0])
+    assert r.status_code == 200 and r.json()["result"]["protocolVersion"] == PROTOCOLS[0]
+    listed = rpc(client, token, "tools/list")["result"]
+    assert "resultType" not in listed and "ttlMs" not in listed
+    init = rpc(client, token, "initialize", {"protocolVersion": PROTOCOLS[0], "capabilities": {}})["result"]
+    assert "extensions" not in init["capabilities"]
+    assert rpc(client, token, "server/discover")["error"]["code"] == -32601
+
+
+@pytest.mark.parametrize("asked", ["2026-07-28", "1900-01-01", *PROTOCOLS])
+def test_every_negotiated_version_passes_the_header_gate(client: TestClient, asked: str) -> None:
+    token = link(client)["access_token"]
+    agreed = rpc(client, token, "initialize", {"protocolVersion": asked, "capabilities": {}})["result"]
+    r = post_mcp(client, token, "tools/list", {}, agreed["protocolVersion"])
+    assert r.status_code == 200 and r.json()["result"]["tools"]
+
+
+def initialize_from(client: TestClient, token: str, origin: str | None) -> Any:
+    headers = {"authorization": f"Bearer {token}"}
+    if origin is not None:
+        headers["origin"] = origin
+    body = {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}}
+    return client.post("/mcp", json=body, headers=headers)
+
+
+@pytest.mark.parametrize("origin", ["https://evil.example", "null", BASE, "http://192.0.2.10:8791"])
+def test_a_request_from_an_origin_not_allowed_is_refused_403(client: TestClient, origin: str) -> None:
+    """Origins are empty by default, so any Origin header, even the connector's own, is refused, before
+    the bearer token is read; a request with no Origin (a server such as ChatGPT) is served."""
+    token = link(client)["access_token"]
+    assert initialize_from(client, token, None).status_code == 200
+    assert initialize_from(client, token, origin).status_code == 403
+    assert initialize_from(client, "not-a-token", origin).status_code == 403
+
+
+def test_an_allowed_origin_is_served(hooks: Hooks) -> None:
+    store = Store(":memory:")
+    settings = Settings(
+        pairing_code=CODE,
+        connector_url=BASE,
+        connector_origins=frozenset({"https://tool.example"}),
+        connector_send=hooks.send,
+        connector_challenge=hooks.challenge,
+        connector_resolve=lambda host: PUBLIC[host],
+    )
+    try:
+        with TestClient(create_app(store, settings)) as c:
+            token = link(c)["access_token"]
+            assert initialize_from(c, token, "https://tool.example").status_code == 200
+            assert initialize_from(c, token, "https://other.example").status_code == 403
+    finally:
+        store.close()
+
+
 def test_the_server_offers_tools_and_one_event(client: TestClient) -> None:
     token = link(client)["access_token"]
     init = rpc(client, token, "initialize", {"protocolVersion": "2025-06-18", "capabilities": {}})["result"]
@@ -348,10 +545,30 @@ def test_without_a_subscription_a_message_waits_queued_until_chatgpt_subscribes(
     _conversation, message = owner_dm_to_chatgpt(client, "early")
     time.sleep(0.3)
     assert hooks.events == []
-    assert call(client, token, "inbox")["queued_behind"] == 1
+    assert call(client, token, "receipt", message_id=message)["deliveries"][0]["state"] == "queued"
     subscribe(client, token)
     until(lambda: hooks.events)
     assert json.loads(hooks.events[0][1])["data"]["message_id"].replace("-", "") == message
+
+
+@pytest.mark.parametrize("pull", ["inbox", "read_message"])
+def test_a_message_chatgpt_asks_for_without_a_subscription_is_handed_over_and_can_be_answered(
+    client: TestClient, hooks: Hooks, pull: str
+) -> None:
+    """Cody opening his inbox or a message himself is the handover: acknowledge and reply then work, as
+    they do after a webhook (2026-11-28: acknowledge refused a manually read ping as not handed over)."""
+    token = link(client)["access_token"]
+    conversation, message = owner_dm_to_chatgpt(client, "manual")
+    if pull == "inbox":
+        box = call(client, token, "inbox")
+        assert box["queued_behind"] == 0 and box["unread"][0]["your_delivery_state"] == "accepted"
+    read = call(client, token, "read_message", message_id=message)
+    assert read["text"] == "manual" and read["your_delivery_state"] == "accepted"
+    assert call(client, token, "acknowledge", message_id=message)["your_delivery_state"] == "consumed"
+    call(client, token, "reply", conversation_id=conversation, text="pong", parent_id=message)
+    states = {d["to"]: d["state"] for d in call(client, token, "receipt", message_id=message)["deliveries"]}
+    assert states == {"ChatGPT": "responded"}
+    assert hooks.events == []
 
 
 def test_an_event_chatgpt_never_takes_fails_the_delivery_with_a_reason(
@@ -467,6 +684,27 @@ def test_chatgpt_addresses_a_group_session_by_its_title_or_displayed_id(client: 
         {"name": "reply", "arguments": {"conversation_id": group.id, "text": "x", "recipients": ["Nobody"]}},
     )["result"]
     assert refused["isError"] and "its sessions: SSLReverseProxy" in refused["content"][0]["text"]
+
+
+def test_a_retired_member_s_title_does_not_make_a_live_name_ambiguous(client: TestClient) -> None:
+    token = link(client)["access_token"]
+    store, _connector, _claude, group = group_with_chatgpt(client)
+    gone, _ = store.register_binding(
+        "codex", "thread-9", "sslreverseproxy", "ws", "pipe", {}, current_token=None
+    )
+    store.add_member(Actor.user("owner"), group.id, gone.id)
+    store.retire_binding(Actor.user("owner"), gone.id)
+    sent = call(
+        client, token, "reply", conversation_id=reply_id(group.id), text="hi", recipients=["SSLReverseProxy"]
+    )
+    assert [d["title"] for d in sent["delivered_to"]] == ["SSLReverseProxy"]
+    refused = rpc(
+        client,
+        token,
+        "tools/call",
+        {"name": "reply", "arguments": {"conversation_id": group.id, "text": "x", "recipients": [gone.id]}},
+    )["result"]
+    assert refused["isError"] and "is not a session in this conversation" in refused["content"][0]["text"]
 
 
 def test_chatgpt_sees_sessions_without_their_workspace_and_reads_the_guide(client: TestClient) -> None:

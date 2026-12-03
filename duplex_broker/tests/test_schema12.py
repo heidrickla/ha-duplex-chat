@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import uuid
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -67,9 +68,10 @@ def test_a_schema_11_database_upgrades_in_place(tmp_path: Path, monkeypatch: pyt
 
     check = sqlite3.connect(path)
     assert check.execute("SELECT version FROM schema_version").fetchone()[0] == store_module.SCHEMA_VERSION
-    assert store_module.SCHEMA_VERSION == 14
+    assert store_module.SCHEMA_VERSION == 22
     assert check.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
     assert check.execute("PRAGMA foreign_key_check").fetchall() == []
+    # nosemgrep: formatted-sql-query -- table names are fixed literals
     counts = {t: check.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0] for t in TABLES}
     assert counts == {
         "tasks": 1,
@@ -159,10 +161,10 @@ def test_a_copied_schema_12_database_adopts_owner_and_renames_model(tmp_path: Pa
     assert store.owner == "legacy-owner"
     assert store.get_binding("model-1").provider == "model"
     assert {c.id for c in store.conversations_for(Actor.user("legacy-owner"))} == {"broker-dm", "model-dm"}
-    with sqlite3.connect(source) as check:
+    with closing(sqlite3.connect(source)) as check, check:
         assert check.execute("SELECT text FROM messages WHERE id = 'message-1'").fetchone()[0] == "kept"
         assert check.execute("SELECT state FROM deliveries WHERE id = 'delivery-1'").fetchone()[0] == "queued"
-    with sqlite3.connect(source) as check:
+    with closing(sqlite3.connect(source)) as check, check:
         assert check.execute("SELECT value FROM meta WHERE key = 'owner_id'").fetchone()[0] == "legacy-owner"
         provider = check.execute("SELECT provider FROM session_bindings WHERE id = 'model-1'").fetchone()[0]
         assert provider == "model"
@@ -176,7 +178,7 @@ def test_a_copied_schema_12_database_adopts_owner_and_renames_model(tmp_path: Pa
 
 def test_a_database_that_never_sent_a_notice_adopts_the_owner_of_its_groups(tmp_path: Path) -> None:
     source = schema_12_database(tmp_path)
-    with sqlite3.connect(source) as raw:
+    with closing(sqlite3.connect(source)) as raw, raw:
         # No notices conversation, and the service owns more direct conversations than the owner.
         raw.execute("DELETE FROM conversation_members WHERE conversation_id = 'broker-dm'")
         raw.execute("DELETE FROM conversations WHERE id = 'broker-dm'")
@@ -194,7 +196,7 @@ def test_a_database_that_never_sent_a_notice_adopts_the_owner_of_its_groups(tmp_
 
 def test_a_database_with_no_notice_and_no_group_adopts_whoever_owns_the_most(tmp_path: Path) -> None:
     source = schema_12_database(tmp_path)
-    with sqlite3.connect(source) as raw:
+    with closing(sqlite3.connect(source)) as raw, raw:
         raw.execute("DELETE FROM conversation_members WHERE conversation_id = 'broker-dm'")
         raw.execute("DELETE FROM conversations WHERE id = 'broker-dm'")
         raw.execute(

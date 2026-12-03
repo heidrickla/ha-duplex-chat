@@ -1,113 +1,113 @@
-//! `~/.duplex-chat/opencode.json`: the OpenCode sessions the adapter holds, one per model.
+//! Proxy endpoints, one per configured model or one-shot command.
 
+use crate::identity::title_problem;
 use serde::Deserialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-/// One managed session: its title in OpenCode and the broker, its folder and its model.
 #[derive(Clone, Debug, PartialEq)]
-pub struct SessionSpec {
-    pub title: String,
-    pub cwd: String,
-    pub provider_id: String,
-    pub model_id: String,
+pub enum Backend {
+    OpenCode {
+        executable: PathBuf,
+        model: String,
+    },
+    Command {
+        executable: PathBuf,
+        args: Vec<String>,
+    },
 }
 
-impl SessionSpec {
-    /// `providerID/modelID`, as the config names it.
-    pub fn model(&self) -> String {
-        format!("{}/{}", self.provider_id, self.model_id)
-    }
+#[derive(Clone, Debug, PartialEq)]
+pub struct Endpoint {
+    pub title: String,
+    pub cwd: PathBuf,
+    pub backend: Backend,
 }
 
 #[derive(Deserialize)]
 struct Raw {
-    sessions: Vec<RawSession>,
+    sessions: Vec<RawEndpoint>,
 }
 
 #[derive(Deserialize)]
-struct RawSession {
+struct RawEndpoint {
     title: String,
-    cwd: String,
-    model: String,
+    cwd: PathBuf,
+    model: Option<String>,
+    executable: Option<PathBuf>,
+    command: Option<RawCommand>,
 }
 
-/// The sessions in `path`: `{"sessions": [{"title", "cwd", "model": "<provider>/<model>"}]}`.
-/// An error names the problem and the entry, never anything else from the file.
-pub fn load(path: &Path) -> Result<Vec<SessionSpec>, String> {
-    let text = std::fs::read_to_string(path)
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawCommand {
+    executable: PathBuf,
+    #[serde(default)]
+    args: Vec<String>,
+}
+
+pub fn load(path: &Path) -> Result<Vec<Endpoint>, String> {
+    let file = std::fs::read_to_string(path)
         .map_err(|e| format!("cannot read {}: {}", path.display(), e.kind()))?;
-    let raw: Raw = serde_json::from_str(&text).map_err(|e| {
+    let raw: Raw = serde_json::from_str(&file).map_err(|e| {
         format!(
-            "{} is not {{\"sessions\": [{{\"title\", \"cwd\", \"model\"}}]}}: {e}",
-            path.display()
+            "invalid endpoint configuration in {} at line {}",
+            path.display(),
+            e.line()
         )
     })?;
-    let mut specs: Vec<SessionSpec> = Vec::new();
-    for (n, entry) in raw.sessions.into_iter().enumerate() {
-        let title = entry.title.trim().to_owned();
-        if title.is_empty() || title.chars().count() > 200 {
-            return Err(format!(
-                "session {} needs a title of 1 to 200 characters",
-                n + 1
-            ));
-        }
-        if specs.iter().any(|s| s.title == title) {
-            return Err(format!("the title {title:?} is used twice"));
-        }
-        let Some((provider_id, model_id)) = entry
-            .model
-            .split_once('/')
-            .filter(|(p, m)| !p.is_empty() && !m.is_empty())
-        else {
-            return Err(format!("{title:?}: model must be <provider>/<model>"));
-        };
-        if entry.cwd.trim().is_empty() {
-            return Err(format!("{title:?}: cwd is empty"));
-        }
-        specs.push(SessionSpec {
-            title,
-            cwd: entry.cwd,
-            provider_id: provider_id.to_owned(),
-            model_id: model_id.to_owned(),
-        });
+    if raw.sessions.is_empty() {
+        return Err(format!("{} names no proxy endpoint", path.display()));
     }
-    if specs.is_empty() {
-        return Err(format!("{} names no session", path.display()));
-    }
-    Ok(specs)
+
+    let mut titles = BTreeSet::new();
+    raw.sessions
+        .into_iter()
+        .map(|entry| {
+            let title = entry.title;
+            if let Some(problem) = title_problem(&title) {
+                return Err(format!("invalid proxy title: {problem}"));
+            }
+            if !titles.insert(title.clone()) {
+                return Err(format!("the title {title:?} is used twice"));
+            }
+            if entry.cwd.to_string_lossy().trim().is_empty() {
+                return Err(format!("{title:?}: cwd is empty"));
+            }
+            let backend = match (entry.model, entry.executable, entry.command) {
+                (Some(model), executable, None)
+                    if executable.as_ref().is_none_or(|path| path.is_absolute())
+                        && model.split_once('/').is_some_and(|(p, m)| !p.is_empty() && !m.is_empty()) =>
+                {
+                    Backend::OpenCode {
+                        executable: executable.unwrap_or_else(|| PathBuf::from("opencode")),
+                        model,
+                    }
+                }
+                (None, None, Some(command)) if command.executable.is_absolute() => Backend::Command {
+                    executable: command.executable,
+                    args: command.args,
+                },
+                _ => return Err(format!("{title:?}: specify a model as <provider>/<model> or a command, using an absolute path for an explicit executable")),
+            };
+            Ok(Endpoint {
+                title,
+                cwd: entry.cwd,
+                backend,
+            })
+        })
+        .collect()
 }
 
-/// Title to OpenCode session id, kept so a restarted adapter holds the same sessions.
-pub struct SessionMap {
-    path: PathBuf,
-}
-
-impl SessionMap {
-    pub fn new(path: PathBuf) -> Self {
-        Self { path }
-    }
-
-    pub fn get(&self, title: &str) -> Option<String> {
-        self.read().remove(title)
-    }
-
-    pub fn set(&self, title: &str, session_id: &str) -> std::io::Result<()> {
-        let mut map = self.read();
-        map.insert(title.to_owned(), session_id.to_owned());
-        if let Some(dir) = self.path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        let text = serde_json::to_string_pretty(&map).map_err(std::io::Error::other)?;
-        std::fs::write(&self.path, text)
-    }
-
-    fn read(&self) -> BTreeMap<String, String> {
-        std::fs::read_to_string(&self.path)
-            .ok()
-            .and_then(|t| serde_json::from_str(&t).ok())
-            .unwrap_or_default()
-    }
+/// Earlier duplex versions used the OpenCode session ID as the binding ID's native key.
+/// Keep those bindings at cutover without starting, reading or extending the old sessions.
+pub fn previous_bindings(path: &Path) -> Result<BTreeMap<String, String>, String> {
+    let contents = match std::fs::read_to_string(path) {
+        Ok(contents) => contents,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(error) => return Err(format!("cannot read the old binding map: {}", error.kind())),
+    };
+    serde_json::from_str(&contents).map_err(|_| "invalid old OpenCode binding map".into())
 }
 
 #[cfg(test)]
@@ -121,33 +121,27 @@ mod tests {
         let path = dir.join("opencode.json");
         std::fs::write(
             &path,
-            r#"{"sessions": [
-                {"title": "DeepSeek", "cwd": "C:\\w", "model": "opencode/deepseek-v4.1-flash-free"},
-                {"title": "GLM", "cwd": "C:\\w", "model": "opencode/glm-5.3-flash-free"}
-            ]}"#,
+            r#"{"sessions":[{"title":"Proxy","cwd":"work","model":"provider/model"}]}"#,
         )
         .unwrap();
-        let specs = load(&path).unwrap();
-        assert_eq!(specs.len(), 2);
+        let endpoints = load(&path).unwrap();
         assert_eq!(
-            (specs[0].provider_id.as_str(), specs[0].model_id.as_str()),
-            ("opencode", "deepseek-v4.1-flash-free")
+            endpoints[0].backend,
+            Backend::OpenCode {
+                executable: "opencode".into(),
+                model: "provider/model".into(),
+            }
         );
-        assert_eq!(specs[1].model(), "opencode/glm-5.3-flash-free");
-        for bad in [
-            r#"{"sessions": [{"title": "A", "cwd": "w", "model": "no-slash"}]}"#,
-            r#"{"sessions": [{"title": "A", "cwd": "w", "model": "p/m"}, {"title": "A", "cwd": "w", "model": "p/m"}]}"#,
-            r#"{"sessions": []}"#,
-            r#"{"threads": []}"#,
+        for invalid in [
+            r#"{"sessions":[{"title":"Proxy ","cwd":"work","model":"provider/model"}]}"#,
+            r#"{"sessions":[{"title":"Proxy","cwd":"work","model":"no-provider"}]}"#,
+            r#"{"sessions":[{"title":"Proxy","cwd":"work","command":{"executable":"relative"}}]}"#,
+            r#"{"sessions":[]}"#,
         ] {
-            std::fs::write(&path, bad).unwrap();
-            assert!(load(&path).is_err(), "{bad}");
+            std::fs::write(&path, invalid).unwrap();
+            assert!(load(&path).is_err());
         }
-        let map = SessionMap::new(dir.join("sessions.json"));
-        assert_eq!(map.get("DeepSeek"), None);
-        map.set("DeepSeek", "ses_1").unwrap();
-        map.set("GLM", "ses_2").unwrap();
-        assert_eq!(map.get("DeepSeek").as_deref(), Some("ses_1"));
-        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_dir(dir);
     }
 }

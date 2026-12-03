@@ -1,6 +1,6 @@
 //! What a session does with the broker: read its messages, send, look back, and work tasks.
 
-use super::{Adapter, AdapterError, Pending, now};
+use super::{Adapter, AdapterError, DRAIN_LIMIT, Pending, now};
 use crate::log;
 use crate::paging::paged_entry;
 use crate::policy::{
@@ -8,7 +8,7 @@ use crate::policy::{
 };
 use duplex_proto::BrokerError;
 use duplex_proto::client::quote;
-use duplex_proto::contract::DeliveryState;
+use duplex_proto::contract::{Claim, DeliveryState};
 use serde_json::{Map, Value, json};
 
 /// Does this list of entries go out whole.
@@ -116,12 +116,60 @@ impl Adapter {
     /// its first page, the rest of its text readable by offset. A delivery is reported read
     /// only after its entry has been composed and measured with everything handed over with
     /// it, so what the caller then sends is what was measured.
+    ///
+    /// A Codex session is woken by one notice, so its read drains the queue the broker holds
+    /// behind the delivery it was woken for. The read leaves the line where it is: a line still
+    /// in the thread's queue stays there, and its turn ends it.
     pub fn receive(
         &self,
         fits: Option<Fits<'_>>,
         annotate: Option<&dyn Fn(&mut Value)>,
     ) -> Result<Vec<Value>, AdapterError> {
-        let items: Vec<Pending> = {
+        let out = self.read_pending(fits, annotate)?;
+        self.after_read(!out.is_empty());
+        Ok(out)
+    }
+
+    /// The GUI has no background claim loop. Take at most one queued delivery only while
+    /// its conversation is actively calling bridge_receive.
+    pub fn receive_on_demand(
+        &self,
+        fits: Option<Fits<'_>>,
+        annotate: Option<&dyn Fn(&mut Value)>,
+    ) -> Result<Vec<Value>, AdapterError> {
+        if !self.identity.on_demand() {
+            return self.receive(fits, annotate);
+        }
+        if self.st().pending.is_empty() {
+            match self.claim()? {
+                Claim::Nothing => {}
+                Claim::Rewake(_) => {
+                    return Err(AdapterError::Invalid(
+                        "an on-demand binding cannot re-wake".into(),
+                    ));
+                }
+                Claim::Delivery(claimed) => {
+                    let claimed = *claimed;
+                    if !self.refused(&claimed)? {
+                        self.st().pending.push(Pending {
+                            delivery_id: claimed.delivery_id,
+                            message: claimed.message,
+                            conversation: claimed.conversation,
+                            accepted: false,
+                        });
+                    }
+                }
+            }
+        }
+        self.receive(fits, annotate)
+    }
+
+    fn read_pending(
+        &self,
+        fits: Option<Fits<'_>>,
+        annotate: Option<&dyn Fn(&mut Value)>,
+    ) -> Result<Vec<Value>, AdapterError> {
+        let mut items: Vec<Pending> = {
             let _hand = self
                 .handover
                 .lock()
@@ -141,6 +189,111 @@ impl Adapter {
             self.st().entries_held.remove(0);
             out.push(held);
         }
+        let mut drained = 0;
+        loop {
+            if !self.read_batch(&items, &mut out, fits, annotate)? {
+                return Ok(out);
+            }
+            // The broker hands out the next delivery once the one before it is read.
+            if !self.identity.one_notice() || drained >= DRAIN_LIMIT {
+                return Ok(out);
+            }
+            let Some(next) = self.claim_queued() else {
+                return Ok(out);
+            };
+            drained += 1;
+            items = vec![next];
+        }
+    }
+
+    /// The next delivery the broker has queued for this session, claimed to be read at once.
+    fn claim_queued(&self) -> Option<Pending> {
+        loop {
+            match self.claim() {
+                Ok(Claim::Delivery(claimed)) => {
+                    let claimed = *claimed;
+                    match self.refused(&claimed) {
+                        Ok(true) => continue,
+                        Ok(false) => {}
+                        Err(err) => {
+                            log::warn(format!("drain stopped: {err}"));
+                            return None;
+                        }
+                    }
+                    return Some(Pending {
+                        delivery_id: claimed.delivery_id,
+                        message: claimed.message,
+                        conversation: claimed.conversation,
+                        accepted: false,
+                    });
+                }
+                Ok(Claim::Rewake(due)) => {
+                    if let Err(err) = self.rewake(&due) {
+                        log::warn(format!("drain stopped: {err}"));
+                        return None;
+                    }
+                }
+                Ok(Claim::Nothing) => return None,
+                Err(err) => {
+                    log::warn(format!("drain stopped: {err}"));
+                    return None;
+                }
+            }
+        }
+    }
+
+    /// The session has read, which gives it a fresh allowance of lines. Deliveries still unread
+    /// (put back because they overflowed the reply) are marked queued and get a line when none
+    /// is in the thread's queue.
+    fn after_read(&self, read: bool) {
+        if !self.identity.one_notice() {
+            return;
+        }
+        let _hand = self
+            .handover
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let waiting: Vec<(String, bool)> = {
+            let mut st = self.st();
+            if read {
+                st.lines_sent = 0;
+            }
+            st.pending
+                .iter()
+                .map(|p| (p.delivery_id.clone(), p.accepted))
+                .collect()
+        };
+        if waiting.is_empty() {
+            return;
+        }
+        for (id, accepted) in &waiting {
+            if *accepted {
+                continue;
+            }
+            match self.state(id, DeliveryState::Accepted, Some("queued")) {
+                Ok(()) => {
+                    if let Some(p) = self.st().pending.iter_mut().find(|p| &p.delivery_id == id) {
+                        p.accepted = true;
+                    }
+                }
+                Err(err) => log::warn(format!("{id} not marked queued: {err}")),
+            }
+        }
+        if let Err(failure) = self.ensure_line(None, false) {
+            log::warn(format!("the notice was not sent: {}", failure.reason));
+        }
+    }
+
+    /// Reads `items` in order into `out`. True when all were read; false when one waits for the
+    /// next call. An error comes back only when nothing was read.
+    fn read_batch(
+        &self,
+        items: &[Pending],
+        out: &mut Vec<Value>,
+        fits: Option<Fits<'_>>,
+        annotate: Option<&dyn Fn(&mut Value)>,
+    ) -> Result<bool, AdapterError> {
+        let whole = |shown: &[Value]| fits.is_none_or(|f| f(shown));
         for (index, original) in items.iter().enumerate() {
             let mut item = original.clone();
             let step = (|| -> Result<Option<Value>, AdapterError> {
@@ -187,7 +340,7 @@ impl Adapter {
                 }
                 Ok(None) => {
                     self.keep(&items[index..]);
-                    return Ok(out);
+                    return Ok(false);
                 }
                 Err(err) => {
                     // The broker did not confirm the read: the delivery is still ours to hand
@@ -201,11 +354,11 @@ impl Adapter {
                         return Err(err);
                     }
                     self.st().last_error = format!("read not confirmed: {err}");
-                    return Ok(out);
+                    return Ok(false);
                 }
             }
         }
-        Ok(out)
+        Ok(true)
     }
 
     /// Who has read this session's messages since the last call, each reported once. Never a
@@ -325,8 +478,8 @@ impl Adapter {
         })
     }
 
-    /// Posts into a conversation. `to` names sessions to address (consult or collaborate
-    /// only); without it the message is a reply to the group. `mode` is how the recipients
+    /// Posts into a conversation. `to` names sessions to address (outside a consult or
+    /// collaboration this starts one); without it the message is a reply to the group. `mode` is how the recipients
     /// take it: auto, queue, steer or restart.
     pub fn send(
         &self,
@@ -383,7 +536,40 @@ impl Adapter {
         if result.get("recipients_seen").is_some() {
             sent["delivered_to"] = json!(recipients_seen(&result, now()));
         }
+        if let Some(reaches) = result.get("reaches").filter(|r| r.is_string()) {
+            sent["reaches"] = reaches.clone();
+        }
         Ok(sent)
+    }
+
+    /// The senders of status notices to this session with their counts, or one sender's notices
+    /// after `after` (by default after what the session has read), which the broker marks read.
+    /// Notices never wake the session: this is the only way they reach it.
+    pub fn notices(
+        &self,
+        sender: Option<&str>,
+        after: Option<u64>,
+        limit: u64,
+    ) -> Result<Value, AdapterError> {
+        let Some(sender) = sender else {
+            return Ok(self.get("/api/adapter/notices")?);
+        };
+        // The broker's service name rule: `[a-z0-9][a-z0-9-]{0,39}`.
+        let named = (1..=40).contains(&sender.len())
+            && sender.starts_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit())
+            && sender
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
+        if !named {
+            return Err(AdapterError::Invalid(format!(
+                "{sender:?} is not a sender's name: call bridge_notices without a sender to list them"
+            )));
+        }
+        let mut path = format!("/api/adapter/notices/{sender}?limit={limit}");
+        if let Some(after) = after {
+            path.push_str(&format!("&after={after}"));
+        }
+        Ok(self.get(&path)?)
     }
 
     /// One message by id with each recipient's delivery: the receipt check.

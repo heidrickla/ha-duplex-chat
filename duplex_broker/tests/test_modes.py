@@ -48,6 +48,7 @@ def post(store: Store, binding: Binding, text: str = "hi", mode: str = "auto") -
 def counts(store: Store) -> tuple[int, int, int]:
     with store._read() as db:
         return tuple(
+            # nosemgrep: formatted-sql-query -- table names are fixed literals
             db.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
             for table in ("messages", "deliveries", "events")
         )

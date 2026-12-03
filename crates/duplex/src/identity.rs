@@ -2,9 +2,9 @@
 //! (woken with `codex queue`).
 
 use crate::config::{profile_dir, roaming_app_data};
-use crate::log;
-use crate::watch::Source;
+use crate::runtime::{Exit, WakeOutcome};
 use crate::watch::sources::{ClaudeSource, CodexSource};
+use crate::watch::{Event, Source, Turn};
 use jiff::tz::TimeZone;
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -14,12 +14,57 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-const WINDOWS_PIPE_PREFIX: &str = r"\\.\pipe\";
-/// What `codex queue --resume` prints, exiting 0, when the line was queued but the resume
-/// failed; the active writer is another app-server holding the thread.
-const RESUME_WARNING: &str = "Warning: message was queued, but could not resume thread";
-const ACTIVE_WRITER: &str = "already has an active writer";
+pub(crate) const WINDOWS_PIPE_PREFIX: &str = r"\\.\pipe\";
 pub const UNKNOWN: &str = "unknown";
+/// The longest session title the broker takes, in code points (registration and retitle).
+pub const TITLE_MAX: usize = 200;
+
+/// A title in the one normal form the broker takes (adapter contract, Session titles), or None
+/// when nothing is left: each control character (Unicode Cc) becomes a space, whitespace is
+/// trimmed from both ends, and the rest is cut to `TITLE_MAX` and trimmed again. Outside Cc,
+/// `char::is_whitespace` and the broker's `str.isspace` are the same set, so the broker finds
+/// no edge to object to. Every title the adapter sends goes through this.
+pub fn title_form(raw: &str) -> Option<String> {
+    let spaced: String = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let cut: String = spaced.trim().chars().take(TITLE_MAX).collect();
+    let title = cut.trim_end();
+    (!title.is_empty()).then(|| title.to_owned())
+}
+
+/// A name with its case removed, the one way duplex and the broker compare names without case:
+/// Unicode full case folding, as the broker's `str.casefold` does it ("Straße" and "STRASSE"
+/// fold alike), from the table tools/casefold_table.py writes from that Python. broker_it.rs
+/// checks it against the broker's Python for every code point.
+pub fn fold_case(name: &str) -> String {
+    let mut folded = String::with_capacity(name.len());
+    for c in name.chars() {
+        match crate::casefold::FOLDS.binary_search_by_key(&c, |&(from, _)| from) {
+            Ok(i) => folded.push_str(crate::casefold::FOLDS[i].1),
+            Err(_) => folded.push(c),
+        }
+    }
+    folded
+}
+
+/// Why the broker would refuse `title`, or None: the broker's `ids.title_problem`, word for
+/// word. A title the adapter does not make (an `opencode.json` entry) is checked with this, and
+/// refused, never rewritten. `title_form` gives a title this finds no problem with.
+pub fn title_problem(title: &str) -> Option<&'static str> {
+    if title.is_empty() {
+        Some("a session title cannot be empty")
+    } else if title.chars().count() > TITLE_MAX {
+        Some("a session title is at most 200 characters")
+    } else if title.chars().any(char::is_control) {
+        Some("a session title cannot hold a control character")
+    } else if title.starts_with(char::is_whitespace) || title.ends_with(char::is_whitespace) {
+        Some("a session title cannot begin or end with whitespace")
+    } else {
+        None
+    }
+}
 
 /// The only variables a process this adapter starts is given: where it finds its own login
 /// and tools, never a credential held by the session that runs the adapter.
@@ -55,7 +100,7 @@ pub fn child_env(source: impl Iterator<Item = (String, String)>) -> Vec<(String,
 }
 
 /// A command with a cleared environment holding only `CHILD_ENV` names from the current one.
-fn command(program: &[String]) -> Command {
+pub(crate) fn command(program: &[String]) -> Command {
     let mut command = Command::new(&program[0]);
     command.args(&program[1..]);
     command.env_clear();
@@ -70,19 +115,19 @@ fn command(program: &[String]) -> Command {
 }
 
 /// Runs a command to its end or `limit`, returning its status and the end of its stderr.
-fn run_for(
+pub(crate) fn run_for(
     mut command: Command,
     limit: Duration,
-) -> io::Result<(std::process::ExitStatus, String, String)> {
+) -> io::Result<(std::process::ExitStatus, Vec<u8>, Vec<u8>)> {
     let mut child = command
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
     let drain = |mut pipe: Box<dyn Read + Send>| {
         std::thread::spawn(move || {
-            let mut text = String::new();
-            let _ = pipe.read_to_string(&mut text);
-            text
+            let mut bytes = Vec::new();
+            let _ = pipe.read_to_end(&mut bytes);
+            bytes
         })
     };
     let out = drain(Box::new(child.stdout.take().expect("piped")));
@@ -104,12 +149,6 @@ fn run_for(
         }
         std::thread::sleep(Duration::from_millis(20));
     }
-}
-
-/// The last `n` characters of `text`.
-fn tail(text: &str, n: usize) -> String {
-    let skip = text.chars().count().saturating_sub(n);
-    text.chars().skip(skip).collect()
 }
 
 /// Writes one message into a Claude Code session's inbox: an auth line, then the message.
@@ -150,21 +189,21 @@ impl SessionIdentity {
     /// The session id and inbox are required. `CLAUDE_PID` is optional: Claude Code gives it
     /// to Bash but not to MCP servers.
     pub fn from_env(env: &HashMap<String, String>) -> Option<Self> {
-        let get = |name: &str| env.get(name).cloned().unwrap_or_default();
-        let (session, inbox, token) = (
-            get("CLAUDE_CODE_SESSION_ID"),
-            get("CLAUDE_CODE_MESSAGING_SOCKET"),
-            get("CLAUDE_CODE_MESSAGING_TOKEN"),
-        );
-        if session.is_empty() || inbox.is_empty() || token.is_empty() {
+        if !missing_inbox_vars(env).is_empty() {
             return None;
         }
+        let get = |name: &str| env.get(name).cloned().unwrap_or_default();
         Some(Self {
-            session_id: session,
+            session_id: get(SESSION_VARS[0]),
             pid: get("CLAUDE_PID"),
-            inbox,
-            inbox_token: token,
+            inbox: get(SESSION_VARS[1]),
+            inbox_token: get(SESSION_VARS[2]),
         })
+    }
+
+    /// The inbox's path and token.
+    pub(crate) fn inbox(&self) -> (&str, &str) {
+        (&self.inbox, &self.inbox_token)
     }
 
     /// This session's record in `~/.claude/sessions`: `<pid>.json` when the pid is known, else
@@ -218,6 +257,7 @@ pub fn codex_version(argv: &[String]) -> String {
     let Ok((status, out, _)) = run_for(command(&program), Duration::from_secs(10)) else {
         return UNKNOWN.to_owned();
     };
+    let out = String::from_utf8_lossy(&out);
     let found = out.split_whitespace().find(|word| {
         word.chars().next().is_some_and(|c| c.is_ascii_digit()) && word.matches('.').count() >= 2
     });
@@ -266,9 +306,9 @@ impl CodexTask {
         }
     }
 
-    /// Every failure is an `io::Error`, as for the Claude inbox: a hung `codex queue` is a
-    /// failed wake, not an error that ends the adapter's run loop.
-    fn wake(&self, text: &str) -> io::Result<()> {
+    /// The raw outcome: how `codex queue` exited and what it printed, or why it could not run
+    /// to its end. The runtime contract judges it.
+    fn wake(&self, text: &str) -> WakeOutcome {
         let mut program = self.codex_argv.clone();
         program.extend(
             [
@@ -281,29 +321,11 @@ impl CodexTask {
             ]
             .map(str::to_owned),
         );
-        let (status, _, stderr) = run_for(command(&program), Duration::from_secs(60))
-            .map_err(|e| io::Error::new(e.kind(), format!("codex queue {e}")))?;
-        if !status.success() {
-            let code = status
-                .code()
-                .map_or_else(|| "without a code".to_owned(), |c| c.to_string());
-            return Err(io::Error::other(format!(
-                "codex queue exited {code}: {}",
-                tail(&stderr, 200)
-            )));
-        }
-        // Exit 0 with the warning: the line is queued and only the resume failed.
-        if stderr.contains(RESUME_WARNING) {
-            let detail = tail(stderr.trim(), 300);
-            if stderr.contains(ACTIVE_WRITER) {
-                log::info(format!(
-                    "queued; another app-server holds the thread: {detail}"
-                ));
-            } else {
-                log::warn(format!("queued, but the thread was not resumed: {detail}"));
-            }
-        }
-        Ok(())
+        let (status, _, stderr) = run_for(command(&program), Duration::from_secs(60))?;
+        Ok(Exit {
+            code: status.code(),
+            stderr: String::from_utf8_lossy(&stderr).into_owned(),
+        })
     }
 }
 
@@ -312,6 +334,27 @@ impl CodexTask {
 pub enum Participant {
     Claude(SessionIdentity),
     Codex(CodexTask),
+    Gui(GuiConversation),
+}
+
+/// An App conversation named by a guarded PreToolUse invocation. A GUI MCP process may
+/// serve several of these; it has no route to prompt an idle conversation.
+#[derive(Clone)]
+pub struct GuiConversation {
+    pub id: String,
+    pub workspace: String,
+}
+
+struct GuiSource;
+
+impl Source for GuiSource {
+    fn sample(&mut self) -> (Turn, Vec<Event>) {
+        (Turn::UNKNOWN, Vec::new())
+    }
+
+    fn peek_turn(&mut self) -> Turn {
+        Turn::UNKNOWN
+    }
 }
 
 impl Participant {
@@ -319,6 +362,7 @@ impl Participant {
         match self {
             Self::Claude(_) => "claude",
             Self::Codex(_) => "codex",
+            Self::Gui(_) => "antigravity",
         }
     }
 
@@ -326,6 +370,7 @@ impl Participant {
         match self {
             Self::Claude(_) => "claude-inbox",
             Self::Codex(_) => "codex-queue",
+            Self::Gui(_) => "antigravity-gui-mcp",
         }
     }
 
@@ -338,55 +383,84 @@ impl Participant {
         match self {
             Self::Claude(_) => &["auto", "queue", "steer"],
             Self::Codex(_) => &["auto", "queue"],
+            Self::Gui(_) => &["auto"],
         }
     }
 
-    /// Whether a successful wake proves the line was taken. The Claude inbox answers nothing
-    /// (a refused token is closed unanswered, an accepted message gets no reply), so a wake
-    /// proves nothing and the delivery stays dispatching, under the broker's ladder, until
-    /// read. `codex queue` exits 0 only once the line is in the queue.
-    pub fn wake_confirms(&self) -> bool {
+    /// What a successful wake proves of the line, as the reason the delivery is reported
+    /// accepted with, or None where it proves nothing. The Claude inbox answers nothing (a
+    /// refused token is closed unanswered, an accepted message gets no reply), so the delivery
+    /// stays dispatching, under the broker's ladder, until read. `codex queue` exits 0 once the
+    /// line is in the thread's queue, which is "queued"; a turn takes it later.
+    pub fn wake_confirms(&self) -> Option<&'static str> {
+        matches!(self, Self::Codex(_)).then_some("queued")
+    }
+
+    /// Whether the session is woken by one notice at a time and not a line per message: a Codex
+    /// thread queues every line it is sent, and each one costs a turn.
+    pub fn one_notice(&self) -> bool {
         matches!(self, Self::Codex(_))
+    }
+
+    pub fn on_demand(&self) -> bool {
+        matches!(self, Self::Gui(_))
     }
 
     pub fn native_id(&self) -> &str {
         match self {
             Self::Claude(s) => &s.session_id,
             Self::Codex(t) => &t.thread_id,
+            Self::Gui(g) => &g.id,
         }
     }
 
-    pub fn title(&self, home: &Path) -> String {
+    /// The name the session's runtime gives it now, in `title_form`, or None when it gives
+    /// none: the Claude session record's `name`. The record is the one `registry` finds, whose
+    /// `sessionId` is this session's, so a reused pid or a stray file never names it. A Codex
+    /// task names itself once, in `bridge_register`: it has no source for a rename yet, and one
+    /// plugs in here.
+    pub fn current_title(&self, home: &Path) -> Option<String> {
         match self {
+            Self::Claude(s) => title_form(s.registry(home).get("name").and_then(Value::as_str)?),
+            Self::Codex(_) => None,
+            Self::Gui(_) => None,
+        }
+    }
+
+    /// The title the session registers with: its runtime's name for it (`current_title`), else
+    /// `fallback_title`.
+    pub fn title(&self, home: &Path) -> String {
+        self.current_title(home)
+            .unwrap_or_else(|| self.fallback_title(home))
+    }
+
+    /// The title that needs no runtime name, in `title_form`: the Claude session's folder and
+    /// the start of its id, or the title the Codex task gave; the provider's name when neither
+    /// leaves anything. A Claude session registers with it when the broker refuses its
+    /// runtime's name.
+    pub fn fallback_title(&self, home: &Path) -> String {
+        let given = match self {
             Self::Claude(s) => {
-                let name = s
-                    .registry(home)
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .trim()
-                    .to_owned();
-                if name.is_empty() {
-                    let cwd = s.cwd(home);
-                    let base = Path::new(&cwd)
-                        .file_name()
-                        .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
-                    format!(
-                        "{base} {}",
-                        s.session_id.chars().take(6).collect::<String>()
-                    )
-                } else {
-                    name
-                }
+                let cwd = s.cwd(home);
+                let base = Path::new(&cwd)
+                    .file_name()
+                    .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+                format!(
+                    "{base} {}",
+                    s.session_id.chars().take(6).collect::<String>()
+                )
             }
             Self::Codex(t) => t.title_text.clone(),
-        }
+            Self::Gui(g) => format!("Antigravity GUI {}", &g.id[..8]),
+        };
+        title_form(&given).unwrap_or_else(|| self.provider().to_owned())
     }
 
     pub fn workspace(&self, home: &Path) -> String {
         match self {
             Self::Claude(s) => s.cwd(home),
             Self::Codex(t) => t.cwd.clone(),
+            Self::Gui(g) => g.workspace.clone(),
         }
     }
 
@@ -405,13 +479,19 @@ impl Participant {
                 HashMap::from([("claude_code".to_owned(), version)])
             }
             Self::Codex(t) => HashMap::from([("codex".to_owned(), codex_version(&t.codex_argv))]),
+            Self::Gui(_) => HashMap::from([("antigravity".to_owned(), UNKNOWN.to_owned())]),
         }
     }
 
-    pub fn wake(&self, text: &str) -> io::Result<()> {
+    pub fn wake(&self, text: &str) -> WakeOutcome {
         match self {
-            Self::Claude(s) => post_to_inbox(&s.inbox, &s.inbox_token, text),
+            Self::Claude(s) => {
+                post_to_inbox(&s.inbox, &s.inbox_token, text).map(|()| Exit::clean())
+            }
             Self::Codex(t) => t.wake(text),
+            Self::Gui(_) => Err(io::Error::other(
+                "GUI conversations have no unattended wake route",
+            )),
         }
     }
 
@@ -431,6 +511,7 @@ impl Participant {
                 ))
             }
             Self::Codex(t) => Box::new(CodexSource::new(&t.thread_id, home, started_at, local)),
+            Self::Gui(_) => Box::new(GuiSource),
         }
     }
 }
@@ -438,6 +519,122 @@ impl Participant {
 /// The home folder the adapter reads sessions under.
 pub fn default_home() -> PathBuf {
     profile_dir()
+}
+
+/// What a Claude session's inbox needs from the environment: the session id, the inbox path
+/// and its token.
+const SESSION_VARS: [&str; 3] = [
+    "CLAUDE_CODE_SESSION_ID",
+    "CLAUDE_CODE_MESSAGING_SOCKET",
+    "CLAUDE_CODE_MESSAGING_TOKEN",
+];
+
+/// Which of `SESSION_VARS` are missing or empty, by name.
+pub fn missing_inbox_vars(env: &HashMap<String, String>) -> Vec<&'static str> {
+    SESSION_VARS
+        .into_iter()
+        .filter(|name| env.get(*name).is_none_or(String::is_empty))
+        .collect()
+}
+
+/// What started this MCP server, each known only by its own mark: Claude Code sets
+/// `CLAUDECODE=1` in its children; Codex gives them no variable of its own (measured on
+/// 26.1111), so a Codex host is a parent process named `codex`. Neither is inferred from the
+/// other's absence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Host {
+    Claude,
+    Codex,
+    Unknown,
+}
+
+impl Host {
+    pub fn detect(env: &HashMap<String, String>, parent_name: Option<&str>) -> Self {
+        if env.get("CLAUDECODE").is_some_and(|v| v == "1") {
+            return Self::Claude;
+        }
+        let stem = parent_name.and_then(|n| Path::new(n).file_stem());
+        if stem.is_some_and(|s| s.eq_ignore_ascii_case("codex")) {
+            return Self::Codex;
+        }
+        Self::Unknown
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Claude => "claude",
+            Self::Codex => "codex",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// This process's parent: its id and executable file name.
+#[cfg(windows)]
+pub fn parent_process() -> Option<(u32, String)> {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+        TH32CS_SNAPPROCESS,
+    };
+    let mut all = Vec::new();
+    // SAFETY: the snapshot handle is checked and closed; the entry is sized as the API asks.
+    unsafe {
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snapshot == INVALID_HANDLE_VALUE {
+            return None;
+        }
+        let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+        entry.dwSize = u32::try_from(size_of::<PROCESSENTRY32W>()).unwrap_or(0);
+        let mut more = Process32FirstW(snapshot, &raw mut entry) != 0;
+        while more {
+            let name = &entry.szExeFile;
+            let len = name.iter().position(|&c| c == 0).unwrap_or(name.len());
+            let exe = String::from_utf16_lossy(&name[..len]);
+            all.push((entry.th32ProcessID, entry.th32ParentProcessID, exe));
+            more = Process32NextW(snapshot, &raw mut entry) != 0;
+        }
+        CloseHandle(snapshot);
+    }
+    let me = std::process::id();
+    let parent = all.iter().find(|(pid, ..)| *pid == me)?.1;
+    all.into_iter()
+        .find(|(pid, ..)| *pid == parent)
+        .map(|(pid, _, exe)| (pid, exe))
+}
+
+/// This process's parent: its id and executable file name.
+#[cfg(unix)]
+pub fn parent_process() -> Option<(u32, String)> {
+    let parent = std::os::unix::process::parent_id();
+    let name = std::fs::read_to_string(format!("/proc/{parent}/comm"))
+        .ok()
+        .or_else(|| {
+            let ps = Command::new("ps")
+                .args(["-o", "comm=", "-p", &parent.to_string()])
+                .output()
+                .ok()?;
+            Some(String::from_utf8_lossy(&ps.stdout).into_owned())
+        })?;
+    let base = Path::new(name.trim())
+        .file_name()?
+        .to_string_lossy()
+        .into_owned();
+    Some((parent, base))
+}
+
+/// The Claude Code version in the session record of the process `pid`, or "unknown".
+pub fn claude_version_of(home: &Path, pid: u32) -> String {
+    let path = home
+        .join(".claude")
+        .join("sessions")
+        .join(format!("{pid}.json"));
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .and_then(|r| r["version"].as_str().map(str::to_owned))
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| UNKNOWN.to_owned())
 }
 
 #[cfg(test)]
@@ -535,6 +732,114 @@ mod tests {
     }
 
     #[test]
+    fn a_runtime_name_is_trimmed_and_cut_to_the_broker_s_bound_and_a_codex_task_has_none() {
+        struct Gone(PathBuf);
+        impl Drop for Gone {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let home = Gone(std::env::temp_dir().join(format!("duplex-title-{}", std::process::id())));
+        let sessions = home.0.join(".claude").join("sessions");
+        std::fs::create_dir_all(&sessions).unwrap();
+        let long = format!("  {}  tail", "n".repeat(TITLE_MAX - 1));
+        std::fs::write(
+            sessions.join("7.json"),
+            json!({"sessionId": "s-7", "name": long}).to_string(),
+        )
+        .unwrap();
+        let claude = Participant::Claude(SessionIdentity {
+            session_id: "s-7".into(),
+            pid: "7".into(),
+            inbox: String::new(),
+            inbox_token: String::new(),
+        });
+        // Cut at the bound, then trimmed again: the space the cut leaves last is not kept.
+        let cut = claude.current_title(&home.0).unwrap();
+        assert_eq!(cut, "n".repeat(TITLE_MAX - 1));
+        assert_eq!(claude.title(&home.0), cut);
+        let codex = Participant::Codex(CodexTask::new("t-1", " Task\u{1f}", "/work"));
+        assert_eq!(codex.current_title(&home.0), None);
+        assert_eq!(codex.title(&home.0), "Task");
+        let blank = Participant::Codex(CodexTask::new("t-1", " \t ", "/work"));
+        assert_eq!(blank.title(&home.0), "codex");
+    }
+
+    #[test]
+    fn a_title_takes_its_one_normal_form() {
+        assert_eq!(title_form("Reviewer\u{1f}").as_deref(), Some("Reviewer"));
+        assert_eq!(title_form("a\tb\nc").as_deref(), Some("a b c"));
+        assert_eq!(
+            title_form("\u{3000} Builder\u{a0}").as_deref(),
+            Some("Builder")
+        );
+        assert_eq!(title_form("  \u{1c}\u{1d} "), None);
+        assert_eq!(title_form(""), None);
+        // Code points, as the broker counts them.
+        let long = "\u{1f600}".repeat(TITLE_MAX + 1);
+        assert_eq!(title_form(&long).unwrap().chars().count(), TITLE_MAX);
+        let once = title_form(" x\u{7f}y ").unwrap();
+        assert_eq!(title_form(&once).as_deref(), Some(once.as_str()));
+    }
+
+    /// A title is in the form exactly when `title_form` leaves it as it is, and the problem
+    /// named is the first the broker names (duplex_broker/tests/test_retitle.py checks the
+    /// messages are the broker's).
+    #[test]
+    fn a_title_has_no_problem_exactly_when_the_form_leaves_it_alone() {
+        let mut corpus: Vec<String> = vec![
+            String::new(),
+            "x".repeat(TITLE_MAX),
+            "x".repeat(TITLE_MAX + 1),
+            "\u{1f600}".repeat(TITLE_MAX + 1),
+            "GLM ".into(),
+        ];
+        for c in (0..0x3100).filter_map(char::from_u32) {
+            corpus.extend([
+                format!("a{c}b"),
+                format!("{c}b"),
+                format!("a{c}"),
+                c.to_string(),
+            ]);
+        }
+        for title in &corpus {
+            assert_eq!(
+                title_problem(title).is_none(),
+                title_form(title).as_deref() == Some(title.as_str()),
+                "{title:?}"
+            );
+        }
+        assert_eq!(title_problem(""), Some("a session title cannot be empty"));
+        assert_eq!(
+            title_problem(&"\u{1f600}".repeat(TITLE_MAX + 1)),
+            Some("a session title is at most 200 characters")
+        );
+        assert_eq!(
+            title_problem(" a\tb"),
+            Some("a session title cannot hold a control character")
+        );
+        assert_eq!(
+            title_problem("a\u{3000}"),
+            Some("a session title cannot begin or end with whitespace")
+        );
+    }
+
+    /// The broker judges an edge by Python's `str.isspace`; outside Cc it is this set, and so is
+    /// `char::is_whitespace` (duplex_broker/tests/test_retitle.py checks the Python side).
+    #[test]
+    fn whitespace_outside_the_control_characters_is_the_set_the_broker_uses() {
+        let mut set: Vec<u32> = vec![0x20, 0xA0, 0x1680, 0x2028, 0x2029, 0x202F, 0x205F, 0x3000];
+        set.extend(0x2000..0x200B);
+        let found: Vec<u32> = (0..=u32::from(char::MAX))
+            .filter_map(char::from_u32)
+            .filter(|c| c.is_whitespace() && !c.is_control())
+            .map(u32::from)
+            .collect();
+        set.sort_unstable();
+        assert_eq!(found, set);
+    }
+
+    #[test]
     fn a_wake_through_a_missing_pipe_fails_as_an_io_error() {
         let inbox = if cfg!(windows) {
             r"\\.\pipe\duplex-test-no-such-pipe"
@@ -544,17 +849,19 @@ mod tests {
         assert!(post_to_inbox(inbox, "t", "line").is_err());
     }
 
-    /// The inbox as Claude Code serves it: an auth line, then the message, one JSON per line.
+    /// The inbox as Claude Code serves it: the replay fixture's auth line, then its message.
     fn check_inbox_lines(raw: &str) {
-        let lines: Vec<Value> = raw
-            .lines()
-            .map(|l| serde_json::from_str(l).unwrap())
-            .collect();
-        assert_eq!(lines.len(), 2, "{raw:?}");
-        assert_eq!(lines[0], json!({"type": "auth", "token": "inbox-token"}));
+        let parse = |text: &str| -> Vec<Value> {
+            text.lines()
+                .map(|l| serde_json::from_str(l).unwrap())
+                .collect()
+        };
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/replay/claude-2.1.321/claude-inbox/inbox.jsonl");
         assert_eq!(
-            lines[1],
-            json!({"type": "user", "message": {"role": "user", "content": "You've got mail \u{b7} é"}})
+            parse(raw),
+            parse(&std::fs::read_to_string(fixture).unwrap()),
+            "{raw:?}"
         );
     }
 
@@ -608,6 +915,11 @@ mod tests {
             }
             String::from_utf8(raw).unwrap()
         });
+        assert_eq!(
+            crate::runtime::probe::inbox(&name, "inbox-token"),
+            crate::runtime::Verdict::Pass,
+            "the probe finds the pipe without connecting"
+        );
         post_to_inbox(&name, "inbox-token", "You've got mail \u{b7} é").unwrap();
         let raw = server.join().unwrap();
         // SAFETY: the server thread is done with the handle.
@@ -655,7 +967,11 @@ mod tests {
         });
         assert_eq!(claude.send_modes(), ["auto", "queue", "steer"]);
         assert_eq!(codex.send_modes(), ["auto", "queue"]);
-        assert!(!claude.wake_confirms() && codex.wake_confirms());
+        assert_eq!(
+            (claude.wake_confirms(), codex.wake_confirms()),
+            (None, Some("queued"))
+        );
+        assert!(!claude.one_notice() && codex.one_notice());
         assert_eq!(
             (claude.endpoint_ref(), codex.endpoint_ref()),
             ("claude-inbox", "codex-queue")

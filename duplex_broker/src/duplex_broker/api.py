@@ -31,18 +31,22 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from pydantic import BaseModel, Field
 
-from . import __version__, resume, tasks, waker
+from . import __version__, resume, runtime, tasks, waker
 from .assist import DEFAULT_URL as ASSIST_URL
 from .assist import AssistClient
-from .connector import Connector, Resolve, Send, Unauthorized
+from .connector import Connector, Resolve, Send, Unauthorized, admit, foreign_origin
 from .ids import reply_id, shown_envelope, stored_id
-from .ladder import Policy, late_read, record_wake, take_rewake
+from .ladder import Policy, late_read, record_taken, record_wake, take_rewake
 from .ladder import sweep as ladder_sweep
 from .model_member import ChatFn, ModelConfig, ModelMember, ToolChatFn
+from .providers import RegistrationProvider
 from .store import (
+    DEFAULT_BINDING_IDLE_HOURS,
+    DEFAULT_DELIVERY_GONE_HOURS,
     DEVICE_TOKEN_PREFIX,
     MAX_COLLABORATION_MINUTES,
     MAX_COLLABORATION_TURNS,
+    OWNER_ONLY,
     SCHEMA_VERSION,
     Actor,
     Binding,
@@ -55,6 +59,7 @@ from .store import (
     Mode,
     NotFound,
     Store,
+    TooManyRequests,
     adapter_behind,
     utc_iso,
 )
@@ -68,6 +73,9 @@ STATUS = {
     "invalid": 422,
     "mode_unsupported": 422,
     "tasks_unsupported": 422,
+    "no_recipient": 422,
+    "too_many_requests": 429,
+    "stopped": 409,
     "unauthenticated": 401,
     "gone": 410,
 }
@@ -75,6 +83,15 @@ PAIRING_LOCKOUT = (5, 60.0)  # failures, seconds
 # The owner's status page. It holds no data: it reads /api/status and the conversation events by relative
 # path, so it works under ingress, and from anywhere else those reads answer 401.
 PANEL = resources.files("duplex_broker").joinpath("panel.html").read_text(encoding="utf-8")
+# The shared airgap theme the panel links, vendored by `theme-sync copy`; served beside the page.
+THEME_FILES = {
+    "theme.css": "text/css; charset=utf-8",
+    "theme.js": "text/javascript; charset=utf-8",
+}
+THEME = {
+    name: resources.files("duplex_broker").joinpath("static", "airgap-theme", name).read_bytes()
+    for name in THEME_FILES
+}
 log = logging.getLogger(__name__)
 _reply_id = reply_id
 _stored_id = stored_id
@@ -114,6 +131,8 @@ class Settings:
     rewake_interval: float = 300.0
     rewake_limit: int = 3
     hold_after: int = 2
+    binding_idle_hours: int = DEFAULT_BINDING_IDLE_HOURS
+    delivery_gone_hours: int = DEFAULT_DELIVERY_GONE_HOURS
     model_url: str = ""  # an OpenAI-compatible base URL; empty turns the model member off
     model_name: str = ""
     model_tools_name: str = ""  # the model used with actions; the chat model when empty
@@ -130,9 +149,14 @@ class Settings:
     csrf_secret: str = field(default_factory=lambda: secrets.token_urlsafe(32))
     # The ChatGPT connector (connector.py): the public origin it is reached at; empty turns it off.
     connector_url: str = ""
+    connector_origins: frozenset[str] = frozenset()  # browser origins /mcp accepts; none by default
     connector_send: Send | None = None  # test doubles for the webhook POST, its challenge and DNS
     connector_challenge: Any = None
     connector_resolve: Resolve | None = None
+    # Runtime breaches (runtime.py): the workspace folder of each provider's orchestrator sessions, which a
+    # breach of the other runtime is flagged to first, and where the adapter's source is named in a flag.
+    breach_orchestrators: dict[str, str] = field(default_factory=dict)
+    breach_repository: str = "heidrickla/ha-duplex-chat"
 
 
 @dataclass
@@ -163,7 +187,7 @@ def _same(a: str, b: str) -> bool:
 
 
 def _public_binding(binding: Binding, highest: str) -> dict[str, Any]:
-    """A binding with whether its adapter is older than `highest`, the newest among active sessions."""
+    """A binding with whether its adapter is older than the newest live adapter."""
     return {**asdict(binding), "adapter_behind": adapter_behind(binding, highest)}
 
 
@@ -176,6 +200,11 @@ def _iso_or_none(at: float | None) -> str | None:
 
 
 # Request bodies
+
+
+class RetireIdleIn(BaseModel):
+    days: int = Field(ge=1)
+    binding_ids: list[str]
 
 
 class GroupIn(BaseModel):
@@ -206,6 +235,21 @@ class ServiceNoticeIn(BaseModel):
     binding_id: str = Field(min_length=1, max_length=100)
     client_message_id: str = Field(min_length=1, max_length=200)
     text: str = Field(min_length=1, max_length=500)
+
+
+class ServiceRequestIn(BaseModel):
+    """A request a service needs a session to act on: `to` is the session's id or its title as typed."""
+
+    to: str = Field(min_length=1, max_length=200)
+    client_message_id: str = Field(min_length=1, max_length=200)
+    text: str = Field(min_length=1, max_length=500)
+
+
+class RecoverIn(BaseModel):
+    """A session whose adapter lost its token, named as its registration names it."""
+
+    provider: RegistrationProvider
+    native_id: str = Field(min_length=1, max_length=500)
 
 
 class AdapterMessageIn(MessageIn):
@@ -252,10 +296,13 @@ class AdapterIn(BaseModel):
     commit: str = Field(default="unknown", max_length=64)
     built_against: dict[Name, BuiltAgainstIn] = Field(default_factory=dict, max_length=8)
     runtime: dict[Name, Annotated[str, Field(max_length=100)]] = Field(default_factory=dict, max_length=8)
+    # Probe results by clause, each a verdict or {"verdict", "evidence"}; read leniently (runtime.registered)
+    # so no contract content refuses a registration.
+    contract: dict[str, Any] = Field(default_factory=dict, max_length=64)
 
 
 class RegisterIn(BaseModel):
-    provider: Literal["claude", "codex", "opencode", "mock"]  # "model" is the broker's own member
+    provider: RegistrationProvider  # "model" is the broker's own member
     native_id: str = Field(min_length=1, max_length=500)
     title: str = Field(min_length=1, max_length=200)
     workspace: str = Field(max_length=1000)
@@ -281,10 +328,27 @@ class TurnIn(BaseModel):
     seq: int = Field(ge=1, le=2**53)
 
 
+class TitleIn(BaseModel):
+    """A session's title as its runtime names it now, already in its normal form (`ids.title_problem`)."""
+
+    title: str = Field(min_length=1, max_length=200)
+
+
+class NoticeIn(BaseModel):
+    """Whether a Codex adapter has its one wake line outstanding: queued in the thread or taken by a turn
+    that has not read yet."""
+
+    pending: bool
+
+
 class ClaimIn(BaseModel):
-    """What an adapter sends with a claim: its current turn state, so a lost turn report cannot stand."""
+    """What an adapter sends with a claim: its current turn state, so a lost turn report cannot stand, and,
+    for one that wakes by a notice, whether that notice is outstanding."""
 
     turn: TurnIn | None = None
+    notice: NoticeIn | None = None
+    # A GUI binding has no unattended wake; it claims only during a guarded tool call.
+    pull: bool = False
 
 
 class TaskIn(BaseModel):
@@ -321,6 +385,28 @@ class LimitIn(BaseModel):
     matched: str = Field(max_length=5000)
     failed_at: float
     reset_at: float
+
+
+class RuntimeIn(BaseModel):
+    """An adapter's run-time verdict on one clause of its runtime. A breach names the delivery whose wake
+    failed, if any, which goes back to the queue while the breach holds the session."""
+
+    clause: str = Field(min_length=1, max_length=60)
+    verdict: Literal["pass", "breach", "fault"]
+    evidence: dict[str, Any] = Field(default_factory=dict)
+    delivery_id: str | None = Field(default=None, max_length=100)
+
+
+class UnboundIn(BaseModel):
+    """A probe breach from an adapter that cannot bind, so has no adapter token. Its versions and clause
+    are checked by `Runtime.unbound`."""
+
+    provider: Literal["claude", "codex"]
+    runtime_version: str = Field(max_length=100)
+    adapter_version: str = Field(max_length=100)
+    clause: str = Field(min_length=1, max_length=60)
+    verdict: Literal["breach"]
+    evidence: dict[str, Any] = Field(default_factory=dict)
 
 
 class SkipIn(BaseModel):
@@ -406,26 +492,36 @@ class Hub:
 
 def create_app(store: Store, settings: Settings) -> FastAPI:
     store.connector_title = settings.connector_title
+    store.owner_name = settings.owner_name
     pairing = _Pairing()
     readiness = Readiness()
     started_at = time.time()
-    # Adapters poll /api/adapter/claim every few seconds without a heartbeat; the last poll per binding
-    # is kept in memory only, so a poll costs no write.
+    # Polls and streams keep exact contact in memory and persist a heartbeat at most every five minutes.
     polled_at: dict[str, float] = {}
+    warned_notify: set[str] = set()  # services told once in the log that notify is an alias
     policy = Policy(
         settings.wake_timeout, settings.rewake_interval, settings.rewake_limit, settings.hold_after
+    )
+    store.ladder_window = policy.window  # a request's deadline reads the ladder's close
+
+    def streaming(binding_id: str) -> bool:
+        hub: Hub | None = getattr(app.state, "hub", None)
+        return hub is not None and hub.watching(binding_id)
+
+    breaches = runtime.Runtime(
+        store, streaming, polled_at.get, settings.breach_orchestrators, settings.breach_repository
     )
 
     def seen(binding_id: str, hub: Hub | None = None) -> dict[str, Any]:
         """When a recipient's adapter was last heard from, so a sender can tell a live session from a gone
-        one. An open stream is now; a poll since this broker started is exact; otherwise the registration
-        time is all there is."""
+        one. An open stream is now; a poll since this broker started is exact; otherwise heartbeat_at, the
+        registration or a claim before it, is all there is."""
         if hub is not None and hub.watching(binding_id):
             return {"last_seen": time.time(), "seen_by": "stream"}
         polled = polled_at.get(binding_id)
         if polled is not None:
             return {"last_seen": polled, "seen_by": "poll"}
-        return {"last_seen": store.get_binding(binding_id).heartbeat_at, "seen_by": "registration"}
+        return {"last_seen": store.get_binding(binding_id).heartbeat_at, "seen_by": "heartbeat"}
 
     for service in settings.services:
         if service == store.owner:
@@ -441,6 +537,7 @@ def create_app(store: Store, settings: Settings) -> FastAPI:
             seen=lambda binding_id: seen(binding_id, getattr(app.state, "hub", None)),
             owner_name=settings.owner_name,
             guide_file=settings.config_dir / "connector-guide.md" if settings.config_dir else None,
+            allowed_origins=settings.connector_origins,
         )
         if settings.connector_send is not None:
             connector.send = settings.connector_send
@@ -497,7 +594,9 @@ def create_app(store: Store, settings: Settings) -> FastAPI:
             unsubscribe()
 
     async def _sweep() -> None:
-        """Stop collaborations at their deadline even when no session posts, and walk the wake ladder."""
+        """Stop collaborations at their deadline even when no session posts, walk the wake ladder, end
+        service requests past their answer deadline, and end deliveries to sessions gone past the delivery
+        window."""
         while True:
             await asyncio.sleep(settings.collaboration_sweep)
             try:
@@ -509,9 +608,21 @@ def create_app(store: Store, settings: Settings) -> FastAPI:
             except Exception:
                 log.exception("wake ladder sweep failed")
             try:
+                await run_in_threadpool(store.expire_requests)
+            except Exception:
+                log.exception("request deadline sweep failed")
+            try:
+                await run_in_threadpool(store.close_gone_deliveries)
+            except Exception:
+                log.exception("gone-session delivery sweep failed")
+            try:
                 await run_in_threadpool(resume.sweep, store)
             except Exception:
                 log.exception("usage-limit resume sweep failed")
+            try:
+                await run_in_threadpool(breaches.sweep)
+            except Exception:
+                log.exception("runtime breach sweep failed")
 
     app = FastAPI(
         title="duplex-chat broker",
@@ -524,7 +635,10 @@ def create_app(store: Store, settings: Settings) -> FastAPI:
 
     @app.exception_handler(BrokerError)
     async def broker_error(request: Request, exc: BrokerError) -> JSONResponse:
-        return JSONResponse({"error": exc.code, "detail": str(exc)}, status_code=STATUS.get(exc.code, 500))
+        headers = {"Retry-After": str(exc.retry_after)} if isinstance(exc, TooManyRequests) else None
+        return JSONResponse(
+            {"error": exc.code, "detail": str(exc)}, status_code=STATUS.get(exc.code, 500), headers=headers
+        )
 
     # Authentication
 
@@ -611,6 +725,12 @@ def create_app(store: Store, settings: Settings) -> FastAPI:
     @app.get("/", include_in_schema=False)
     def page() -> HTMLResponse:
         return HTMLResponse(PANEL, headers={"cache-control": "no-store"})
+
+    @app.get("/airgap-theme/{name}", include_in_schema=False)
+    def theme_file(name: str) -> Response:
+        if name not in THEME:
+            raise NotFound("no such theme file")
+        return Response(THEME[name], media_type=THEME_FILES[name])
 
     @app.get("/api/status")
     def status(actor: User, days: Annotated[int, Query(ge=1, le=400)] = 90) -> dict[str, Any]:
@@ -710,28 +830,89 @@ def create_app(store: Store, settings: Settings) -> FastAPI:
         """The ChatGPT connector's MCP Events subscriptions: renewals and the last event each answered."""
         return [] if connector is None else connector.subscriptions()
 
+    @app.get("/api/runtime/breaches")
+    def runtime_breaches(
+        actor: User, include_all: Annotated[int, Query(alias="all", ge=0, le=1)] = 0
+    ) -> list[dict[str, Any]]:
+        """Runtime-contract breaches, newest first: live ones (open or fixed), or every one with all=1."""
+        return breaches.breaches(bool(include_all))
+
+    @app.post("/api/runtime/breaches/{breach_id}/close")
+    def runtime_breach_close(breach_id: str, actor: User) -> dict[str, Any]:
+        return breaches.close(breach_id)
+
+    @app.get("/api/runtime/floors")
+    def runtime_floors(actor: User) -> list[dict[str, Any]]:
+        """Adapter floors: a session on that runtime version whose adapter is below one is held."""
+        return breaches.floors()
+
+    @app.delete("/api/runtime/floors/{floor_id}", status_code=204)
+    def runtime_floor_drop(floor_id: str, actor: User) -> None:
+        breaches.drop_floor(floor_id)
+
     @app.get("/api/sessions")
-    def sessions(actor: User) -> list[dict[str, Any]]:
+    def sessions(
+        actor: User, idle: bool = False, older_than_days: Annotated[int | None, Query(ge=1)] = None
+    ) -> list[dict[str, Any]]:
         highest = store.highest_adapter_version()
-        return [_public_binding(b, highest) for b in store.list_bindings()]
+        bindings = store.list_bindings(state="idle" if idle else "live", older_than_days=older_than_days)
+        return [{**_public_binding(b, highest), "idle": idle} for b in bindings]
+
+    @app.post("/api/sessions/retire-idle")
+    def retire_idle(body: RetireIdleIn, actor: User) -> dict[str, list[str]]:
+        return {"retired": store.retire_idle_bindings(actor, body.binding_ids, body.days)}
+
+    def post_service_notice(name: str, body: ServiceNoticeIn, response: Response) -> dict[str, Any]:
+        conversation, result = store.post_notice(
+            name,
+            body.binding_id,
+            body.client_message_id,
+            f"[{name} status data] " + " ".join(body.text.split()),
+        )
+        response.status_code = 201 if result.created else 200
+        return {"conversation_id": conversation.id, "message_id": result.message.id, "kind": "notices"}
+
+    @app.post("/api/service/{name}/notices", status_code=201)
+    def service_notices(
+        name: str, body: ServiceNoticeIn, request: Request, response: Response
+    ) -> dict[str, Any]:
+        """One restricted service posts status data into its notices conversation with a session. The session
+        is not woken: it reads its notices on demand."""
+        require_service(name, request)
+        return post_service_notice(name, body, response)
 
     @app.post("/api/service/{name}/notify", status_code=201)
     def service_notice(
         name: str, body: ServiceNoticeIn, request: Request, response: Response
     ) -> dict[str, Any]:
-        """One restricted service sends status data in its own direct conversation."""
+        """The route before notices conversations, kept as an alias of `notices`: the notice goes to the same
+        notices conversation and wakes nobody. Its answer says which route to use."""
         require_service(name, request)
-        conversation = store.open_direct(name, body.binding_id)
-        text = f"[{name} status data] " + " ".join(body.text.split())
-        result = store.post_message(
-            Actor.user(name),
-            conversation.id,
-            body.client_message_id,
-            text,
-            [body.binding_id],
+        answer = post_service_notice(name, body, response)
+        if name not in warned_notify:
+            warned_notify.add(name)
+            log.info("service %s posts through the old notify route; it is an alias of notices", name)
+        return {**answer, "deprecated": f"use POST /api/service/{name}/notices"}
+
+    @app.post("/api/service/{name}/requests", status_code=201)
+    def service_requests(
+        name: str, body: ServiceRequestIn, request: Request, response: Response
+    ) -> dict[str, Any]:
+        """One restricted service asks a session to act: a message in the service's direct conversation
+        with it, delivered and woken for like any message. The session's reply there is the answer. A repeated
+        client_message_id wakes nobody again and answers with the first request, its state and its answer."""
+        require_service(name, request)
+        record, created = store.post_request(
+            name, body.to, body.client_message_id, f"[{name} request] " + " ".join(body.text.split())
         )
-        response.status_code = 201 if result.created else 200
-        return {"conversation_id": conversation.id, "message_id": result.message.id}
+        response.status_code = 201 if created else 200
+        return record
+
+    @app.get("/api/service/{name}/requests/{client_message_id}")
+    def service_request(name: str, client_message_id: str, request: Request) -> dict[str, Any]:
+        """A service's request by its key: its delivery's state and the session's answer, once given."""
+        require_service(name, request)
+        return store.request(name, client_message_id)
 
     def require_service(name: str, request: Request) -> None:
         """A named service's token, compared in constant time; an unknown name is refused as a wrong token."""
@@ -782,8 +963,7 @@ def create_app(store: Store, settings: Settings) -> FastAPI:
         require_service(name, request)
         return [
             {"id": binding.id, "title": binding.title, "provider": binding.provider, "active": binding.active}
-            for binding in store.list_bindings()
-            if binding.active
+            for binding in store.list_bindings(state="live")
         ]
 
     @app.post("/api/sessions/{binding_id}/release")
@@ -811,6 +991,8 @@ def create_app(store: Store, settings: Settings) -> FastAPI:
         collaboration = store.collaboration(reader, conversation_id)
         return {
             **asdict(conversation),
+            # A service's direct conversation names its service, whose requests the session answers there.
+            "service": conversation.owner if store.service_owned(conversation) else None,
             "members": [asdict(m) for m in store.member_details(reader, conversation_id)],
             "collaboration": asdict(collaboration) if collaboration else None,
         }
@@ -899,6 +1081,9 @@ def create_app(store: Store, settings: Settings) -> FastAPI:
 
     @app.post("/api/conversations/{conversation_id}/control")
     def control(conversation_id: str, body: ControlIn, actor: User) -> dict[str, Any]:
+        if store.service_owned(store.get_conversation(actor, conversation_id)):
+            # A service's requests: stop and pause both stop them until resume.
+            return asdict(store.stop_requests(actor, conversation_id, body.action != "resume"))
         if body.action == "stop":
             return {"cancelled": [asdict(d) for d in store.cancel_pending(actor, conversation_id)]}
         return asdict(store.set_paused(actor, conversation_id, body.action == "pause"))
@@ -1014,6 +1199,7 @@ def create_app(store: Store, settings: Settings) -> FastAPI:
             await ws.send_json({"type": "ready", "ping_seconds": settings.stream_ping})
             while True:
                 polled_at[binding.id] = time.time()
+                binding = await run_in_threadpool(store.note_binding_contact, binding)
                 try:
                     await asyncio.wait_for(nudge.wait(), timeout=settings.stream_ping)
                 except TimeoutError:
@@ -1026,11 +1212,15 @@ def create_app(store: Store, settings: Settings) -> FastAPI:
         finally:
             hub.unwatch(binding.id, nudge)
 
-    @app.post("/api/adapter/register", status_code=201)
-    def register(body: RegisterIn, request: Request) -> dict[str, Any]:
+    def require_enrollment(request: Request) -> None:
         header = request.headers.get("authorization", "")
         if not settings.enrollment_token or not _same(header, f"Bearer {settings.enrollment_token}"):
             raise Unauthenticated("enrollment token required")
+
+    @app.post("/api/adapter/register", status_code=201)
+    def register(body: RegisterIn, request: Request) -> dict[str, Any]:
+        require_enrollment(request)
+        contract = body.adapter.contract if body.adapter else {}
         binding, token = store.register_binding(
             body.provider,
             body.native_id,
@@ -1039,23 +1229,96 @@ def create_app(store: Store, settings: Settings) -> FastAPI:
             body.endpoint_ref,
             body.capabilities,
             current_token=body.current_token,
-            adapter=body.adapter.model_dump() if body.adapter else None,
+            adapter=body.adapter.model_dump(exclude={"contract"}) if body.adapter else None,
+            then=lambda db, previous, new: breaches.registered(db, previous, new, contract),
         )
         tasks.sync_observed(store, binding.id)  # registration resets the turn state a wait was read from
         return {
             "binding": _public_binding(binding, store.highest_adapter_version()),
             "token": token,
             "owner_name": settings.owner_name,  # adapters put it in the texts they give a session
+            # The one actor of kind user: adapters take only its messages as the owner's.
+            "owner_id": store.owner,
+            # Adapters hold a broker below their floor to no service request (adapter contract).
+            "broker_version": __version__,
+            "proxy_only_supported": True,
         }
 
     @app.get("/api/adapter/binding")
     def own_binding(binding: Adapter) -> dict[str, Any]:
-        """The adapter's own binding, with whether a newer adapter runs in another active session."""
-        return _public_binding(binding, store.highest_adapter_version())
+        """The adapter's own binding, with whether a newer adapter runs in another active session, the live
+        runtime breaches on its runtime version, and what runtime hold, if any, keeps it from claiming."""
+        return {
+            **_public_binding(binding, store.highest_adapter_version()),
+            "runtime_breaches": breaches.open_for(binding),
+            "runtime_hold": breaches.hold_of(binding),
+        }
+
+    @app.post("/api/adapter/runtime")
+    def adapter_runtime(body: RuntimeIn, binding: Adapter) -> dict[str, Any]:
+        """A run-time verdict on one clause: a breach opens or counts, a fault counts toward one, a pass
+        toward a clear. Answers the open breach on that clause, if any, and whether the delivery was
+        returned to the queue."""
+        return breaches.report(binding, body.clause, body.verdict, body.evidence, body.delivery_id)
+
+    @app.post("/api/adapter/unbound")
+    def adapter_unbound(body: UnboundIn, request: Request) -> dict[str, Any]:
+        """An adapter that cannot bind reports a probe breach: it opens or counts one, at most once a
+        minute per (provider, version, clause). Answers the open breach and whether this report counted."""
+        require_enrollment(request)
+        return breaches.unbound(
+            body.provider, body.runtime_version, body.adapter_version, body.clause, body.evidence
+        )
+
+    @app.post("/api/adapter/recover")
+    def adapter_recover(body: RecoverIn, request: Request) -> dict[str, Any]:
+        """An adapter whose registration was refused for want of the current token asks the owner to release
+        the session. It changes no binding; the answer says whether the owner was told now."""
+        require_enrollment(request)
+        hub: Hub | None = getattr(request.app.state, "hub", None)
+
+        def live(binding_id: str) -> bool:
+            polled = polled_at.get(binding_id)
+            watched = hub is not None and hub.watching(binding_id)
+            return watched or (polled is not None and time.time() - polled < waker.LIVE_SECONDS)
+
+        return {
+            **store.request_recovery(body.provider, body.native_id, live),
+            "owner_name": settings.owner_name,
+        }
+
+    @app.get("/api/adapter/notices")
+    def adapter_notices(binding: Adapter) -> dict[str, Any]:
+        """Each sender that posts status notices to this session, with its counts; nothing is marked read."""
+        senders = store.notice_senders(binding.id)
+        for sender in senders:
+            sender["conversation_id"] = _reply_id(sender["conversation_id"])
+        return {"senders": senders}
+
+    @app.get("/api/adapter/notices/{sender}")
+    def adapter_notices_from(
+        sender: str, binding: Adapter, after: int | None = None, limit: int = 50
+    ) -> dict[str, Any]:
+        """One sender's notices to this session, oldest first, after `after` or else after what it has read;
+        what is returned is marked read."""
+        page = store.read_notices(binding.id, sender, after, limit)
+        page["conversation_id"] = _reply_id(page["conversation_id"])
+        for notice in page["notices"]:
+            notice["id"] = _reply_id(notice["id"])
+        return page
 
     @app.post("/api/adapter/heartbeat", status_code=204)
     def heartbeat(binding: Adapter) -> None:
         store.heartbeat(binding.id)
+
+    @app.post("/api/adapter/title")
+    def retitle(body: TitleIn, binding: Adapter) -> dict[str, Any]:
+        """The session was renamed in its runtime: its binding takes the new title without registering
+        again, so nothing it holds is reset. `shared_with` lists the other active sessions with the same
+        title without case: a recipient name in a conversation they share is refused as ambiguous, while a
+        task's `to` (the exact title, live sessions only) stays unique unless a live one has it exactly."""
+        renamed, shared = store.retitle_binding(binding, body.title)
+        return {"binding": _public_binding(renamed, store.highest_adapter_version()), "shared_with": shared}
 
     @app.post("/api/adapter/turn")
     def turn(body: TurnIn, binding: Adapter) -> dict[str, Any]:
@@ -1066,10 +1329,15 @@ def create_app(store: Store, settings: Settings) -> FastAPI:
 
     @app.post("/api/adapter/claim")
     def claim(binding: Adapter, response: Response, body: ClaimIn | None = None) -> dict[str, Any] | None:
+        if binding.on_demand != (body is not None and body.pull):
+            raise Invalid("on_demand claim requires pull; a wake binding cannot pull")
         polled_at[binding.id] = time.time()
+        store.note_binding_contact(binding)
         if body is not None and body.turn is not None:
             # Before the queue hold is judged: the reading sent now beats whatever was reported last.
             tasks.report_turn(store, binding, body.turn.state, body.turn.waiting_for, body.turn.seq)
+        if body is not None and body.notice is not None:
+            store.set_notice(binding.id, binding.lease_generation, body.notice.pending)
         rewake = take_rewake(store, binding.id, binding.lease_generation)
         if rewake is not None:
             # A due re-wake for the delivery already in flight: the adapter repeats its fixed wake line.
@@ -1133,6 +1401,19 @@ def create_app(store: Store, settings: Settings) -> FastAPI:
             store, delivery_id, binding.id, binding.lease_generation, body.attempt, body.ok, body.error
         )
 
+    @app.post("/api/adapter/deliveries/{delivery_id}/extend")
+    def delivery_extend(delivery_id: str, binding: Adapter) -> dict[str, Any]:
+        """A turn still working on the request this delivery carries moves that request's answer deadline
+        on; nothing else moves it."""
+        answer_by = store.extend_request(delivery_id, binding.id, binding.lease_generation)
+        return {"delivery_id": delivery_id, "answer_by": utc_iso(answer_by)}
+
+    @app.post("/api/adapter/deliveries/{delivery_id}/taken")
+    def delivery_taken(delivery_id: str, binding: Adapter) -> dict[str, Any]:
+        """A turn took the notice this delivery waits behind: the session is reading it now, so the
+        delivery is queued no longer. Said once per delivery; saying it again changes nothing."""
+        return {"recorded": record_taken(store, delivery_id, binding.id, binding.lease_generation)}
+
     @app.post("/api/adapter/deliveries/{delivery_id}/late-read")
     def delivery_late_read(delivery_id: str, binding: Adapter) -> dict[str, Any]:
         pointer = late_read(store, delivery_id, binding.id, binding.lease_generation)
@@ -1166,6 +1447,9 @@ def create_app(store: Store, settings: Settings) -> FastAPI:
             }
             for d in result.deliveries
         ]
+        # An empty recipients_seen reads like a delivery that failed: say who the post reached.
+        if result.owner_only:
+            posted["reaches"] = OWNER_ONLY.format(owner=settings.owner_name)
         posted["broker_started_at"] = started_at
         return posted
 
@@ -1284,6 +1568,7 @@ def create_app(store: Store, settings: Settings) -> FastAPI:
 
     app.state.readiness = readiness
     app.state.connector = connector
+    app.state.runtime = breaches
     if connector is not None:
         _mount_connector(app, connector)
     return app
@@ -1321,6 +1606,7 @@ def _mount_connector(app: FastAPI, connector: Connector) -> None:
         params = dict(request.query_params)
         refused = connector.check_authorize(params)
         if refused:
+            # nosemgrep: raw-html-format -- the only interpolated value is html.escape'd
             return HTMLResponse(f"<p>{html.escape(refused)}</p>", 400)
         return HTMLResponse(connector.authorize_page(params), headers=no_store)
 
@@ -1348,6 +1634,9 @@ def _mount_connector(app: FastAPI, connector: Connector) -> None:
 
     @app.post("/mcp", response_model=None)
     async def mcp(request: Request) -> JSONResponse | Response:
+        origin = request.headers.get("origin")
+        if foreign_origin(origin, connector.allowed_origins):
+            return JSONResponse({"error": f"origin {origin!r} is not allowed"}, 403)
         try:
             await run_in_threadpool(connector.authenticate, request.headers.get("authorization", ""))
         except Unauthorized as exc:
@@ -1366,10 +1655,14 @@ def _mount_connector(app: FastAPI, connector: Connector) -> None:
             return JSONResponse(
                 {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "one request per POST"}}
             )
-        answer = await run_in_threadpool(connector.rpc, message)
+        admission = admit(request.headers, message)
+        if admission.refused:
+            refusal = await run_in_threadpool(connector.refuse, message, admission)
+            return JSONResponse(refusal, admission.status)
+        answer = await run_in_threadpool(connector.rpc, message, admission.modern)
         if answer is None:
             return Response(status_code=202)
-        return JSONResponse(answer)
+        return JSONResponse(answer[1], answer[0])
 
     @app.get("/mcp")
     def mcp_stream() -> Response:

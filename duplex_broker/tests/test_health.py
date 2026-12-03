@@ -40,7 +40,7 @@ def test_health_reports_the_version_and_schema_and_is_not_ready_until_the_listen
 
 
 def test_the_schema_reported_is_the_databases_own(store: Store) -> None:
-    assert store.schema == SCHEMA_VERSION == 14
+    assert store.schema == SCHEMA_VERSION == 22
 
 
 class Noted(Listener):
@@ -64,6 +64,7 @@ class Noted(Listener):
 
 
 def read_health(port: int) -> dict[str, object]:
+    # nosemgrep: dynamic-urllib-use-detected -- a localhost URL with the test's own port
     with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=10) as reply:
         body: dict[str, object] = json.loads(reply.read())
     return body

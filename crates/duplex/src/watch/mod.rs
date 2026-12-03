@@ -12,9 +12,11 @@ pub mod reset;
 pub mod sources;
 pub mod tail;
 
+use crate::runtime::{Clause, Verdict};
 use duplex_proto::contract::WAIT_KINDS;
 use regex::Regex;
 use serde_json::Value;
+use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
 /// A reset more than this far past the failure is not a usage-limit window.
@@ -82,6 +84,11 @@ pub enum Event {
     Limit(Limit),
     /// The session took a new turn after a limit failure.
     Answered,
+    /// A turn took what the adapter queued in the thread: a user line equal to the notice, or a
+    /// turn the queue started; `at` is when the rollout wrote it, in epoch seconds.
+    NoticeTaken {
+        at: f64,
+    },
 }
 
 pub trait Source: Send {
@@ -90,6 +97,61 @@ pub trait Source: Send {
     /// The turn state now, consuming nothing. A claim's turn is a function of everything the
     /// reader has parsed before the claim; the watch interval never appears in it.
     fn peek_turn(&mut self) -> Turn;
+    /// When the session's last turn ended, while it is idle: what a pending notice waits from.
+    /// None where the reader does not know.
+    fn idle_since(&mut self) -> Option<f64> {
+        None
+    }
+    /// Whether the runtime's own queue holds the notice now. None where the reader cannot see
+    /// that queue.
+    fn notice_queued(&mut self) -> Option<bool> {
+        None
+    }
+    /// The start-check verdicts: what the history showed when the reader began, taken once for
+    /// the registration. They are never run-time reports.
+    fn start_contract(&mut self) -> Vec<(Clause, Verdict)> {
+        Vec::new()
+    }
+    /// The run-check verdicts that changed since the last call, for `POST /api/adapter/runtime`.
+    /// A clause's start result does not count as its last run result: the broker closes a
+    /// breach only on a pass from the check that opened it.
+    fn contract(&mut self) -> Vec<(Clause, Verdict)> {
+        Vec::new()
+    }
+}
+
+/// A reader's contract verdicts: the start check's, taken once, and the run check's, each kept
+/// only when its kind changes for its clause.
+#[derive(Default)]
+pub(crate) struct Observed {
+    start: Vec<(Clause, Verdict)>,
+    last: BTreeMap<Clause, &'static str>,
+    changed: Vec<(Clause, Verdict)>,
+}
+
+impl Observed {
+    /// A start-check verdict, from the history the reader began with.
+    pub(crate) fn begin(&mut self, found: Option<(Clause, Verdict)>) {
+        self.start.extend(found);
+    }
+
+    pub(crate) fn take_start(&mut self) -> Vec<(Clause, Verdict)> {
+        std::mem::take(&mut self.start)
+    }
+
+    /// A run-check verdict.
+    pub(crate) fn note(&mut self, found: Option<(Clause, Verdict)>) {
+        let Some((clause, verdict)) = found else {
+            return;
+        };
+        if self.last.insert(clause, verdict.kind()) != Some(verdict.kind()) {
+            self.changed.push((clause, verdict));
+        }
+    }
+
+    pub(crate) fn take(&mut self) -> Vec<(Clause, Verdict)> {
+        std::mem::take(&mut self.changed)
+    }
 }
 
 fn wait_dialog() -> &'static Regex {
@@ -129,15 +191,37 @@ pub fn wait_kind(value: &Value) -> Option<&'static str> {
         .or(Some("user_input"))
 }
 
+/// A session record's `status` as Claude Code writes it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecordStatus<'a> {
+    /// No `status` yet: the record's first write carries none, and the session's first state
+    /// change adds it (about a second later in 2.1.330 and 2.1.332).
+    Unwritten,
+    Known(TurnState),
+    /// A value outside the names Claude Code's own record reader takes.
+    Unknown(&'a Value),
+}
+
+/// The record's status by the names Claude Code's own reader takes (busy, shell, idle, waiting;
+/// 2.1.330 and 2.1.332), plus 2.1.321's blocked. `shell` is idle with the shell prompt open.
+pub fn record_status(record: &Value) -> RecordStatus<'_> {
+    let Some(value) = record.get("status") else {
+        return RecordStatus::Unwritten;
+    };
+    match value.as_str() {
+        Some("busy") => RecordStatus::Known(TurnState::Busy),
+        Some("idle" | "shell") => RecordStatus::Known(TurnState::Idle),
+        Some("waiting" | "blocked") => RecordStatus::Known(TurnState::Waiting),
+        _ => RecordStatus::Unknown(value),
+    }
+}
+
 /// A Claude Code session record as a turn. A blocked session is waiting.
 pub fn claude_turn(record: &Value) -> Turn {
-    let status = record.get("status").and_then(Value::as_str);
-    let state = match status {
-        Some("busy") => TurnState::Busy,
-        Some("idle") => TurnState::Idle,
-        Some("waiting" | "blocked") => TurnState::Waiting,
-        _ => return Turn::UNKNOWN,
+    let RecordStatus::Known(state) = record_status(record) else {
+        return Turn::UNKNOWN;
     };
+    let status = record.get("status").and_then(Value::as_str);
     if state != TurnState::Waiting {
         return Turn::of(state);
     }
@@ -206,6 +290,10 @@ mod tests {
         assert_eq!(
             claude_turn(&json!({"status": "blocked", "waitingFor": "worker_request"})),
             Turn::waiting("worker_request")
+        );
+        assert_eq!(
+            claude_turn(&json!({"status": "shell"})),
+            Turn::of(TurnState::Idle)
         );
         assert_eq!(claude_turn(&json!({"status": "napping"})), Turn::UNKNOWN);
         assert_eq!(claude_turn(&json!({})), Turn::UNKNOWN);

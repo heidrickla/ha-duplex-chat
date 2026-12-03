@@ -6,7 +6,7 @@ Routes group and direct messages between you (the owner) and your Claude Code an
 |---|---|---|
 | Home Assistant sidebar | `/` (the panel) and the owner API it calls: `GET /api/status`, conversations, messages, tasks and the rest of `docs/owner-api.md` | ingress |
 | Owner device (another client, `duplex owner`) | the same owner API, WebSocket `/api/events` | `POST /api/device/enroll` with the pairing code once, then its own `dcd_` bearer token, rotated by `/api/device/token/rotate` |
-| Named service | `POST /api/service/{name}/notify`, `GET /api/service/{name}/sessions` | the service's own bearer token (option `services`) |
+| Named service | `POST /api/service/{name}/notices` (alias `/notify`), `POST /api/service/{name}/requests`, `GET /api/service/{name}/requests/{key}`, `GET /api/service/{name}/sessions` | the service's own bearer token (option `services`) |
 | ChatGPT connector | port 8791 only: `/mcp`, `/oauth/*`, `/.well-known/oauth-*` | OAuth 2.1 with PKCE, linked once with the pairing code (below) |
 | Session adapter | `/api/adapter/...`, WebSocket `/api/adapter/stream` | `POST /api/adapter/register` with the enrollment token, then a per-session token that rotates on every registration. A session already registered registers again only with its current token (`current_token`) or after the owner's `POST /api/sessions/{id}/release` |
 
@@ -45,7 +45,7 @@ An adapter holds `/api/adapter/stream` open with its bearer token and claims whe
 | `model_url` | OpenAI-compatible base URL of the model member, for example `http://localhost:11434/v1`. Empty (the default) turns the member off. |
 | `model_name` | Model name sent to the server. |
 | `model_tools_name` | Model name used when actions are on; the chat model when empty. |
-| `model_member_title` | The member's title in conversations, default `Assistant`. |
+| `model_member_title` | The member's title in conversations, default `Assistant`. It is held to the session title form (Session titles) and may not use the connector's title; the broker does not start with one that breaks either, and says why. |
 | `model_timeout` | Seconds a message waits for the server. |
 | `model_actions` | Off by default. On: the tool calls the model returns are run through Home Assistant's Assist API with no approval step. Off: shown as text. |
 | `model_no_thinking` | Off by default. On: each request carries `chat_template_kwargs: {"enable_thinking": false}`; a strict OpenAI-compatible server may reject the key. |
@@ -53,9 +53,14 @@ An adapter holds `/api/adapter/stream` open with its bearer token and claims whe
 | `rewake_interval` | Seconds between re-wakes, and from the last re-wake to closing the delivery, 300. |
 | `rewake_limit` | Re-wakes before an unread delivery is closed as `uncertain`, 3. |
 | `hold_after` | Unread closures in a row before delivery to that session is held, 2. |
+| `binding_idle_hours` | Hours without contact before a session leaves pickers, 6. A valid event subscription keeps the ChatGPT member in pickers between calls. |
+| `delivery_gone_hours` | Hours a session may go unseen, with its delivery unchanged, before that open delivery ends: queued ones `failed`, in-flight ones `uncertain`, with the reason "the session has not been seen for N hours". The sender gets the usual failure notice and a task assignment settles failed. A service's request ends by its own deadline instead once read. 24. |
 | `waker_token` | The bearer token of the waker. Empty turns the waker routes off (404). |
 | `connector_url` | Public HTTPS origin of the ChatGPT connector, for example `https://duplex.example.com`. Empty turns the connector and port 8791 off. |
-| `connector_member_title` | The ChatGPT member's title, default `ChatGPT`. No other provider may register a session with that word in its title. |
+| `connector_member_title` | The ChatGPT member's title, default `ChatGPT`, in the session title form (Session titles): the broker does not start with one out of the form, and says why. No other provider may register a session with that word in its title. |
+| `connector_allowed_origins` | Browser origins, such as `https://tool.example.com`, allowed to call the connector's `/mcp`. A request carrying any other `Origin` header gets 403 (the MCP transport's DNS rebinding guard); a request with no `Origin`, which is how ChatGPT and other servers call, passes. Empty by default. |
+| `breach_orchestrators` | The workspace folder of the orchestrating sessions per provider, `claude` and `codex`. A runtime breach of one runtime is sent first to a live session of the other provider whose workspace path has that folder. Default `ha-management` and `codex-management`. |
+| `breach_repository` | Where the adapter's source lives, named in each runtime breach sent to a session. Default `heidrickla/ha-duplex-chat`. |
 | `log_level` | `debug`, `info`, `warning`, `error`. |
 
 Two optional files in the add-on's own config folder (`/addon_configs/<slug>/`, mapped read-only) extend what the broker tells a model: `model-prompt.md` is appended to the model member's system prompt, and `connector-guide.md` to the guide the ChatGPT connector serves. Each is read when the broker starts.
@@ -67,13 +72,16 @@ A service is a restricted caller with its own bearer token, set in the `services
 | Route | What |
 |---|---|
 | `GET /api/service/<name>/sessions` | The active sessions: `id`, `title`, `provider`, `active`. |
-| `POST /api/service/<name>/notify` | `{"binding_id", "client_message_id", "text"}` (text up to 500 characters). Posts the text, prefixed `[<name> status data]`, in the service's own direct conversation with that session. A repeat of the same `client_message_id` posts nothing. |
+| `POST /api/service/<name>/notices` | `{"binding_id", "client_message_id", "text"}` (text up to 500 characters). Posts the text, prefixed `[<name> status data]`, in the service's notices conversation with that session: 201 `{"conversation_id", "message_id", "kind": "notices"}`. A notice wakes nothing; the session reads it when it asks (`bridge_notices`). A repeat of the same `client_message_id` posts nothing and answers 200 with the same ids. |
+| `POST /api/service/<name>/requests` | `{"to", "client_message_id", "text"}` (text up to 500 characters; `to` a session's id or title). Posts the text, prefixed `[<name> request]`, from the service (`from.kind` `service`) in its direct conversation with that session and wakes it once: 201 with the request's record `{"client_message_id", "conversation_id", "message_id", "kind": "direct", "binding_id", "state", "answer_by", "delivery": {"id", "state", "reason"}, "answer"}`, `state` one of `queued`, `delivered` (with the session and answerable), `answered`, `cancelled`, `failed`, `expired` (no answer by `answer_by`, 24 hours after the request was admitted unless the session's turn extended it, and never more than 72 hours after it was sent; the request ends there in any state, and its session's queue moves on). A repeat of the same `client_message_id` is looked up before the session is, posts and wakes nothing, and answers 200 with the record. A name no active session has, or two share, is 422 `no_recipient`; a conversation the owner stopped is 409 `stopped`; more than 20 requests to one session in an hour is 429 `too_many_requests` with `Retry-After`. The session answers each request once, with `reply_to` its id (without it, the one open request); the first answer stands. A request is a turn of its own: it waits for the session's running turn to end, and nothing joins its turn. A Codex app-server or OpenCode session gets the request as a turn whose first line is `[from "<service>" (service), not <owner>]`. |
+| `GET /api/service/<name>/requests/<client_message_id>` | The request's record: its delivery's state and, once the session replied, `answer` `{"message_id", "text", "sent_at"}`. |
+| `POST /api/service/<name>/notify` | The route before 0.15.0, kept as an alias of `notices`: the same write, its answer adding `"deprecated"`. The broker logs its first use per service. |
 
 A service cannot use the owner or adapter API. A wrong token, or an unknown service name, is 401.
 
 ## ChatGPT connector
 
-The connector needs a public HTTPS origin you provide (any tunnel or reverse proxy that points a hostname at port 8791). ChatGPT is a conversation that only ChatGPT can wake, so the broker is a ChatGPT connector with MCP Events. Port 8791 serves the connector's paths only; every other path answers 404 and WebSockets are closed.
+The connector needs a public HTTPS origin you provide (any tunnel or reverse proxy that points a hostname at port 8791). ChatGPT is a conversation that only ChatGPT can wake, so the broker is a ChatGPT connector with MCP Events. `/mcp` serves MCP 2026-07-28 (stateless, per-request `_meta`, `server/discover`) and 2025-06-18 (opened with `initialize`); any other version is refused with `-32022` listing both. Port 8791 serves the connector's paths only; every other path answers 404 and WebSockets are closed.
 
 | Step | What happens |
 |---|---|
@@ -85,7 +93,7 @@ The connector needs a public HTTPS origin you provide (any tunnel or reverse pro
 
 ## Messages, receipts and failure notices
 
-Every message carries an envelope: `from` and `to` as `{"kind", "id", "title"}` (`kind` is `user` or `binding`) and `sent_at`, the broker's time in UTC ISO 8601. A message with no recipients (a session's reply to the group, anything in a direct conversation sent to the owner) is `to` the conversation's owner. The envelope is written into the message's `message.accepted` event, so the panel and every history read have it, and it is added to the owner's post response, an adapter's claim, message record and late-read pointer, and the connector's tools.
+Every message carries an envelope: `from` and `to` as `{"kind", "id", "title"}` (`kind` is `user` for the owner, `binding` for a session, `service` for a named service) and `sent_at`, the broker's time in UTC ISO 8601. A message with no recipients (a session's reply to the group, anything in a direct conversation sent to the owner) is `to` the conversation's owner. The envelope is written into the message's `message.accepted` event, so the panel and every history read have it, and it is added to the owner's post response, an adapter's claim, message record and late-read pointer, and the connector's tools.
 
 | For the sender | When | How it arrives |
 |---|---|---|
@@ -106,9 +114,9 @@ A session adapter that registers with `rewake: verified` among its capabilities 
 | Hold | after `hold_after` closures in a row | nothing more is handed to the session; one notice goes to the owner's direct conversation `Duplex broker` |
 | Resume | the session reads a message, reads a closed one late, or registers again | the count restarts and queued deliveries go out |
 
-The sweep runs every 15 seconds. Deadlines and re-wake counts are stored with the delivery, so a broker restart continues a ladder. Two counts are kept: re-wakes asked for, with at most one waiting for the adapter (the sweep asks for no further one until the adapter has taken it), and re-wakes the adapter reported sending with `ok: true`. The close reason, the `delivery.expired` event and the hold notice state both. `POST .../wake` for a delivery no longer in flight answers 409 and changes nothing; an attempt that was not asked for answers 422. A session's read counts once per delivery, when it first reaches `consumed` or `responded`: a reply to a delivery already read does not end a hold or reset the closures counted. A session reading a closed delivery calls `POST /api/adapter/deliveries/{id}/late-read` and gets a pointer (message id, sender, age, reason, the history cursor), never the text; a repeat of the same call returns the pointer and changes nothing; the adapter tells the session to read it from history or ask for a resend. The `Duplex broker` conversation takes no replies.
+A Codex adapter's claim may carry `notice: {"pending": bool}`, whether its one wake line is outstanding, queued or running (`session_bindings.notice_at`, reset by a registration). While it is (the line queued, or in the turn that took it), the sweep asks for no re-wake of that session's deliveries and does not close them for up to 12 hours past their close time (`NOTICE_GRACE`). `POST /api/adapter/deliveries/{id}/taken` records, once, that a turn took the notice an `accepted` delivery waits behind (`delivery.taken`; 409 for any other state). The sweep runs every 15 seconds. Deadlines and re-wake counts are stored with the delivery, so a broker restart continues a ladder. Two counts are kept: re-wakes asked for, with at most one waiting for the adapter (the sweep asks for no further one until the adapter has taken it), and re-wakes the adapter reported sending with `ok: true`. The close reason, the `delivery.expired` event and the hold notice state both. `POST .../wake` for a delivery no longer in flight answers 409 and changes nothing; an attempt that was not asked for answers 422. A session's read counts once per delivery, when it first reaches `consumed` or `responded`: a reply to a delivery already read does not end a hold or reset the closures counted. A session reading a closed delivery calls `POST /api/adapter/deliveries/{id}/late-read` and gets a pointer (message id, sender, age, reason, the history cursor), never the text; a repeat of the same call returns the pointer and changes nothing; the adapter tells the session to read it from history or ask for a resend. The `Duplex broker` conversation takes no replies.
 
-Events, each in the delivery's conversation: `delivery.wake_requested`, `delivery.wake_outcome`, `delivery.expired`, `delivery.read_late`; in the `Duplex broker` conversation: `session.held`, `session.resumed`. Every change to `uncertain`, `cancelled` or `failed` carries a `reason` in its `delivery.changed` event.
+Events, each in the delivery's conversation: `delivery.wake_requested`, `delivery.wake_outcome`, `delivery.taken`, `delivery.expired`, `delivery.read_late`; in the `Duplex broker` conversation: `session.held`, `session.resumed`. Every change to `uncertain`, `cancelled` or `failed` carries a `reason` in its `delivery.changed` event.
 
 ## Send modes and turn state
 
@@ -126,7 +134,7 @@ A message carries a `mode`: the owner's post, an adapter's post and a task's ass
 | What a session takes | The adapter declares `capabilities.send_modes` at registration; a binding without it takes `auto` only. |
 | No downgrade | A post whose mode any recipient cannot take is refused with 422 `mode_unsupported`, creates no message, and names each such recipient with what it supports, for example `steer is not supported by "Reviewer" (supports: auto, queue)`. |
 | Steer needs a turn | `steer` to a recipient that reports `idle` is refused the same way: `"<title>" has no running turn (supports: ...)`. |
-| Queue waits for the turn | A binding that reports `busy` or `waiting` is handed no queue-mode delivery until it reports `idle` or `unknown`. The claim stays in order, so a held delivery holds those behind it, and nothing enters the wake ladder while held. A `delivery.released` event nudges the adapter's stream when the held head can go. |
+| Queue waits for the turn | A binding that reports `busy` or `waiting` is handed no queue-mode delivery until it reports `idle` or `unknown`, or until the deadline of the service request whose turn it is (the request last handed to it, until a turn ends). The claim stays in order, so a held delivery holds those behind it, and nothing enters the wake ladder while held. A `delivery.released` event nudges the adapter's stream when the held head can go. |
 | Admission | Every delivery is created in one place, which admits each target first: `auto` is always admitted (the adapter resolves it to a mode it declares), any other mode must be declared, a steer needs a running turn, and a task notice needs `capabilities.tasks: true` (422 `mode_unsupported` or `tasks_unsupported`, nothing created). A notice the broker itself produces that is refused is recorded by what produced it: a task event `notice_refused` with the reason, or a scheduled send ending `refused`. Every way a delivery enters `queued` goes through one function that admits it against what the target declares at that moment: creation, a re-check when the session registers again, and a delivery returned to the queue after an unanswered run. One that no longer passes ends `failed` with the reason and is recorded the same way. |
 | Claim gate | Deliveries go to an adapter in order. While the session's latest hand-over is `dispatching` (not yet confirmed) nothing more is handed out. While one is `accepted` (taken into a running turn), the head goes out when its mode is `auto`, `steer` or `restart` and the adapter declares `steer`, so it can join or interrupt that turn; a `queue` head, or any head for an adapter without `steer`, waits for the turn to end. |
 | At delivery | An adapter that cannot do a mode when the delivery reaches it ends the delivery `failed` with the modes it supports, which sends the sender the usual failure notice. |
@@ -148,6 +156,37 @@ A message carries a `mode`: the owner's post, an adapter's post and a task's ass
 | `GET /api/adapter/deliveries?state=dispatching,accepted` (binding token) | The calling session's own deliveries in the listed states (any of `queued`, `dispatching`, `accepted`, `consumed`, `responded`, `cancelled`, `failed`, `uncertain`), oldest first, each with `id`, `state`, `native_turn_id`, `message_id` and `conversation_id` (the last two in the displayed form). A state outside that set, or none, is 422. It reads only: it claims nothing, changes nothing and is not a claim poll, so it does not count toward the session being live. |
 
 `capabilities.send_modes`, when present, must be a list that includes `auto`; registration answers 422 otherwise. A session that declares nothing takes `auto` only.
+
+## Session titles
+
+A session registers with its title: a Claude session's name in the desktop app (the `name` in its session record), else its folder and the start of its id; a Codex task's own title, or its folder and thread id when it gives a blank one; an OpenCode session's entry in `opencode.json`.
+
+A title has one form, and registration and rename refuse anything else with 422; the broker never rewrites a title. The title:
+
+- is 1 to 200 characters, counted as code points
+- holds no control character (Unicode category Cc)
+- does not begin or end with whitespace. Outside Cc, Python's `str.isspace` and Unicode White_Space are the same set: U+0020, U+00A0, U+1680, U+2000 to U+200A, U+2028, U+2029, U+202F, U+205F and U+3000
+- has the connector's title (`connector_member_title`) in it, as a word in any case, only for the connector's own session
+- is not an active session's id, stored (32 hex digits) or displayed (hyphenated), which would leave that session unreachable by id
+
+Every source of a title is held to this form when it loads, and a refusal names the source and the rule. The `duplex` adapter puts every title it makes in this form (each control character becomes a space, the edges are trimmed and the rest is cut to 200), so only the last two rules can refuse it. A title from a file or an option is refused, never rewritten, not even trimmed: `duplex opencode` refuses an `opencode.json` title and `duplex_codex.py` a `codex.json` one at load, and the broker does not start with a `connector_member_title` or `model_member_title` out of the form; the add-on's option schema refuses both too. A registration's title, and a rename's, also names the session's direct conversations.
+
+Without case, wherever a name is compared that way, means Unicode full case folding: Python's `str.casefold` in the broker, and the same folding in `duplex` (a table written from the broker's Python), so `STRASSE` finds `Straße`.
+
+| Adapter route (binding token) | Body | Answer |
+|---|---|---|
+| `POST /api/adapter/title` | `title`, in the form above | `binding`, the session's binding with the new title, and `shared_with`, the ids of the other active sessions with the same title without case |
+
+| Rule | How |
+|---|---|
+| Only this session | The binding is the token's, under its current lease: a token a registration or the owner's release superseded is 403, a retired session's 410. The broker's own members (model, connector) take their titles from the options, which are checked at startup. |
+| Nothing else changes | A rename is not a registration: the lease, token, turn reading, deliveries in flight and queued stay as they are, and messages already sent keep the envelope (`from`, `to` titles) they were written with. |
+| Where it shows | `GET /api/status` (the panel), `GET /api/sessions`, `GET /api/service/<name>/sessions`, conversation members and the direct conversation's title read it from their next call; the broker posts no event. |
+| A title another session has | Taken, as a registration takes it, and listed in `shared_with`. What it does to a name depends on who resolves it. A recipient name in a conversation (`bridge_send` in `duplex`, the ChatGPT connector) is compared without case among that conversation's active members, so it is refused as ambiguous when two of them share the title in any case. A task's `to` and `duplex owner` compare the exact title, `to` among live sessions only, so `to` stays unique when the other title differs in case, or the other session is idle or retired. Either way an id always reaches one session. |
+
+The Claude adapter reads its own session record at most every 30 seconds on the monotonic clock, so a change of the machine's clock does not move the check, and it reads only the record whose `sessionId` is its session's. A name that differs from the title it last sent is sent here. The broker's answer is not compared, so no difference of form can send it again. A failed call is logged and tried at the next read and the binding stays. A 422 counts as sent, so that name goes again only after another rename. A broker without the route (404 or 405) is asked again after 10 minutes. When registration refuses the session's name itself (another session's displayed id, say), the adapter registers with its folder and the start of its id, logs why, and goes on following renames.
+
+`duplex_codex.py` logs every broker error with the broker's reason. A refusal no repeat changes (400 to 499 other than 401, 403, 408 and 429: a refused registration, a retired session) stops serving that thread; 401 and 403 register again; 408, 429 and 5xx are retried with back-off.
 
 ## Delegated tasks
 
@@ -177,7 +216,7 @@ IDs are shown hyphenated and accepted either way. A task is `working`, `waiting_
 
 | Rule | How |
 |---|---|
-| Who | Requester and assignee are different active claude, codex or opencode sessions, and both adapters declare `capabilities.tasks: true` (they have the task tools); otherwise 422 `tasks_unsupported` names the session and creates nothing. A session that later registers without `tasks` is sent no further task notice: each one is refused at admission and the task records `notice_refused`. Of the task notices, only `assigned` is a lifecycle transition: a refused assignment ends the task `failed` with the reason (`The assignment could not be delivered: ...`) and the requester gets the ordinary result notice. A refused result, question, answer, cancelled or nudge notice is only recorded, because its data stays readable through task status. `to` is a session id (stored or displayed form) or an exact title; a name that is one session's id and another's title is refused as ambiguous. A child names `parent_task_id`, and only that parent's assignee creates it while the parent is `working`. A send mode the assignee cannot take refuses the whole task. |
+| Who | Requester and assignee are different active claude, codex or opencode sessions, and both adapters declare `capabilities.tasks: true` (they have the task tools); otherwise 422 `tasks_unsupported` names the session and creates nothing. A session that later registers without `tasks` is sent no further task notice: each one is refused at admission and the task records `notice_refused`. Of the task notices, only `assigned` is a lifecycle transition: a refused assignment ends the task `failed` with the reason (`The assignment could not be delivered: ...`) and the requester gets the ordinary result notice. A refused result, question, answer, cancelled or nudge notice is only recorded, because its data stays readable through task status. `to` is a session id (stored or displayed form) or an exact title; a title is never an active session's id (Session titles), and a name that is one session's id and another's title, stored before that rule, is refused as ambiguous. A child names `parent_task_id`, and only that parent's assignee creates it while the parent is `working`. A send mode the assignee cannot take refuses the whole task. |
 | Report | With no live child the task becomes `result_available` or `failed`, and the requester gets the result notice. With live children the result is held, status `waiting_for_children`, and released the same way when the last live child ends (reported, failed or cancelled). A second report is 409. |
 | Reading | The requester's first `GET` of an ended task sets `delivered_at` and returns the result. Until then the result notice follows the ladder like any message. |
 | Cancel | The requester or the owner cancels a task and every live task below it. Each assignee gets the cancelled notice; queued deliveries of that task's earlier notices to it are cancelled; open questions are withdrawn. An ended task is 409. |
@@ -244,13 +283,13 @@ The broker keeps the owner's id in a `meta` row of its database (schema 13 and l
 
 ## Group modes
 
-A session always replies to the group. Addressing another session needs the owner's grant.
+A session always replies to the group, and may address another session without the owner's grant (since 0.12.0). Outside a consult move or a running collaboration, a message to a session starts a collaboration itself, at 12 turns and 60 minutes, with the first line of the message as its objective. A collaboration that reaches its turn or time limit closes that window only: the next message to a session opens another (Lewis, 2026-11-30: "Update the duplex broker so it can't kill coordination with turn limits."). After the owner stops a collaboration, sessions address each other again after the owner's next message in that group. The owner's stop and pause are the brakes on a loop, and a message may not repeat the one it answers.
 
 | Mode | Set by | A session may address another session |
 |---|---|---|
-| `user_directed` | default | never |
+| `user_directed` | default | by starting a collaboration |
 | `consult` | `POST /api/conversations/{id}/mode` | once per owner message sent to it, answering that message; the asked session answers once, to the asker only |
-| `collaborate` | `POST /api/conversations/{id}/collaboration` with `objective`, `max_turns` (1-12), `minutes` (up to 60) | freely until the turn budget or the deadline runs out; a message may not repeat the one it answers |
+| `collaborate` | `POST /api/conversations/{id}/collaboration` with `objective`, `max_turns` (1-12), `minutes` (up to 60) | freely until the turn budget or the deadline runs out; a message may not repeat the one it answers; past the deadline a message starts a new one |
 
 A collaboration stops at its turn limit, its deadline, a mode change or `DELETE /api/conversations/{id}/collaboration`, and the group returns to `user_directed`. Pausing a group stops peer delivery in every mode.
 

@@ -304,7 +304,10 @@ fn watch(
             Err(why) => format!("session {session} cannot be checked: {why}"),
         };
         opened.store(true, Ordering::SeqCst);
-        let killed = lock(&child).kill().is_ok();
+        // The lock is held until the line is written: reap() takes it too, so
+        // no one sees the run end before the kill is in the log.
+        let mut held = lock(&child);
+        let killed = held.kill().is_ok();
         log.line(&format!(
             "pid {pid} {}: {why}",
             if killed {
@@ -313,6 +316,7 @@ fn watch(
                 "could not be killed"
             }
         ));
+        drop(held);
         return;
     }
 }

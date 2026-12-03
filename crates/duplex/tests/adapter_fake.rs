@@ -1,11 +1,16 @@
 //! The adapter against a recording broker double that runs in every test run: what each claim
 //! carries, what a delivery it cannot do ends as, and how a Codex task is woken.
 
+mod common;
+
 use duplex_adapter::adapter::Adapter;
 use duplex_adapter::config::AdapterConfig;
-use duplex_adapter::identity::{CodexTask, Participant, SessionIdentity};
+#[cfg(target_os = "linux")]
+use duplex_adapter::identity::GuiConversation;
+use duplex_adapter::identity::{CodexTask, Host, Participant, SessionIdentity};
+use duplex_adapter::runtime::{Clause, Evidence, Exit, Verdict, tell_unbound};
 use duplex_adapter::watch::{Event, Source, Turn, TurnState};
-use duplex_proto::wake::wake_line;
+use duplex_proto::wake::{NOTICE_LINE, wake_line};
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -13,11 +18,32 @@ use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+const UNBOUND: &str = "/api/adapter/unbound";
+const TITLE: &str = "/api/adapter/title";
+const REGISTER: &str = "/api/adapter/register";
+
 /// What the double saw and what it will answer to the next claims.
 #[derive(Default)]
 struct Seen {
     requests: Vec<(String, Value)>,
     claims: VecDeque<Value>,
+    /// The answer to a runtime report; None answers 404, as a broker before the route.
+    runtime: Option<Value>,
+    /// The answer to `GET /api/adapter/binding`.
+    binding: Value,
+    /// Whether `POST /api/adapter/unbound` answers 404, as a broker before the route.
+    refuse_unbound: bool,
+    /// Whether a runtime report answers 500, as a broker that is down.
+    fail_runtime: bool,
+    /// A clause whose runtime report answers 422, as a broker that will never take it.
+    refused_clause: Option<String>,
+    /// The status a title change answers instead of taking the title, if any.
+    title_status: Option<u16>,
+    /// The title a title change answers with, in place of the one sent.
+    title_echo: Option<String>,
+    /// A title registration refuses with 422; while set, a registration it takes keeps the
+    /// title sent.
+    refused_register_title: Option<String>,
 }
 
 struct Broker {
@@ -53,9 +79,23 @@ impl Broker {
                 let path = first.split_whitespace().nth(1).unwrap_or("").to_owned();
                 let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
                 let mut state = shared.lock().unwrap();
-                state.requests.push((path.clone(), body));
+                state.requests.push((path.clone(), body.clone()));
                 let (status, reply) = match path.as_str() {
-                    "/api/adapter/register" => (
+                    REGISTER if state.refused_register_title.is_some() => {
+                        if body["title"] == state.refused_register_title.as_deref().unwrap() {
+                            (
+                                422,
+                                json!({"detail": "a session title cannot be an active session's id"}),
+                            )
+                        } else {
+                            let binding = json!({"id": "b1", "title": body["title"]});
+                            (
+                                201,
+                                json!({"token": "t-1", "binding": binding, "owner_name": "Sam"}),
+                            )
+                        }
+                    }
+                    REGISTER => (
                         201,
                         json!({"token": "t-1", "binding": {"id": "b1", "title": "Builder"}, "owner_name": "Sam"}),
                     ),
@@ -63,6 +103,34 @@ impl Broker {
                         (200, state.claims.pop_front().unwrap_or_else(|| json!({})))
                     }
                     "/api/adapter/limits" => (201, json!({"id": "b1:r1:200", "state": "armed"})),
+                    "/api/adapter/binding" => (200, state.binding.clone()),
+                    UNBOUND if state.refuse_unbound => (404, json!({"detail": "Not Found"})),
+                    "/api/adapter/runtime" if state.fail_runtime => {
+                        (500, json!({"detail": "the broker is down"}))
+                    }
+                    "/api/adapter/runtime"
+                        if state
+                            .refused_clause
+                            .as_deref()
+                            .is_some_and(|clause| body["clause"] == clause) =>
+                    {
+                        (422, json!({"detail": "a verdict it will not take"}))
+                    }
+                    "/api/adapter/runtime" => state.runtime.clone().map_or_else(
+                        || (404, json!({"detail": "Not Found"})),
+                        |answer| (200, answer),
+                    ),
+                    TITLE => state.title_status.map_or_else(
+                        || {
+                            let title = state
+                                .title_echo
+                                .clone()
+                                .map_or_else(|| body["title"].clone(), Value::from);
+                            let binding = json!({"id": "b1", "title": title});
+                            (200, json!({"binding": binding, "shared_with": []}))
+                        },
+                        |status| (status, json!({"detail": "not this title"})),
+                    ),
                     _ => (200, json!({})),
                 };
                 let reply = reply.to_string();
@@ -88,6 +156,36 @@ impl Broker {
 
     fn will_claim(&self, answer: Value) {
         self.seen.lock().unwrap().claims.push_back(answer);
+    }
+
+    fn will_answer_binding(&self, answer: Value) {
+        self.seen.lock().unwrap().binding = answer;
+    }
+
+    fn will_answer_runtime(&self, answer: Value) {
+        self.seen.lock().unwrap().runtime = Some(answer);
+    }
+
+    fn runtime_is_down(&self, down: bool) {
+        self.seen.lock().unwrap().fail_runtime = down;
+    }
+
+    fn refuses_for_good(&self, clause: &str) {
+        self.seen.lock().unwrap().refused_clause = Some(clause.to_owned());
+    }
+
+    /// A title change answers `status`, or takes the title with None.
+    fn will_answer_title(&self, status: Option<u16>) {
+        self.seen.lock().unwrap().title_status = status;
+    }
+
+    /// A title change is taken but answered with `title`, a broker copy in another form.
+    fn will_refuse_registering(&self, title: &str) {
+        self.seen.lock().unwrap().refused_register_title = Some(title.to_owned());
+    }
+
+    fn will_echo_title(&self, title: &str) {
+        self.seen.lock().unwrap().title_echo = Some(title.to_owned());
     }
 }
 
@@ -136,6 +234,35 @@ impl Source for Watched {
     }
 }
 
+/// A session reader that holds the start-check verdicts for the registration and the run-check
+/// verdicts for the first watch, each given out once.
+struct Verdicts {
+    start: Vec<(Clause, Verdict)>,
+    run: Vec<(Clause, Verdict)>,
+}
+
+impl Source for Verdicts {
+    fn sample(&mut self) -> (Turn, Vec<Event>) {
+        (Turn::of(TurnState::Idle), Vec::new())
+    }
+
+    fn peek_turn(&mut self) -> Turn {
+        Turn::of(TurnState::Idle)
+    }
+
+    fn start_contract(&mut self) -> Vec<(Clause, Verdict)> {
+        std::mem::take(&mut self.start)
+    }
+
+    fn contract(&mut self) -> Vec<(Clause, Verdict)> {
+        std::mem::take(&mut self.run)
+    }
+}
+
+fn breach(what: &'static str) -> Verdict {
+    Verdict::Breach(Evidence::new(what, None, ""))
+}
+
 fn claude() -> Participant {
     let env = HashMap::from([
         ("CLAUDE_CODE_SESSION_ID".to_owned(), "s-1".to_owned()),
@@ -169,7 +296,7 @@ fn adapter_reading(broker: &Broker, source: Box<dyn Source>) -> (Adapter, Arc<Mu
         source,
         Box::new(move |text| {
             record.lock().unwrap().push(text.to_owned());
-            Ok(())
+            Ok(Exit::clean())
         }),
     );
     adapter.register().expect("registered");
@@ -196,6 +323,39 @@ fn delivery(mode: &str) -> Value {
 const CLAIM: &str = "/api/adapter/claim";
 const STATE: &str = "/api/adapter/deliveries/d1/state";
 
+#[cfg(target_os = "linux")]
+#[test]
+fn gui_registration_claims_only_during_receive_and_never_wakes() {
+    let broker = Broker::start();
+    let config = AdapterConfig {
+        broker_url: broker.url.clone(),
+        enrollment_token: "enroll".into(),
+        poll_seconds: 0.1,
+        token_dir: None,
+    };
+    let adapter = Adapter::with_parts(
+        config,
+        Participant::Gui(GuiConversation {
+            id: "0063b1c0-7632-447f-aacf-6cdd6fa58a39".into(),
+            workspace: "/workspace".into(),
+        }),
+        std::env::temp_dir(),
+        Box::new(Turns::of(&[Turn::UNKNOWN])),
+        Box::new(|_| panic!("a GUI conversation has no unattended wake")),
+    );
+    adapter.register().unwrap();
+    assert!(broker.bodies(CLAIM).is_empty());
+    let registered = broker.bodies(REGISTER);
+    assert_eq!(registered[0]["provider"], "antigravity");
+    assert_eq!(registered[0]["capabilities"]["delivery"], "on_demand");
+    assert!(registered[0]["capabilities"].get("rewake").is_none());
+    broker.will_claim(delivery("auto"));
+    let received = adapter.receive_on_demand(None, None).unwrap();
+    assert_eq!(received.len(), 1);
+    assert_eq!(broker.bodies(CLAIM)[0]["pull"], true);
+    assert_eq!(broker.bodies(STATE).last().unwrap()["state"], "consumed");
+}
+
 #[test]
 fn every_claim_carries_the_turn_read_just_before_it_numbered_in_order_and_from_one_after_a_registration()
  {
@@ -206,6 +366,9 @@ fn every_claim_carries_the_turn_read_just_before_it_numbered_in_order_and_from_o
         Turn::waiting("permission_prompt"),
     ]);
     let (adapter, _) = adapter(&broker, &turns);
+    let registration = broker.bodies(REGISTER);
+    assert_eq!(registration[0]["capabilities"]["rewake"], "verified");
+    assert!(registration[0]["capabilities"].get("delivery").is_none());
     for _ in 0..3 {
         assert!(!adapter.poll_once().unwrap());
     }
@@ -332,12 +495,7 @@ fn fake_codex(dir: &Path) -> PathBuf {
         )
     };
     let path = dir.join(name);
-    std::fs::write(&path, body).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    common::write_executable(&path, body);
     path
 }
 
@@ -366,4 +524,1421 @@ fn a_codex_task_is_woken_with_codex_queue_resume_for_its_thread() {
     ] {
         assert!(recorded.contains(part), "{part} missing from {recorded}");
     }
+}
+
+/// A Codex adapter on `broker` whose every wake ends as `exit` and `stderr`, counting wakes.
+/// The binary named does not exist, so registration probes nothing and finds no version.
+fn codex_adapter(broker: &Broker, exit: i32, stderr: &'static str) -> (Adapter, Arc<Mutex<usize>>) {
+    let config = AdapterConfig {
+        broker_url: broker.url.clone(),
+        enrollment_token: "enroll".to_owned(),
+        poll_seconds: 0.1,
+        token_dir: None,
+    };
+    let task = CodexTask {
+        thread_id: "t-9".to_owned(),
+        title_text: "Task".to_owned(),
+        cwd: "/work".to_owned(),
+        codex_argv: vec!["duplex-test-no-such-codex".to_owned()],
+    };
+    let wakes = Arc::new(Mutex::new(0));
+    let count = Arc::clone(&wakes);
+    let mut adapter = Adapter::with_parts(
+        config,
+        Participant::Codex(task),
+        std::env::temp_dir(),
+        Box::new(Turns::of(&[Turn::of(TurnState::Idle)])),
+        Box::new(move |_| {
+            *count.lock().unwrap() += 1;
+            Ok(Exit {
+                code: Some(exit),
+                stderr: stderr.to_owned(),
+            })
+        }),
+    );
+    adapter.wake_retry = std::time::Duration::ZERO;
+    adapter.register().expect("registered");
+    (adapter, wakes)
+}
+
+const REFUSED: &str = "error: unexpected argument '--resume' found\n\nUsage: codex queue [OPTIONS] --thread <THREAD> --message <TEXT>\n";
+
+#[test]
+fn a_breached_wake_requeues_instead_of_failing() {
+    let broker = Broker::start();
+    broker.will_answer_runtime(json!({"requeued": true}));
+    let (adapter, wakes) = codex_adapter(&broker, 2, REFUSED);
+    broker.will_claim(delivery("auto"));
+    assert!(
+        !adapter.poll_once().unwrap(),
+        "a requeued delivery is not claimed again at once"
+    );
+    assert!(broker.bodies(STATE).is_empty(), "never ended failed");
+    let reports = broker.bodies("/api/adapter/runtime");
+    assert_eq!(reports.len(), 2, "the wake exercised both queue clauses");
+    let of = |clause: &str| reports.iter().find(|r| r["clause"] == clause).unwrap();
+    let flags = of("codex.queue.flags");
+    assert_eq!(flags["verdict"], "breach");
+    assert_eq!(flags["delivery_id"], "d1");
+    assert_eq!(flags["evidence"]["exit"], 2);
+    assert!(
+        flags["evidence"]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("error: unexpected argument '--resume' found")
+    );
+    let stderr = of("codex.queue.stderr");
+    assert_eq!(
+        stderr["verdict"], "pass",
+        "the refusal is the stderr reading"
+    );
+    assert!(stderr.get("delivery_id").is_none());
+    assert_eq!(*wakes.lock().unwrap(), 1, "a breach is not tried again");
+    assert!(adapter.status()["runtime_contract"]["codex"]["warning"].is_string());
+}
+
+#[test]
+fn a_broker_without_the_runtime_route_gets_the_delivery_failed_as_before() {
+    let broker = Broker::start();
+    let (adapter, _) = codex_adapter(&broker, 2, REFUSED);
+    broker.will_claim(delivery("auto"));
+    assert!(adapter.poll_once().unwrap());
+    let failed = broker.bodies(STATE);
+    assert_eq!(failed[0]["state"], "failed");
+    assert!(
+        failed[0]["reason"]
+            .as_str()
+            .unwrap()
+            .starts_with("wake failed: codex queue refused an argument the wake passes (exit 2)"),
+        "{}",
+        failed[0]["reason"]
+    );
+    // The 404 is remembered: the next breach is not sent to a broker without the route.
+    broker.will_claim(delivery("auto"));
+    adapter.poll_once().unwrap();
+    assert_eq!(broker.bodies("/api/adapter/runtime").len(), 1);
+}
+
+#[test]
+fn a_fault_is_reported_tried_again_and_ends_the_delivery_failed() {
+    let broker = Broker::start();
+    broker.will_answer_runtime(json!({"requeued": true}));
+    let (adapter, wakes) = codex_adapter(&broker, 1, "Error: thread t-9 not found");
+    broker.will_claim(delivery("auto"));
+    assert!(adapter.poll_once().unwrap());
+    assert_eq!(*wakes.lock().unwrap(), 2);
+    let reports = broker.bodies("/api/adapter/runtime");
+    assert_eq!(reports.len(), 2, "each sighting is reported");
+    assert!(
+        reports
+            .iter()
+            .all(|r| r["verdict"] == "fault" && r.get("delivery_id").is_none())
+    );
+    assert_eq!(broker.bodies(STATE)[0]["state"], "failed");
+}
+
+fn client(broker: &Broker) -> duplex_proto::BrokerClient {
+    duplex_proto::BrokerClient::new(&broker.url, std::time::Duration::from_secs(5))
+}
+
+fn vars(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+    pairs
+        .iter()
+        .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+        .collect()
+}
+
+#[test]
+fn a_claude_host_without_its_inbox_reports_an_unbound_breach() {
+    let env = vars(&[("CLAUDECODE", "1"), ("CLAUDE_CODE_SESSION_ID", "s-1")]);
+    let host = Host::detect(&env, Some("claude.exe"));
+    assert_eq!(host, Host::Claude);
+    let broker = Broker::start();
+    assert!(tell_unbound(
+        &client(&broker),
+        "enroll",
+        host,
+        &env,
+        &|| "2.1.330".to_owned()
+    ));
+    assert_eq!(
+        broker.bodies(UNBOUND),
+        [json!({
+            "provider": "claude",
+            "runtime_version": "2.1.330",
+            "adapter_version": env!("CARGO_PKG_VERSION"),
+            "clause": "claude.inbox.accepts",
+            "verdict": "breach",
+            "evidence": {
+                "observed": "Claude Code gave the server no usable inbox",
+                "exit": null,
+                "text": "missing: CLAUDE_CODE_MESSAGING_SOCKET, CLAUDE_CODE_MESSAGING_TOKEN",
+            },
+        })]
+    );
+
+    // A broker before the route answers 404: the report is dropped and nothing fails.
+    let older = Broker::start();
+    older.seen.lock().unwrap().refuse_unbound = true;
+    assert!(!tell_unbound(
+        &client(&older),
+        "enroll",
+        host,
+        &env,
+        &|| "2.1.330".to_owned()
+    ));
+    assert_eq!(older.bodies(UNBOUND).len(), 1);
+
+    // A Claude host with its whole inbox binds instead, and reports nothing here.
+    let whole = vars(&[
+        ("CLAUDECODE", "1"),
+        ("CLAUDE_CODE_SESSION_ID", "s-1"),
+        ("CLAUDE_CODE_MESSAGING_SOCKET", "/tmp/x.sock"),
+        ("CLAUDE_CODE_MESSAGING_TOKEN", "t"),
+    ]);
+    let bound = Broker::start();
+    assert!(!tell_unbound(
+        &client(&bound),
+        "enroll",
+        host,
+        &whole,
+        &|| "2.1.330".to_owned()
+    ));
+    assert!(bound.bodies(UNBOUND).is_empty());
+}
+
+#[test]
+fn an_unidentified_host_reports_nothing() {
+    // Claude's inbox variables without Claude Code's own mark, under a parent that is not
+    // Codex: neither host is inferred from the other's absence.
+    let env = vars(&[("CLAUDE_CODE_SESSION_ID", "s-1")]);
+    let host = Host::detect(&env, Some("node.exe"));
+    assert_eq!(host, Host::Unknown);
+    assert_eq!(Host::detect(&HashMap::new(), None), Host::Unknown);
+    assert_eq!(
+        Host::detect(&HashMap::new(), Some("codex.exe")),
+        Host::Codex
+    );
+    let broker = Broker::start();
+    let never = || -> String { panic!("an unidentified host looks nothing up") };
+    assert!(!tell_unbound(
+        &client(&broker),
+        "enroll",
+        host,
+        &env,
+        &never
+    ));
+    assert!(!tell_unbound(
+        &client(&broker),
+        "enroll",
+        Host::Codex,
+        &env,
+        &never
+    ));
+    assert!(broker.seen.lock().unwrap().requests.is_empty());
+}
+
+#[test]
+fn the_registration_carries_start_check_results_only() {
+    let broker = Broker::start();
+    let source = Verdicts {
+        start: vec![
+            (Clause::ClaudeTranscriptTurnEnd, breach("no turn mark")),
+            (
+                Clause::ClaudeTranscriptLimit,
+                breach("never judged at start"),
+            ),
+        ],
+        run: Vec::new(),
+    };
+    let (_adapter, _) = adapter_reading(&broker, Box::new(source));
+    let registered = broker.bodies("/api/adapter/register");
+    let contract = &registered[0]["adapter"]["contract"];
+    assert_eq!(contract["claude.transcript.turn_end"]["verdict"], "breach");
+    assert_eq!(
+        contract["claude.transcript.limit"]["verdict"], "unchecked",
+        "a clause with no start check carries no start result: {contract}"
+    );
+    assert!(
+        broker.bodies("/api/adapter/runtime").is_empty(),
+        "a start result is not a run-time report"
+    );
+}
+
+#[test]
+fn a_run_time_report_carries_only_a_clause_with_a_run_check() {
+    let broker = Broker::start();
+    broker.will_answer_runtime(json!({"breach": null, "requeued": false}));
+    let source = Verdicts {
+        start: Vec::new(),
+        run: vec![
+            (
+                Clause::ClaudeTranscriptLimit,
+                breach("checked only at start"),
+            ),
+            (Clause::ClaudeRecordStatus, breach("a status")),
+        ],
+    };
+    let (adapter, _) = adapter_reading(&broker, Box::new(source));
+    adapter.watch_once();
+    let reports = broker.bodies("/api/adapter/runtime");
+    let clauses: Vec<&str> = reports
+        .iter()
+        .map(|r| r["clause"].as_str().unwrap())
+        .collect();
+    assert_eq!(clauses, ["claude.record.status"], "{reports:?}");
+}
+
+#[test]
+fn the_status_shows_the_broker_s_breaches_and_tolerates_an_older_broker() {
+    let broker = Broker::start();
+    let (adapter, _) = codex_adapter(&broker, 0, "");
+    broker.will_answer_binding(json!({"adapter_behind": false}));
+    let mut older = adapter.status();
+    adapter.standing(&mut older);
+    let codex = &older["runtime_contract"]["codex"];
+    assert_eq!(
+        codex["open_breaches"],
+        "unknown: the broker does not report them"
+    );
+    assert!(codex.get("warning").is_none(), "{codex}");
+    assert_eq!(older["adapter_behind"], false);
+    assert_eq!(
+        older["runtime_hold"], "unknown: the broker does not report it",
+        "a broker with no runtime_hold has not said it holds nothing"
+    );
+
+    broker.will_answer_binding(json!({"adapter_behind": false, "runtime_hold": null, "runtime_breaches": [
+        {"id": "r1", "runtime": "codex", "runtime_version": "0.173.0", "clause": "codex.queue.stderr",
+         "check": "run", "state": "open", "transitions": 1, "reporters": ["b9"], "fixed_in": null, "count": 3}
+    ]}));
+    let mut status = adapter.status();
+    adapter.standing(&mut status);
+    let codex = &status["runtime_contract"]["codex"];
+    assert_eq!(codex["open_breaches"][0]["id"], "r1");
+    assert_eq!(codex["open_breaches"][0]["check"], "run");
+    assert_eq!(codex["standing"], "contract breached");
+    assert!(
+        codex["warning"]
+            .as_str()
+            .unwrap()
+            .contains("codex.queue.stderr"),
+        "{codex}"
+    );
+    assert!(status["runtime_hold"].is_null(), "{status}");
+}
+
+/// The status with what the double last answered to the binding read.
+fn standing_of(adapter: &Adapter) -> Value {
+    let mut status = adapter.status();
+    adapter.standing(&mut status);
+    status
+}
+
+#[test]
+fn a_fixed_breach_stands_only_for_an_adapter_older_than_the_fix() {
+    let broker = Broker::start();
+    let (adapter, _) = codex_adapter(&broker, 0, "");
+    let fixed = |fixed_in: &str, state: &str| {
+        json!({"id": "r1", "runtime": "codex", "runtime_version": "0.173.0",
+               "clause": "codex.queue.flags", "check": "start", "state": state,
+               "transitions": 2, "reporters": ["b9"], "fixed_in": fixed_in, "closed_by": null})
+    };
+    // Fixed in an adapter this one is at or past: listed, warning nothing.
+    broker.will_answer_binding(
+        json!({"runtime_hold": null, "runtime_breaches": [fixed("0.1.0", "fixed")]}),
+    );
+    let status = standing_of(&adapter);
+    let codex = &status["runtime_contract"]["codex"];
+    assert_eq!(codex["open_breaches"], json!([]), "{codex}");
+    assert_eq!(codex["fixed_breaches"][0]["id"], "r1");
+    assert!(codex.get("warning").is_none(), "{codex}");
+    assert_ne!(codex["standing"], "contract breached", "{codex}");
+
+    // Fixed in a newer adapter: this one is below the floor and still breached.
+    broker.will_answer_binding(
+        json!({"runtime_hold": null, "runtime_breaches": [fixed("99.0.0", "fixed")]}),
+    );
+    let status = standing_of(&adapter);
+    let codex = &status["runtime_contract"]["codex"];
+    assert_eq!(codex["open_breaches"][0]["id"], "r1", "{codex}");
+    assert_eq!(codex["standing"], "contract breached");
+    assert!(
+        codex["warning"]
+            .as_str()
+            .unwrap()
+            .contains("codex.queue.flags, fixed in adapter 99.0.0"),
+        "{codex}"
+    );
+
+    // A broker before the states shows the fix on an open breach the same way.
+    broker.will_answer_binding(json!({"runtime_breaches": [fixed("0.1.0", "open")]}));
+    let status = standing_of(&adapter);
+    assert_eq!(
+        status["runtime_contract"]["codex"]["open_breaches"],
+        json!([])
+    );
+
+    // A closed breach is never one.
+    broker.will_answer_binding(
+        json!({"runtime_hold": null, "runtime_breaches": [fixed("99.0.0", "closed")]}),
+    );
+    let status = standing_of(&adapter);
+    let codex = &status["runtime_contract"]["codex"];
+    assert_eq!(codex["open_breaches"], json!([]), "{codex}");
+    assert_eq!(codex["fixed_breaches"], json!([]), "{codex}");
+}
+
+#[test]
+fn the_status_names_what_holds_the_session() {
+    let broker = Broker::start();
+    let (adapter, _) = codex_adapter(&broker, 0, "");
+    broker.will_answer_binding(json!({"runtime_breaches": [], "runtime_hold": {
+        "kind": "floor", "floor_id": "f1", "clause": "codex.queue.flags", "min_adapter": "99.0.0"}}));
+    let status = standing_of(&adapter);
+    let hold = &status["runtime_hold"];
+    assert_eq!(hold["floor_id"], "f1");
+    assert_eq!(hold["min_adapter"], "99.0.0");
+    assert!(
+        hold["reason"]
+            .as_str()
+            .unwrap()
+            .contains("older than 99.0.0"),
+        "{hold}"
+    );
+
+    broker.will_answer_binding(json!({"runtime_breaches": [], "runtime_hold": {
+        "kind": "breach", "breach_id": "r1", "clause": "codex.queue.flags"}}));
+    let status = standing_of(&adapter);
+    let hold = &status["runtime_hold"];
+    assert_eq!(hold["breach_id"], "r1");
+    assert!(
+        hold["reason"]
+            .as_str()
+            .unwrap()
+            .contains("messages wait queued"),
+        "{hold}"
+    );
+}
+
+fn reports_of(broker: &Broker, clause: &str) -> Vec<Value> {
+    broker
+        .bodies("/api/adapter/runtime")
+        .into_iter()
+        .filter(|r| r["clause"] == clause)
+        .collect()
+}
+
+#[test]
+fn a_successful_codex_wake_passes_both_queue_clauses_and_a_repeat_says_nothing() {
+    let broker = Broker::start();
+    broker.will_answer_runtime(json!({"breach": null, "requeued": false}));
+    let (adapter, _) = codex_adapter(&broker, 0, "");
+    for id in 1..=2 {
+        broker.will_claim(delivery_n(id));
+    }
+    assert!(adapter.poll_once().unwrap());
+    assert!(adapter.poll_once().unwrap());
+    for clause in ["codex.queue.flags", "codex.queue.stderr"] {
+        let sent = reports_of(&broker, clause);
+        assert_eq!(sent.len(), 1, "{clause}: a repeated pass is not sent again");
+        assert_eq!(sent[0]["verdict"], "pass", "{clause}");
+    }
+}
+
+#[test]
+fn a_wake_the_codex_queue_fails_another_way_is_a_stderr_fault_and_no_flags_report() {
+    let broker = Broker::start();
+    broker.will_answer_runtime(json!({"breach": null, "requeued": false}));
+    let (adapter, _) = codex_adapter(&broker, 1, "Error: thread t-9 not found");
+    broker.will_claim(delivery_n(1));
+    adapter.poll_once().unwrap();
+    assert!(reports_of(&broker, "codex.queue.flags").is_empty());
+    assert!(
+        reports_of(&broker, "codex.queue.stderr")
+            .iter()
+            .all(|r| r["verdict"] == "fault")
+    );
+}
+
+#[test]
+fn a_verdict_the_broker_did_not_accept_stays_queued_and_goes_with_the_next_sample() {
+    let broker = Broker::start();
+    broker.runtime_is_down(true);
+    let source = Verdicts {
+        start: Vec::new(),
+        run: vec![(Clause::ClaudeRecordStatus, breach("a status"))],
+    };
+    let (adapter, _) = adapter_reading(&broker, Box::new(source));
+    adapter.watch_once();
+    assert_eq!(broker.bodies("/api/adapter/runtime").len(), 1, "tried");
+    assert_eq!(adapter.status()["runtime_unsent"], 1);
+    // The reader gives each verdict once: the second sample has nothing new, and still sends it.
+    broker.runtime_is_down(false);
+    broker.will_answer_runtime(json!({"breach": null, "requeued": false}));
+    adapter.watch_once();
+    let sent = broker.bodies("/api/adapter/runtime");
+    assert_eq!(sent.len(), 2, "{sent:?}");
+    assert_eq!(sent[1]["clause"], "claude.record.status");
+    assert_eq!(sent[1]["verdict"], "breach");
+    assert_eq!(adapter.status()["runtime_unsent"], 0);
+    adapter.watch_once();
+    assert_eq!(
+        broker.bodies("/api/adapter/runtime").len(),
+        2,
+        "accepted once"
+    );
+}
+
+#[test]
+fn a_broker_without_the_route_keeps_the_verdict_queued() {
+    let broker = Broker::start();
+    let source = Verdicts {
+        start: Vec::new(),
+        run: vec![(Clause::ClaudeRecordStatus, breach("a status"))],
+    };
+    let (adapter, _) = adapter_reading(&broker, Box::new(source));
+    adapter.watch_once();
+    adapter.watch_once();
+    assert_eq!(
+        broker.bodies("/api/adapter/runtime").len(),
+        1,
+        "the retry window holds the next post"
+    );
+    assert_eq!(adapter.status()["runtime_unsent"], 1, "kept, not dropped");
+}
+
+#[test]
+fn a_verdict_the_broker_refuses_for_good_is_dropped_and_blocks_no_other_clause() {
+    let broker = Broker::start();
+    broker.will_answer_runtime(json!({"breach": null, "requeued": false}));
+    broker.refuses_for_good("codex.queue.flags");
+    let task = CodexTask {
+        thread_id: "t-9".to_owned(),
+        title_text: "Task".to_owned(),
+        cwd: "/work".to_owned(),
+        codex_argv: vec!["duplex-test-no-such-codex".to_owned()],
+    };
+    let adapter = Adapter::with_parts(
+        AdapterConfig {
+            broker_url: broker.url.clone(),
+            enrollment_token: "enroll".to_owned(),
+            poll_seconds: 0.1,
+            token_dir: None,
+        },
+        Participant::Codex(task),
+        std::env::temp_dir(),
+        Box::new(Turns::of(&[Turn::of(TurnState::Idle)])),
+        Box::new(|_| {
+            Ok(Exit {
+                code: Some(2),
+                stderr: REFUSED.to_owned(),
+            })
+        }),
+    );
+    broker.will_claim(delivery_n(1));
+    adapter.poll_once().unwrap();
+    assert_eq!(adapter.status()["runtime_unsent"], 2);
+    adapter.register().unwrap();
+    adapter.watch_once();
+    adapter.watch_once();
+    assert_eq!(
+        reports_of(&broker, "codex.queue.flags").len(),
+        1,
+        "refused once, never sent again"
+    );
+    assert_eq!(
+        reports_of(&broker, "codex.queue.stderr").len(),
+        1,
+        "the clause after it still went"
+    );
+    assert_eq!(adapter.status()["runtime_unsent"], 0);
+}
+
+#[test]
+fn a_verdict_made_before_the_session_is_bound_is_sent_once_it_is() {
+    let broker = Broker::start();
+    broker.will_answer_runtime(json!({"breach": null, "requeued": false}));
+    let task = CodexTask {
+        thread_id: "t-9".to_owned(),
+        title_text: "Task".to_owned(),
+        cwd: "/work".to_owned(),
+        codex_argv: vec!["duplex-test-no-such-codex".to_owned()],
+    };
+    let adapter = Adapter::with_parts(
+        AdapterConfig {
+            broker_url: broker.url.clone(),
+            enrollment_token: "enroll".to_owned(),
+            poll_seconds: 0.1,
+            token_dir: None,
+        },
+        Participant::Codex(task),
+        std::env::temp_dir(),
+        Box::new(Turns::of(&[Turn::of(TurnState::Idle)])),
+        Box::new(|_| {
+            Ok(Exit {
+                code: Some(2),
+                stderr: REFUSED.to_owned(),
+            })
+        }),
+    );
+    broker.will_claim(delivery_n(1));
+    adapter.poll_once().unwrap();
+    assert!(broker.bodies("/api/adapter/runtime").is_empty());
+    assert_eq!(
+        adapter.status()["runtime_unsent"],
+        2,
+        "the flags breach and the stderr pass wait"
+    );
+    adapter.register().unwrap();
+    adapter.watch_once();
+    let flags = reports_of(&broker, "codex.queue.flags");
+    assert_eq!(
+        (flags.len(), flags[0]["verdict"].clone()),
+        (1, json!("breach"))
+    );
+    assert_eq!(adapter.status()["runtime_unsent"], 0);
+}
+
+fn delivery_n(n: u32) -> Value {
+    json!({
+        "delivery": {"id": format!("d{n}")},
+        "message": {"id": format!("m{n}"), "mode": "auto", "text": format!("text {n}")},
+        "conversation": {"kind": "direct"},
+    })
+}
+
+fn state_of(n: u32) -> String {
+    format!("/api/adapter/deliveries/d{n}/state")
+}
+
+/// What a Codex thread's rollout and queue show, as a test sets them.
+struct View {
+    events: Vec<Event>,
+    idle_since: Option<f64>,
+    queued: Option<bool>,
+}
+
+/// Codex's queue holds the notice until a test says otherwise.
+#[derive(Clone)]
+struct Thread(Arc<Mutex<View>>);
+
+impl Default for Thread {
+    fn default() -> Self {
+        Self(Arc::new(Mutex::new(View {
+            events: Vec::new(),
+            idle_since: None,
+            queued: Some(true),
+        })))
+    }
+}
+
+impl Thread {
+    fn takes(&self, at: f64) {
+        self.0
+            .lock()
+            .unwrap()
+            .events
+            .push(Event::NoticeTaken { at });
+    }
+
+    fn idle_since(&self, at: Option<f64>) {
+        self.0.lock().unwrap().idle_since = at;
+    }
+
+    /// Whether Codex's own queue holds the notice; None leaves it unread, as a store the
+    /// adapter cannot open does.
+    fn queue_holds(&self, held: Option<bool>) {
+        self.0.lock().unwrap().queued = held;
+    }
+}
+
+impl Source for Thread {
+    fn sample(&mut self) -> (Turn, Vec<Event>) {
+        let events = std::mem::take(&mut self.0.lock().unwrap().events);
+        (Turn::of(TurnState::Idle), events)
+    }
+
+    fn peek_turn(&mut self) -> Turn {
+        Turn::of(TurnState::Idle)
+    }
+
+    fn idle_since(&mut self) -> Option<f64> {
+        self.0.lock().unwrap().idle_since
+    }
+
+    fn notice_queued(&mut self) -> Option<bool> {
+        self.0.lock().unwrap().queued
+    }
+}
+
+type Woken = Arc<Mutex<Vec<String>>>;
+type Now = Arc<Mutex<f64>>;
+
+/// What a test sets for the wake: whether `codex queue` fails, and how often it was tried.
+#[derive(Clone, Default)]
+struct Down(Arc<Mutex<(bool, u32)>>);
+
+impl Down {
+    fn set(&self, down: bool) {
+        self.0.lock().unwrap().0 = down;
+    }
+
+    fn tries(&self) -> u32 {
+        self.0.lock().unwrap().1
+    }
+}
+
+/// A Codex adapter on `broker` reading `thread`, its wake recorded and its clock set by the test.
+fn notice_adapter(broker: &Broker, thread: &Thread) -> (Adapter, Woken, Now) {
+    let (adapter, woken, now, _) = failing_notice_adapter(broker, thread);
+    (adapter, woken, now)
+}
+
+/// The same, with a wake the test can make fail.
+fn failing_notice_adapter(broker: &Broker, thread: &Thread) -> (Adapter, Woken, Now, Down) {
+    broker.will_answer_runtime(json!({"breach": null, "requeued": false}));
+    let task = CodexTask {
+        thread_id: "t-9".to_owned(),
+        title_text: "Task".to_owned(),
+        cwd: "/work".to_owned(),
+        codex_argv: vec!["duplex-test-no-such-codex".to_owned()],
+    };
+    let woken: Woken = Arc::default();
+    let record = Arc::clone(&woken);
+    let down = Down::default();
+    let gate = down.clone();
+    let now: Now = Arc::new(Mutex::new(1000.0));
+    let clock = Arc::clone(&now);
+    let mut adapter = Adapter::with_parts(
+        AdapterConfig {
+            broker_url: broker.url.clone(),
+            enrollment_token: "enroll".to_owned(),
+            poll_seconds: 0.1,
+            token_dir: None,
+        },
+        Participant::Codex(task),
+        std::env::temp_dir(),
+        Box::new(thread.clone()),
+        Box::new(move |text| {
+            let mut gate = gate.0.lock().unwrap();
+            if gate.0 {
+                gate.1 += 1;
+                return Ok(Exit {
+                    code: Some(1),
+                    stderr: "the queue is gone\n".to_owned(),
+                });
+            }
+            record.lock().unwrap().push(text.to_owned());
+            Ok(Exit::clean())
+        }),
+    );
+    adapter.wake_retry = std::time::Duration::ZERO;
+    adapter.clock = Box::new(move || *clock.lock().unwrap());
+    adapter.register().expect("registered");
+    (adapter, woken, now, down)
+}
+
+/// Moves the test clock on and samples the thread once.
+fn tick(adapter: &Adapter, now: &Now, seconds: f64) {
+    *now.lock().unwrap() += seconds;
+    adapter.watch_once();
+}
+
+fn drains(broker: &Broker) -> Vec<Value> {
+    reports_of(broker, "codex.queue.drains")
+}
+
+/// Delivery 1 is woken for, its line taken by a turn that ends unread, the line after it taken
+/// by another that ends unread: two lines sent, none left in the queue, d1 still unread.
+fn two_lines_ended_unread(broker: &Broker, thread: &Thread, adapter: &Adapter, now: &Now) {
+    broker.will_claim(delivery_n(1));
+    adapter.poll_once().unwrap();
+    thread.takes(1000.5);
+    adapter.watch_once();
+    *now.lock().unwrap() = 1010.0;
+    thread.idle_since(Some(1009.0));
+    adapter.watch_once();
+    thread.takes(1011.0);
+    thread.idle_since(Some(1020.0));
+    adapter.watch_once();
+    adapter.watch_once();
+}
+
+#[test]
+fn twenty_messages_while_a_notice_is_pending_make_one_codex_queue_call() {
+    let broker = Broker::start();
+    let (adapter, woken, _) = notice_adapter(&broker, &Thread::default());
+    for n in 1..=20 {
+        broker.will_claim(delivery_n(n));
+        assert!(adapter.poll_once().unwrap());
+    }
+    assert_eq!(
+        *woken.lock().unwrap(),
+        [NOTICE_LINE],
+        "one line, naming no message"
+    );
+    for n in 1..=20 {
+        assert_eq!(
+            broker.bodies(&state_of(n)),
+            [json!({"state": "accepted", "reason": "queued"})],
+            "d{n} waits queued behind the notice"
+        );
+    }
+    let claims = broker.bodies(CLAIM);
+    assert_eq!(claims[0]["notice"], json!({"pending": false}));
+    assert_eq!(claims[1]["notice"], json!({"pending": true}));
+    assert_eq!(adapter.status()["notice"], "queued");
+}
+
+#[test]
+fn a_read_consumes_every_message_it_returns_and_leaves_the_queued_line_where_it_is() {
+    let broker = Broker::start();
+    let (adapter, woken, _) = notice_adapter(&broker, &Thread::default());
+    broker.will_claim(delivery_n(1));
+    assert!(adapter.poll_once().unwrap());
+    // The broker hands out the rest as each is read.
+    for n in 2..=20 {
+        broker.will_claim(delivery_n(n));
+    }
+    let entries = adapter.receive(None, None).unwrap();
+    assert_eq!(entries.len(), 20, "one read drains the queue");
+    for n in 1..=20 {
+        let states: Vec<Value> = broker
+            .bodies(&state_of(n))
+            .iter()
+            .map(|b| b["state"].clone())
+            .collect();
+        assert_eq!(states.last(), Some(&json!("consumed")), "d{n}: {states:?}");
+    }
+    assert_eq!(woken.lock().unwrap().len(), 1, "a read needs no wake");
+    assert_eq!(
+        adapter.status()["notice"],
+        "queued",
+        "the line is still in the thread's queue"
+    );
+    assert_eq!(adapter.status()["pending"], 0);
+}
+
+#[test]
+fn a_read_while_the_line_is_queued_leaves_it_and_later_messages_add_no_line() {
+    let broker = Broker::start();
+    let thread = Thread::default();
+    let (adapter, woken, _) = notice_adapter(&broker, &thread);
+    broker.will_claim(delivery_n(1));
+    adapter.poll_once().unwrap();
+    // The session reads in a turn of its own while the line waits in the queue.
+    assert_eq!(adapter.receive(None, None).unwrap().len(), 1);
+    for n in 2..=5 {
+        broker.will_claim(delivery_n(n));
+        adapter.poll_once().unwrap();
+    }
+    assert_eq!(*woken.lock().unwrap(), [NOTICE_LINE], "no line stacked");
+    let claims = broker.bodies(CLAIM);
+    assert_eq!(claims.last().unwrap()["notice"], json!({"pending": true}));
+    // The turn that takes the line is the one this line woke.
+    thread.takes(1001.0);
+    adapter.watch_once();
+    assert_eq!(adapter.status()["notice"], "taken");
+    assert_eq!(broker.bodies("/api/adapter/deliveries/d5/taken").len(), 1);
+}
+
+#[test]
+fn a_ladder_rewake_adds_no_line_for_a_codex_session() {
+    let broker = Broker::start();
+    let (adapter, woken, _) = notice_adapter(&broker, &Thread::default());
+    broker.will_claim(delivery_n(1));
+    adapter.poll_once().unwrap();
+    broker.will_claim(json!({"rewake": {
+        "delivery_id": "d1", "message_id": "m1", "conversation_id": "c1",
+        "conversation_kind": "direct", "attempt": 1, "limit": 3}}));
+    assert!(adapter.poll_once().unwrap());
+    assert_eq!(woken.lock().unwrap().len(), 1, "the notice stands alone");
+    let outcome = broker.bodies("/api/adapter/deliveries/d1/wake");
+    assert_eq!(outcome[0]["ok"], false);
+    assert_eq!(outcome[0]["error"], "a notice is already outstanding");
+}
+
+#[test]
+fn unread_mail_gets_a_new_line_when_the_turn_that_took_the_last_one_ends_and_two_at_most() {
+    let broker = Broker::start();
+    let thread = Thread::default();
+    let (adapter, woken, now) = notice_adapter(&broker, &thread);
+    broker.will_claim(delivery_n(1));
+    adapter.poll_once().unwrap();
+    // A turn takes the notice and is still running: the delivery is told it was taken.
+    thread.takes(1000.5);
+    adapter.watch_once();
+    assert_eq!(
+        broker.bodies("/api/adapter/deliveries/d1/taken").len(),
+        1,
+        "said once"
+    );
+    assert_eq!(adapter.status()["notice"], "taken");
+    assert_eq!(woken.lock().unwrap().len(), 1, "no new line while it runs");
+    assert_eq!(drains(&broker).last().unwrap()["verdict"], "pass");
+    // The turn ends without a read: the line is over and a new one goes out for the mail.
+    *now.lock().unwrap() = 1010.0;
+    thread.idle_since(Some(1009.0));
+    adapter.watch_once();
+    adapter.watch_once();
+    assert_eq!(*woken.lock().unwrap(), [NOTICE_LINE, NOTICE_LINE]);
+    assert_eq!(adapter.status()["notice"], "queued");
+    // That one is taken and ends unread too: a sample sends no third.
+    thread.takes(1011.0);
+    thread.idle_since(Some(1020.0));
+    adapter.watch_once();
+    adapter.watch_once();
+    assert_eq!(woken.lock().unwrap().len(), 2, "two lines between reads");
+    assert_eq!(adapter.status()["notice"], Value::Null);
+    assert_eq!(
+        broker.bodies("/api/adapter/deliveries/d1/taken").len(),
+        2,
+        "each notice taken is said"
+    );
+}
+
+#[test]
+fn new_mail_after_two_lines_ended_unread_still_gets_a_line() {
+    let broker = Broker::start();
+    let thread = Thread::default();
+    let (adapter, woken, now) = notice_adapter(&broker, &thread);
+    two_lines_ended_unread(&broker, &thread, &adapter, &now);
+    assert_eq!(woken.lock().unwrap().len(), 2);
+    broker.will_claim(delivery_n(2));
+    assert!(adapter.poll_once().unwrap());
+    assert_eq!(
+        woken.lock().unwrap().len(),
+        3,
+        "a delivery just claimed is woken for"
+    );
+    assert_eq!(adapter.status()["notice"], "queued");
+}
+
+#[test]
+fn a_ladder_rewake_sends_a_line_when_none_is_in_the_queue() {
+    let broker = Broker::start();
+    let thread = Thread::default();
+    let (adapter, woken, now) = notice_adapter(&broker, &thread);
+    two_lines_ended_unread(&broker, &thread, &adapter, &now);
+    broker.will_claim(json!({"rewake": {
+        "delivery_id": "d1", "message_id": "m1", "conversation_id": "c1",
+        "conversation_kind": "direct", "attempt": 1, "limit": 3}}));
+    assert!(adapter.poll_once().unwrap());
+    assert_eq!(
+        woken.lock().unwrap().len(),
+        3,
+        "the ladder asked for a wake"
+    );
+    let outcome = broker.bodies("/api/adapter/deliveries/d1/wake");
+    assert_eq!(outcome[0]["ok"], true);
+}
+
+#[test]
+fn a_read_gives_the_session_a_fresh_allowance_of_lines() {
+    let broker = Broker::start();
+    let thread = Thread::default();
+    let (adapter, woken, now) = notice_adapter(&broker, &thread);
+    two_lines_ended_unread(&broker, &thread, &adapter, &now);
+    broker.will_claim(delivery_n(2));
+    broker.will_claim(delivery_n(3));
+    // A read that holds one entry puts the second delivery back, unread.
+    let one = |shown: &[Value]| shown.len() <= 1;
+    assert_eq!(adapter.receive(Some(&one), None).unwrap().len(), 1);
+    assert_eq!(
+        woken.lock().unwrap().len(),
+        3,
+        "the read ended the two-line limit, so what it left unread gets a line"
+    );
+    assert_eq!(adapter.status()["notice"], "queued");
+}
+
+#[test]
+fn a_line_that_failed_to_send_is_tried_again_by_a_sample_and_not_in_between() {
+    let broker = Broker::start();
+    let thread = Thread::default();
+    let (adapter, woken, now, down) = failing_notice_adapter(&broker, &thread);
+    broker.will_claim(delivery_n(1));
+    adapter.poll_once().unwrap();
+    thread.takes(1000.5);
+    adapter.watch_once();
+    // The turn ends unread and the next line cannot be sent.
+    down.set(true);
+    *now.lock().unwrap() = 1010.0;
+    thread.idle_since(Some(1009.0));
+    adapter.watch_once();
+    assert_eq!(adapter.status()["notice"], Value::Null, "no line is queued");
+    assert_eq!(woken.lock().unwrap().len(), 1);
+    // The broker is told so: its ladder will ask for a wake.
+    assert!(!adapter.poll_once().unwrap());
+    assert_eq!(
+        broker.bodies(CLAIM).last().unwrap()["notice"],
+        json!({"pending": false})
+    );
+    // A read that leaves a delivery unread tries at once, and fails the same way.
+    *now.lock().unwrap() = 1020.0;
+    broker.will_claim(delivery_n(2));
+    broker.will_claim(delivery_n(3));
+    let one = |shown: &[Value]| shown.len() <= 1;
+    assert_eq!(adapter.receive(Some(&one), None).unwrap().len(), 1);
+    assert_eq!(adapter.status()["notice"], Value::Null);
+    let tries = down.tries();
+    // Samples inside the wait leave the queue command alone.
+    tick(&adapter, &now, 10.0);
+    assert_eq!(down.tries(), tries, "not again at once");
+    // The queue works again: the next sample past the wait sends the line.
+    down.set(false);
+    tick(&adapter, &now, 25.0);
+    assert_eq!(woken.lock().unwrap().len(), 2);
+    assert_eq!(adapter.status()["notice"], "queued");
+}
+
+/// 2026-12-02: the desktop removed a queued notice mid-turn without a turn taking it; the adapter
+/// held the phantom line, sent no other, and breached the drains on a line that was not there.
+#[test]
+fn a_notice_that_leaves_the_codex_queue_untaken_is_replaced_and_breaches_nothing() {
+    let broker = Broker::start();
+    let thread = Thread::default();
+    let (adapter, woken, now) = notice_adapter(&broker, &thread);
+    broker.will_claim(delivery_n(1));
+    adapter.poll_once().unwrap();
+    tick(&adapter, &now, 2.0);
+    assert_eq!(adapter.status()["notice"], "queued");
+    // The row goes and no turn shows taking it; a rollout line can lag the row, so it waits.
+    thread.queue_holds(Some(false));
+    thread.idle_since(Some(1003.0));
+    // The first sample without it, at 1004, starts the wait; 1032 is 28 s into it.
+    for _ in 0..15 {
+        tick(&adapter, &now, 2.0);
+    }
+    assert_eq!(
+        woken.lock().unwrap().len(),
+        1,
+        "28 s: a turn may still show taking it"
+    );
+    tick(&adapter, &now, 2.0);
+    assert_eq!(
+        woken.lock().unwrap().len(),
+        2,
+        "a new line for the unread delivery"
+    );
+    assert_eq!(adapter.status()["notice"], "queued");
+    assert!(
+        adapter.status()["last_error"]
+            .as_str()
+            .unwrap()
+            .contains("left the Codex queue")
+    );
+    // Idle seconds without the line in Codex's queue never counted toward the drains.
+    thread.queue_holds(Some(true));
+    for _ in 0..30 {
+        tick(&adapter, &now, 2.0);
+    }
+    assert!(drains(&broker).is_empty(), "{:?}", drains(&broker));
+}
+
+/// A turn starts before Codex deletes the row, and the rollout can show it later still: a take
+/// inside the wait is a take, not a loss.
+#[test]
+fn a_take_the_rollout_shows_after_the_row_went_is_not_a_loss() {
+    let broker = Broker::start();
+    let thread = Thread::default();
+    let (adapter, woken, now) = notice_adapter(&broker, &thread);
+    broker.will_claim(delivery_n(1));
+    adapter.poll_once().unwrap();
+    tick(&adapter, &now, 2.0);
+    thread.queue_holds(Some(false));
+    for _ in 0..5 {
+        tick(&adapter, &now, 2.0);
+    }
+    thread.takes(1003.0);
+    tick(&adapter, &now, 2.0);
+    assert_eq!(adapter.status()["notice"], "taken");
+    for _ in 0..30 {
+        tick(&adapter, &now, 2.0);
+    }
+    assert_eq!(woken.lock().unwrap().len(), 1, "taken, not lost");
+}
+
+/// Where Codex's queue cannot be read, the line stays outstanding and the drains judge nothing.
+#[test]
+fn an_unreadable_codex_queue_keeps_the_line_and_judges_no_drains() {
+    let broker = Broker::start();
+    let thread = Thread::default();
+    thread.queue_holds(None);
+    let (adapter, woken, now) = notice_adapter(&broker, &thread);
+    broker.will_claim(delivery_n(1));
+    adapter.poll_once().unwrap();
+    thread.idle_since(Some(1001.0));
+    for _ in 0..120 {
+        tick(&adapter, &now, 2.0);
+    }
+    assert_eq!(woken.lock().unwrap().len(), 1);
+    assert_eq!(adapter.status()["notice"], "queued");
+    assert!(drains(&broker).is_empty(), "{:?}", drains(&broker));
+}
+
+#[test]
+fn a_notice_no_turn_takes_within_120_idle_seconds_breaches_the_drains() {
+    let broker = Broker::start();
+    let thread = Thread::default();
+    let (adapter, _, now) = notice_adapter(&broker, &thread);
+    broker.will_claim(delivery_n(1));
+    adapter.poll_once().unwrap();
+    thread.idle_since(Some(1010.0));
+    // The first sample only starts the count; each next one adds the 2 s since.
+    for _ in 0..60 {
+        tick(&adapter, &now, 2.0);
+    }
+    assert!(drains(&broker).is_empty(), "118 s is within the wait");
+    tick(&adapter, &now, 2.0);
+    tick(&adapter, &now, 2.0);
+    let sent = drains(&broker);
+    assert_eq!(sent.len(), 1, "reported once: {sent:?}");
+    assert_eq!(sent[0]["verdict"], "breach");
+    let text = sent[0]["evidence"]["text"].as_str().unwrap();
+    for part in ["1000", "1010", "t-9"] {
+        assert!(text.contains(part), "{part} missing from {text}");
+    }
+    // A turn that does take it later passes the clause.
+    thread.takes(1140.0);
+    adapter.watch_once();
+    assert_eq!(drains(&broker).last().unwrap()["verdict"], "pass");
+}
+
+#[test]
+fn time_the_machine_slept_does_not_count_toward_the_drains_wait() {
+    let broker = Broker::start();
+    let thread = Thread::default();
+    let (adapter, _, now) = notice_adapter(&broker, &thread);
+    broker.will_claim(delivery_n(1));
+    adapter.poll_once().unwrap();
+    thread.idle_since(Some(1010.0));
+    tick(&adapter, &now, 2.0);
+    // An hour passes between two samples: one gap of the loop's own pace is counted, not the hour.
+    tick(&adapter, &now, 3600.0);
+    tick(&adapter, &now, 2.0);
+    assert!(drains(&broker).is_empty(), "the sleep is not an idle wait");
+    // The wait goes on from there: 8 s counted so far, 112 s more make 120.
+    for _ in 0..55 {
+        tick(&adapter, &now, 2.0);
+    }
+    assert!(drains(&broker).is_empty());
+    tick(&adapter, &now, 2.0);
+    assert_eq!(drains(&broker).len(), 1);
+}
+
+#[test]
+fn a_turn_that_runs_restarts_the_drains_wait() {
+    let broker = Broker::start();
+    let thread = Thread::default();
+    let (adapter, _, now) = notice_adapter(&broker, &thread);
+    broker.will_claim(delivery_n(1));
+    adapter.poll_once().unwrap();
+    thread.idle_since(Some(1010.0));
+    for _ in 0..40 {
+        tick(&adapter, &now, 2.0);
+    }
+    // Another turn runs, then the thread is idle again: the count starts over.
+    thread.idle_since(None);
+    tick(&adapter, &now, 2.0);
+    thread.idle_since(Some(1200.0));
+    for _ in 0..40 {
+        tick(&adapter, &now, 2.0);
+    }
+    assert!(drains(&broker).is_empty(), "78 s since the restart");
+}
+
+#[test]
+fn deliveries_a_read_leaves_unread_wait_behind_the_line_still_queued() {
+    let broker = Broker::start();
+    let (adapter, woken, _) = notice_adapter(&broker, &Thread::default());
+    broker.will_claim(delivery_n(1));
+    adapter.poll_once().unwrap();
+    broker.will_claim(delivery_n(2));
+    broker.will_claim(delivery_n(3));
+    // A reply that holds one entry: the second delivery is put back, unread.
+    let one = |shown: &[Value]| shown.len() <= 1;
+    let entries = adapter.receive(Some(&one), None).unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(
+        *woken.lock().unwrap(),
+        [NOTICE_LINE],
+        "the first line is still queued and wakes the session for what the read left"
+    );
+    assert_eq!(
+        broker.bodies(&state_of(2)),
+        [json!({"state": "accepted", "reason": "queued"})]
+    );
+    assert_eq!(adapter.status()["notice"], "queued");
+    assert_eq!(adapter.status()["pending"], 1);
+}
+
+/// A home folder holding the Claude session records a test writes, removed with it.
+struct Home(PathBuf);
+
+impl Home {
+    fn new(name: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("duplex-title-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".claude").join("sessions")).unwrap();
+        Self(dir)
+    }
+
+    /// Writes `~/.claude/sessions/<pid>.json`, as Claude Code keeps it for each process.
+    fn record(&self, pid: &str, record: &Value) {
+        let path = self
+            .0
+            .join(".claude")
+            .join("sessions")
+            .join(format!("{pid}.json"));
+        std::fs::write(path, record.to_string()).unwrap();
+    }
+}
+
+impl Drop for Home {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// The adapter's two clocks as a test drives them: the wall clock and the monotonic one.
+struct Clocks {
+    wall: Now,
+    monotonic: Arc<Mutex<std::time::Instant>>,
+}
+
+impl Clocks {
+    /// Moves both clocks on and samples the session once.
+    fn step(&self, adapter: &Adapter, seconds: f64) {
+        *self.wall.lock().unwrap() += seconds;
+        *self.monotonic.lock().unwrap() += std::time::Duration::from_secs_f64(seconds);
+        adapter.watch_once();
+    }
+}
+
+/// The Claude session `s-1` in process 22, on `broker`, reading its records under `home`, its
+/// clocks set by the test. The fake broker registers every session as "Builder".
+fn titled_adapter(broker: &Broker, home: &Home) -> (Adapter, Clocks) {
+    let env = HashMap::from([
+        ("CLAUDE_CODE_SESSION_ID".to_owned(), "s-1".to_owned()),
+        ("CLAUDE_PID".to_owned(), "22".to_owned()),
+        (
+            "CLAUDE_CODE_MESSAGING_SOCKET".to_owned(),
+            "/tmp/none.sock".to_owned(),
+        ),
+        ("CLAUDE_CODE_MESSAGING_TOKEN".to_owned(), "inbox".to_owned()),
+    ]);
+    let identity = Participant::Claude(SessionIdentity::from_env(&env).expect("a session"));
+    let clocks = Clocks {
+        wall: Arc::new(Mutex::new(1000.0)),
+        monotonic: Arc::new(Mutex::new(std::time::Instant::now())),
+    };
+    let mut adapter = Adapter::with_parts(
+        AdapterConfig {
+            broker_url: broker.url.clone(),
+            enrollment_token: "enroll".to_owned(),
+            poll_seconds: 0.1,
+            token_dir: None,
+        },
+        identity,
+        home.0.clone(),
+        Box::new(Turns::of(&[Turn::of(TurnState::Idle)])),
+        Box::new(|_| Ok(Exit::clean())),
+    );
+    let wall = Arc::clone(&clocks.wall);
+    adapter.clock = Box::new(move || *wall.lock().unwrap());
+    let monotonic = Arc::clone(&clocks.monotonic);
+    adapter.monotonic = Box::new(move || *monotonic.lock().unwrap());
+    adapter.register().expect("registered");
+    (adapter, clocks)
+}
+
+fn titles_sent(broker: &Broker) -> Vec<Value> {
+    broker
+        .bodies(TITLE)
+        .into_iter()
+        .map(|b| b["title"].clone())
+        .collect()
+}
+
+#[test]
+fn a_rename_in_the_session_record_retitles_the_binding_without_registering_again() {
+    let broker = Broker::start();
+    let home = Home::new("rename");
+    home.record("22", &json!({"sessionId": "s-1", "name": "Builder"}));
+    let (adapter, clocks) = titled_adapter(&broker, &home);
+    clocks.step(&adapter, 2.0);
+    assert!(titles_sent(&broker).is_empty(), "the title it registered");
+
+    // Sent in its normal form: control characters out, edges trimmed.
+    home.record(
+        "22",
+        &json!({"sessionId": "s-1", "name": "  Reviewer\u{1f} "}),
+    );
+    clocks.step(&adapter, 2.0);
+    assert!(titles_sent(&broker).is_empty(), "read at most every 30 s");
+    clocks.step(&adapter, 30.0);
+    assert_eq!(titles_sent(&broker), [json!("Reviewer")]);
+    assert_eq!(adapter.title(), "Reviewer");
+    assert_eq!(adapter.status()["title"], "Reviewer");
+    assert_eq!(adapter.binding_id(), "b1");
+    assert_eq!(broker.bodies(REGISTER).len(), 1, "no registration again");
+
+    clocks.step(&adapter, 30.0);
+    assert_eq!(titles_sent(&broker).len(), 1, "the name was sent");
+}
+
+#[test]
+fn a_name_the_broker_answers_in_another_form_is_not_sent_again() {
+    let broker = Broker::start();
+    let home = Home::new("echo");
+    home.record("22", &json!({"sessionId": "s-1", "name": "Builder"}));
+    let (adapter, clocks) = titled_adapter(&broker, &home);
+    broker.will_echo_title("reviewer, as the broker keeps it");
+    home.record("22", &json!({"sessionId": "s-1", "name": "Reviewer"}));
+    for _ in 0..4 {
+        clocks.step(&adapter, 30.0);
+    }
+    assert_eq!(titles_sent(&broker), [json!("Reviewer")]);
+}
+
+#[test]
+fn the_title_check_keeps_its_cadence_when_the_wall_clock_steps_back() {
+    let broker = Broker::start();
+    let home = Home::new("wall");
+    home.record("22", &json!({"sessionId": "s-1", "name": "Builder"}));
+    let (adapter, clocks) = titled_adapter(&broker, &home);
+    clocks.step(&adapter, 2.0);
+    // The machine's clock is set back an hour; the monotonic clock goes on.
+    *clocks.wall.lock().unwrap() -= 3600.0;
+    home.record("22", &json!({"sessionId": "s-1", "name": "Reviewer"}));
+    clocks.step(&adapter, 30.0);
+    assert_eq!(titles_sent(&broker), [json!("Reviewer")]);
+}
+
+#[test]
+fn a_broker_without_the_title_route_is_asked_again_after_ten_minutes() {
+    asked_again_after_ten_minutes(404);
+}
+
+#[test]
+fn a_broker_that_takes_no_post_at_the_title_route_is_asked_again_after_ten_minutes() {
+    asked_again_after_ten_minutes(405);
+}
+
+fn asked_again_after_ten_minutes(status: u16) {
+    let broker = Broker::start();
+    let home = Home::new(&format!("old-{status}"));
+    home.record("22", &json!({"sessionId": "s-1", "name": "Builder"}));
+    let (adapter, clocks) = titled_adapter(&broker, &home);
+    home.record("22", &json!({"sessionId": "s-1", "name": "Reviewer"}));
+    broker.will_answer_title(Some(status));
+    clocks.step(&adapter, 2.0);
+    assert_eq!(titles_sent(&broker).len(), 1);
+    for _ in 0..19 {
+        clocks.step(&adapter, 30.0);
+    }
+    assert_eq!(titles_sent(&broker).len(), 1, "570 s on");
+    assert!(adapter.is_registered());
+    broker.will_answer_title(None);
+    clocks.step(&adapter, 30.0);
+    assert_eq!(titles_sent(&broker).len(), 2, "600 s on");
+    assert_eq!(adapter.title(), "Reviewer");
+}
+
+#[test]
+fn a_record_of_another_session_or_with_no_name_retitles_nothing() {
+    let broker = Broker::start();
+    let home = Home::new("guard");
+    home.record("22", &json!({"sessionId": "s-1", "name": "Builder"}));
+    let (adapter, clocks) = titled_adapter(&broker, &home);
+    // The pid's file now holds another session: a reused pid, or a stray file.
+    home.record("22", &json!({"sessionId": "s-2", "name": "Not mine"}));
+    clocks.step(&adapter, 30.0);
+    // This session's own record with a blank name, one of control characters, then none.
+    home.record("22", &json!({"sessionId": "s-1", "name": "   "}));
+    clocks.step(&adapter, 30.0);
+    home.record("22", &json!({"sessionId": "s-1", "name": "\u{1c}\t"}));
+    clocks.step(&adapter, 30.0);
+    home.record("22", &json!({"sessionId": "s-1"}));
+    clocks.step(&adapter, 30.0);
+    assert!(titles_sent(&broker).is_empty());
+    assert_eq!(adapter.title(), "Builder");
+}
+
+#[test]
+fn a_failed_retitle_keeps_the_binding_and_is_tried_at_the_next_check() {
+    let broker = Broker::start();
+    let home = Home::new("retry");
+    home.record("22", &json!({"sessionId": "s-1", "name": "Builder"}));
+    let (adapter, clocks) = titled_adapter(&broker, &home);
+    home.record("22", &json!({"sessionId": "s-1", "name": "Reviewer"}));
+    broker.will_answer_title(Some(500));
+    clocks.step(&adapter, 2.0);
+    assert_eq!(titles_sent(&broker).len(), 1);
+    assert!(adapter.is_registered());
+    assert_eq!(adapter.binding_id(), "b1");
+    assert_eq!(adapter.title(), "Builder");
+    clocks.step(&adapter, 2.0);
+    assert_eq!(titles_sent(&broker).len(), 1, "not before the next check");
+    broker.will_answer_title(None);
+    clocks.step(&adapter, 30.0);
+    assert_eq!(titles_sent(&broker).len(), 2);
+    assert_eq!(adapter.title(), "Reviewer");
+    assert_eq!(broker.bodies(REGISTER).len(), 1);
+}
+
+#[test]
+fn a_refused_title_is_not_sent_again_until_the_session_is_renamed() {
+    let broker = Broker::start();
+    let home = Home::new("refused");
+    home.record("22", &json!({"sessionId": "s-1", "name": "Builder"}));
+    let (adapter, clocks) = titled_adapter(&broker, &home);
+    home.record("22", &json!({"sessionId": "s-1", "name": "My ChatGPT"}));
+    broker.will_answer_title(Some(422));
+    clocks.step(&adapter, 2.0);
+    clocks.step(&adapter, 30.0);
+    assert_eq!(titles_sent(&broker), [json!("My ChatGPT")]);
+    assert_eq!(adapter.title(), "Builder");
+    broker.will_answer_title(None);
+    home.record("22", &json!({"sessionId": "s-1", "name": "Reviewer"}));
+    clocks.step(&adapter, 30.0);
+    assert_eq!(
+        titles_sent(&broker),
+        [json!("My ChatGPT"), json!("Reviewer")]
+    );
+    assert_eq!(adapter.title(), "Reviewer");
+}
+
+#[test]
+fn a_runtime_name_registration_refuses_registers_the_fallback_and_renames_still_follow() {
+    let broker = Broker::start();
+    let home = Home::new("fallback");
+    // A restart under a name the broker refuses: another session's displayed id, say.
+    let refused = "0b1d2c3e-4f5a-4b6c-8d7e-9f0a1b2c3d4e";
+    home.record("22", &json!({"sessionId": "s-1", "name": refused}));
+    broker.will_refuse_registering(refused);
+    let (adapter, clocks) = titled_adapter(&broker, &home);
+    let sent: Vec<Value> = broker
+        .bodies(REGISTER)
+        .into_iter()
+        .map(|b| b["title"].clone())
+        .collect();
+    assert_eq!(sent.len(), 2, "{sent:?}");
+    assert_eq!(sent[0], refused);
+    let fallback = sent[1].as_str().unwrap().to_owned();
+    assert!(fallback.ends_with(" s-1"), "{fallback}");
+    assert!(adapter.is_registered());
+    assert_eq!(adapter.title(), fallback);
+    clocks.step(&adapter, 30.0);
+    assert!(
+        titles_sent(&broker).is_empty(),
+        "the refused name is not sent again"
+    );
+    home.record("22", &json!({"sessionId": "s-1", "name": "Reviewer"}));
+    clocks.step(&adapter, 30.0);
+    assert_eq!(titles_sent(&broker), [json!("Reviewer")]);
+    assert_eq!(adapter.title(), "Reviewer");
+    assert_eq!(broker.bodies(REGISTER).len(), 2);
 }

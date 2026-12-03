@@ -1,0 +1,1 @@
+{"runtime": "claude", "version": "2.1.332", "source": "~/.claude/sessions/<pid>.json", "constructed": true, "note": "The record's first write: no status until the session's first state change. Keys as the 2.1.332 registration writes them; a print-mode session held this shape for 0.7 s, and a 2.1.330 one for 0.8 to 1.0 s."}

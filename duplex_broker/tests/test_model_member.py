@@ -6,6 +6,7 @@ import threading
 import time
 import uuid
 from collections.abc import Iterator
+from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
@@ -63,7 +64,8 @@ def router() -> Iterator[FakeRouter]:
     r.close()
 
 
-def make_client(url: str, timeout: float = 5.0, no_thinking: bool = False) -> TestClient:
+@contextmanager
+def make_client(url: str, timeout: float = 5.0, no_thinking: bool = False) -> Iterator[TestClient]:
     store = Store(":memory:")
     app = create_app(
         store,
@@ -76,7 +78,11 @@ def make_client(url: str, timeout: float = 5.0, no_thinking: bool = False) -> Te
             model_no_thinking=no_thinking,
         ),
     )
-    return TestClient(app)
+    try:
+        with TestClient(app) as client:
+            yield client
+    finally:
+        store.close()
 
 
 @pytest.fixture

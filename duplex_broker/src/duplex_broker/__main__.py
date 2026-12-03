@@ -16,7 +16,8 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 
 from .api import Readiness, Settings, create_app
 from .connector import public_path
-from .store import Store
+from .ids import title_problem, uses_name
+from .store import DEFAULT_BINDING_IDLE_HOURS, DEFAULT_DELIVERY_GONE_HOURS, Store
 
 SERVICE_NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,39}\Z")
 
@@ -41,20 +42,72 @@ def services_from(raw: str) -> dict[str, str]:
     return services
 
 
+def origins_from(raw: str) -> frozenset[str]:
+    """The browser origins the connector's /mcp accepts, a JSON list of strings; an origin is compared
+    without a trailing slash and in lower case, as browsers send it."""
+    if not raw.strip():
+        return frozenset()
+    try:
+        entries = json.loads(raw)
+    except ValueError as exc:
+        raise SystemExit(f"DUPLEX_CONNECTOR_ORIGINS is not JSON: {exc}") from exc
+    if not isinstance(entries, list):
+        raise SystemExit("DUPLEX_CONNECTOR_ORIGINS must be a JSON list")
+    return frozenset(o.strip().rstrip("/").lower() for o in map(str, entries) if o.strip())
+
+
+def orchestrators_from(raw: str) -> dict[str, str]:
+    """The breach orchestrators, a JSON object of provider -> workspace folder; empty names are dropped."""
+    if not raw.strip():
+        return {}
+    try:
+        entries = json.loads(raw)
+    except ValueError as exc:
+        raise SystemExit(f"DUPLEX_BREACH_ORCHESTRATORS is not JSON: {exc}") from exc
+    if not isinstance(entries, dict):
+        raise SystemExit("DUPLEX_BREACH_ORCHESTRATORS must be a JSON object")
+    return {str(k): str(v) for k, v in entries.items() if k in ("claude", "codex") and v}
+
+
+def member_titles_from_env() -> tuple[str, str]:
+    """The ChatGPT connector's title and the model member's, each held to the one session title rule at
+    startup, so a title the broker would refuse stops the broker with its reason rather than failing the
+    member's registration later."""
+    titles = []
+    for name, default in (("DUPLEX_CONNECTOR_TITLE", "ChatGPT"), ("DUPLEX_MODEL_MEMBER_TITLE", "Assistant")):
+        title = os.environ.get(name) or default
+        if problem := title_problem(title):
+            raise SystemExit(f"{name} {title!r}: {problem}")
+        titles.append(title)
+    connector, model = titles
+    if uses_name(model, connector):
+        raise SystemExit(
+            f"DUPLEX_MODEL_MEMBER_TITLE {model!r}: only the ChatGPT connector may use {connector!r}"
+        )
+    return connector, model
+
+
 def settings_from_env() -> Settings:
     auth = os.environ.get("DUPLEX_USER_AUTH", "pairing")
     if auth not in ("ingress", "pairing"):
         raise SystemExit(f"DUPLEX_USER_AUTH must be ingress or pairing, got {auth!r}")
     proxies = os.environ.get("DUPLEX_TRUSTED_PROXIES", "172.30.32.2")
+    binding_idle_hours = int(os.environ.get("DUPLEX_BINDING_IDLE_HOURS") or DEFAULT_BINDING_IDLE_HOURS)
+    if binding_idle_hours < 1:
+        raise SystemExit("DUPLEX_BINDING_IDLE_HOURS must be at least 1")
+    delivery_gone_hours = int(os.environ.get("DUPLEX_DELIVERY_GONE_HOURS") or DEFAULT_DELIVERY_GONE_HOURS)
+    if delivery_gone_hours < 1:
+        raise SystemExit("DUPLEX_DELIVERY_GONE_HOURS must be at least 1")
+    connector_title, model_member_title = member_titles_from_env()
     return Settings(
         owner=os.environ.get("DUPLEX_OWNER", "owner"),
         owner_name=os.environ.get("DUPLEX_OWNER_NAME") or "Owner",
-        connector_title=os.environ.get("DUPLEX_CONNECTOR_TITLE") or "ChatGPT",
+        connector_title=connector_title,
         services=services_from(os.environ.get("DUPLEX_SERVICES", "")),
         model_url=os.environ.get("DUPLEX_MODEL_URL", ""),
         model_name=os.environ.get("DUPLEX_MODEL_NAME", ""),
         model_tools_name=os.environ.get("DUPLEX_MODEL_TOOLS_NAME", ""),
-        model_member_title=os.environ.get("DUPLEX_MODEL_MEMBER_TITLE") or "Assistant",
+        model_member_title=model_member_title,
         model_timeout=float(os.environ.get("DUPLEX_MODEL_TIMEOUT") or 90),
         model_actions=os.environ.get("DUPLEX_MODEL_ACTIONS", "false") == "true",
         model_no_thinking=os.environ.get("DUPLEX_MODEL_NO_THINKING", "false") == "true",
@@ -70,7 +123,12 @@ def settings_from_env() -> Settings:
         rewake_interval=float(os.environ.get("DUPLEX_REWAKE_INTERVAL") or 300),
         rewake_limit=int(os.environ.get("DUPLEX_REWAKE_LIMIT") or 3),
         hold_after=int(os.environ.get("DUPLEX_HOLD_AFTER") or 2),
+        binding_idle_hours=binding_idle_hours,
+        delivery_gone_hours=delivery_gone_hours,
         connector_url=os.environ.get("DUPLEX_CONNECTOR_URL", ""),
+        connector_origins=origins_from(os.environ.get("DUPLEX_CONNECTOR_ORIGINS", "")),
+        breach_orchestrators=orchestrators_from(os.environ.get("DUPLEX_BREACH_ORCHESTRATORS", "")),
+        breach_repository=os.environ.get("DUPLEX_BREACH_REPOSITORY") or "heidrickla/ha-duplex-chat",
     )
 
 
@@ -120,6 +178,26 @@ def log_level() -> str:
     return level if level in LOG_LEVELS else "info"
 
 
+class FailuresOnly(logging.Filter):
+    """Keeps uvicorn's access line for a failed request (status 400 and up) and drops the rest: the
+    adapters poll several times a second, which filled the add-on log with 200 lines."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        args = record.args
+        status = args[4] if isinstance(args, tuple) and len(args) == 5 else None
+        return not isinstance(status, int) or status >= 400
+
+
+def open_store(path: Path | str, settings: Settings) -> Store:
+    """The broker's store with the windows the options set."""
+    return Store(
+        path,
+        owner=settings.owner,
+        binding_idle_hours=settings.binding_idle_hours,
+        delivery_gone_hours=settings.delivery_gone_hours,
+    )
+
+
 def main() -> None:
     logging.basicConfig(
         level=log_level().upper(),
@@ -128,7 +206,7 @@ def main() -> None:
     data = Path(os.environ.get("DUPLEX_DATA_DIR", "runtime"))
     data.mkdir(parents=True, exist_ok=True)
     settings = settings_from_env()
-    store = Store(data / "broker.db", owner=settings.owner)
+    store = open_store(data / "broker.db", settings)
     app = create_app(store, settings)
     logging.getLogger("duplex_broker").info(
         "starting: user_auth=%s pairing=%s enrollment=%s data=%s model=%s actions=%s assist_token=%s"
@@ -163,6 +241,9 @@ def main() -> None:
             "ChatGPT connector at %s on port %d", settings.connector_url, port
         )
 
+    if level != "debug":
+        # After uvicorn.Config, which reconfigures its loggers; debug keeps every access line.
+        logging.getLogger("uvicorn.access").addFilter(FailuresOnly())
     asyncio.run(serve(servers))
 
 

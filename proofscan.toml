@@ -1,0 +1,3 @@
+[report]
+# Report unknowns for review without failing the gate.
+unknown_fails = false

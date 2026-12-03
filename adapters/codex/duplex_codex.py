@@ -16,9 +16,9 @@ Each message carries a send mode (auto, queue, steer, restart) that decides how 
 the adapter reports its thread's turn state (busy, idle) to the broker as the app-server's turn/start
 answers and turn notifications change it.
 
-Owner messages and the broker's own notices (a limit resume) become turns; peer messages (from another
-session) are refused: the design delivers peer text only as tool data, never as a prompt, and a
-bridge-managed Codex thread has no such tool yet.
+Owner messages and the broker's own notices (a limit resume) become turns as sent; a service's request and a
+peer session's message go in after a first line naming the sender as not the owner. A turn answers one
+conversation, and a service's request is a turn of its own.
 """
 
 from __future__ import annotations
@@ -30,6 +30,7 @@ import logging
 import os
 import shutil
 import sys
+import unicodedata
 import urllib.error
 import urllib.request
 from collections import deque
@@ -71,6 +72,44 @@ TURN_TIMEOUT = 1800.0
 INTERRUPT_TIMEOUT = 60.0
 # The broker's notices member (duplex_broker.store.BROKER_BINDING_ID): limit resumes come from it.
 BROKER_ID = "broker"
+
+
+# The oldest broker this adapter takes a service's request from: 0.15.6 keeps each request in a turn of its
+# own and names its owner (owner_id). `duplex_proto::contract::SERVICE_FLOOR` is the same; a test holds them
+# equal.
+SERVICE_FLOOR = "0.15.6"
+
+
+def version_key(version: str | None) -> tuple[int, ...]:
+    """A release number as integers to compare; anything unreadable sorts below every release."""
+    try:
+        return tuple(int(part) for part in (version or "").split("."))
+    except ValueError:
+        return ()
+
+
+def escaped(value: str) -> str:
+    """A value for the sender line: a backslash, quote or bracket is escaped with a backslash, and a control
+    or a separator other than the space is written as \\u{hex}, so no value ends the line or the bracket
+    and none can start a second header. `duplex_proto::contract::escaped` is the same."""
+    out = []
+    for c in value:
+        if c in '\\"[]':
+            out.append("\\" + c)
+        elif unicodedata.category(c) == "Cc" or (c.isspace() and c != " "):
+            out.append(f"\\u{{{ord(c):x}}}")
+        else:
+            out.append(c)
+    return "".join(out)
+
+
+def framed_turn(name: str, agent: str, owner: str, text: str) -> str:
+    """A service's or a peer session's message as a turn: a first line naming the sender as not the owner,
+    then the text. The name is quoted and every part escaped, so a title cannot write a header of its own.
+    `duplex_proto::contract::framed_turn` writes the same line."""
+    return f'[from "{escaped(name)}" ({escaped(agent)}), not {escaped(owner)}]\n{text}'
+
+
 BACKOFF = (2.0, 5.0, 15.0, 30.0, 60.0)
 # Ended turn ids kept so a late start answer cannot make its turn active again. One suffices, since a
 # claim handles the last start answer before the next turn/start; the rest is margin for unknown turns.
@@ -218,9 +257,14 @@ class Broker:
                 "authorization": f"Bearer {bearer}",
             },
         )
-        with urllib.request.urlopen(request, timeout=20) as response:
-            raw = response.read()
-            return json.loads(raw) if raw else None
+        try:
+            # nosemgrep: dynamic-urllib-use-detected -- the broker URL comes from the adapter's config
+            with urllib.request.urlopen(request, timeout=20) as response:
+                raw = response.read()
+                return json.loads(raw) if raw else None
+        except urllib.error.HTTPError as err:
+            with err:
+                raise BrokerError(err) from None
 
     async def call(self, method: str, path: str, body: Any = None, bearer: str = "") -> Any:
         return await asyncio.to_thread(self._call, method, path, body, bearer)
@@ -237,6 +281,7 @@ class Waiter:
     delivery_id: str
     conversation_id: str
     message_id: str
+    request: bool = False  # a service's request: answered only from a turn of its own
     # Set once the broker has the delivery as accepted: its result must not overtake that.
     ready: asyncio.Event = field(default_factory=asyncio.Event)
 
@@ -271,6 +316,9 @@ class ManagedThread:
     runs: dict[str, Run] = field(default_factory=dict)
     waiters: dict[str, Waiter] = field(default_factory=dict)  # deliveries this process still owes an end
     seq: int = 0  # the last turn reading sent; the broker applies a reading only if its seq is newer
+    owner_id: str | None = None  # the broker's owner, from registration; None from a broker that does not say
+    owner_name: str = "the owner"  # the owner's display name, from registration, for the sender line
+    broker_version: str | None = None  # from registration; None from a broker before 0.15.6
     # Held while inputs are handled or a reading is taken (pump, claim, registration): each is handled once,
     # in order, and every reading is numbered in the order of the inputs it follows.
     handling: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False)
@@ -288,12 +336,40 @@ class Rejection:
     reason: str
 
 
+class BrokerError(urllib.error.HTTPError):
+    """A broker answer of HTTP 400 or more, with its body read and no open response behind it, so a
+    handler that drops it leaks no file (Python 3.14 warns when an HTTPError is left to the collector)."""
+
+    def __init__(self, err: urllib.error.HTTPError) -> None:
+        super().__init__(err.url, err.code, err.msg, err.hdrs, None)
+        self.body = err.read()
+        self.close()  # the empty stand-in file HTTPError makes; code, msg and hdrs stay readable
+
+
 def refusal(err: urllib.error.HTTPError) -> Rejection:
     try:
-        detail = json.loads(err.read()).get("detail")
-    except (OSError, ValueError, AttributeError):
+        detail = json.loads(getattr(err, "body", b"")).get("detail")
+    except (ValueError, AttributeError):
         detail = None
     return Rejection(err.code, str(detail or f"HTTP {err.code}")[:300])
+
+
+TITLE_MAX = 200
+
+
+def title_problem(title: str) -> str | None:
+    """Why the broker would refuse this session title, or None. The broker's form rule
+    (duplex_broker.ids.title_problem), restated because this adapter runs on the standard library alone;
+    a test holds the two equal."""
+    if not title:
+        return "a session title cannot be empty"
+    if len(title) > TITLE_MAX:
+        return f"a session title is at most {TITLE_MAX} characters"
+    if any(unicodedata.category(c) == "Cc" for c in title):
+        return "a session title cannot hold a control character"
+    if title[0].isspace() or title[-1].isspace():
+        return "a session title cannot begin or end with whitespace"
+    return None
 
 
 class CodexAdapter:
@@ -389,6 +465,9 @@ class CodexAdapter:
             )
             thread.binding_id = result["binding"]["id"]
             thread.token = result["token"]
+            thread.owner_id = result.get("owner_id")
+            thread.owner_name = result.get("owner_name") or "the owner"
+            thread.broker_version = result.get("broker_version")
             self._keep_token(thread)
             thread.seq = 0
             await self._drain(thread)
@@ -493,17 +572,21 @@ class CodexAdapter:
                 thread.idle.set()  # last, so whoever waits on idle finds the state already reported
 
     async def _finish(self, thread: ManagedThread, run: Run) -> None:
-        """Answer the deliveries that rode this turn: one reply per conversation, under its first delivery."""
+        """Answer the deliveries that rode this turn. A turn answers one conversation, under its first
+        delivery there, and a request only from a turn it had alone; any other delivery on it fails with the
+        reason, and the turn's text goes nowhere else."""
         waiters, run.waiters = run.waiters, []
-        groups: dict[str, list[Waiter]] = {}
+        if not waiters:
+            return
+        answered, refused = one_conversation(waiters)
         for waiter in waiters:
-            groups.setdefault(waiter.conversation_id, []).append(waiter)
-        for group in groups.values():
-            for waiter in group:
-                await waiter.ready.wait()
-            await self._answer(thread, run, group)
-            for waiter in group:
-                thread.waiters.pop(waiter.delivery_id, None)
+            await waiter.ready.wait()
+        for waiter in refused:
+            await self._state(thread, waiter.delivery_id, "failed", reason=refused_reason(waiter))
+        if answered:
+            await self._answer(thread, run, answered)
+        for waiter in waiters:
+            thread.waiters.pop(waiter.delivery_id, None)
 
     async def _answer(self, thread: ManagedThread, run: Run, group: list[Waiter]) -> None:
         if run.status == "completed" and run.final:
@@ -544,10 +627,42 @@ class CodexAdapter:
         )
 
     @staticmethod
-    def _is_peer(message: dict[str, Any]) -> bool:
-        """Owner messages and the broker's own notices go into a turn; any other binding is a peer."""
+    def _turn_text(thread: ManagedThread, message: dict[str, Any], conversation: dict[str, Any]) -> str:
+        """The text a message becomes in a turn, or Refused. The owner's messages, known by the owner's id,
+        and the broker's own notices go in as sent. A service's request and a peer session's message go in
+        after a first line naming the sender as not the owner (Lewis, 2026-11-28: duplex working matters
+        more than the proper fix for now); the turn still runs with workspace-write and no approvals.
+        Another user's text never becomes a turn, and no request is taken from a broker below SERVICE_FLOOR
+        or one that names no owner."""
         actor = message["actor"]
-        return not (actor["kind"] == "user" or (actor["kind"] == "binding" and actor["id"] == BROKER_ID))
+        text: str = message["text"]
+        if actor["kind"] == "binding" and actor["id"] == BROKER_ID:
+            return text
+        if actor["kind"] == "user":
+            if thread.owner_id is not None:
+                if actor.get("id") == thread.owner_id:
+                    return text
+                raise Refused("a user other than the owner is not the owner; its text never becomes a turn")
+            # A broker that names no owner stored a service's request as a user's, in the conversation that
+            # names the service; only a conversation that names none holds the owner's messages.
+            if "service" in conversation and conversation["service"] is None:
+                return text
+            raise Refused(
+                "the broker names no owner, so this user's message may be a service's request; it never"
+                f" becomes a turn until the broker is {SERVICE_FLOOR} or newer"
+            )
+        if actor["kind"] == "service":
+            if thread.owner_id is None or version_key(thread.broker_version) < version_key(SERVICE_FLOOR):
+                raise Refused(
+                    f"a service's request is taken only from a broker {SERVICE_FLOOR} or newer that names its"
+                    f" owner; this one is {thread.broker_version or 'older'}"
+                )
+            return framed_turn(actor["id"], "service", thread.owner_name, text)
+        title = message.get("from", {}).get("title") or actor["id"]
+        agent = next(
+            (m.get("provider") for m in conversation.get("members", []) if m.get("id") == actor["id"]), None
+        )
+        return framed_turn(title, agent or "session", thread.owner_name, text)
 
     @staticmethod
     def _input(message: dict[str, Any]) -> dict[str, Any]:
@@ -581,11 +696,24 @@ class CodexAdapter:
                 )
         await asyncio.wait_for(thread.idle.wait(), INTERRUPT_TIMEOUT if interrupt else TURN_TIMEOUT)
 
-    async def _deliver(self, thread: ManagedThread, mode: str, message: dict[str, Any]) -> str:
-        """Put one message into the thread as its send mode says; the id of the turn it joined."""
+    async def _deliver(
+        self, thread: ManagedThread, mode: str, message: dict[str, Any], waiter: Waiter
+    ) -> str:
+        """Put one message into the thread as its send mode says; the id of the turn it joined. It joins a
+        running turn only when that turn holds this conversation's deliveries alone and neither it nor they
+        are a request: a turn answers one conversation, and a request is a turn of its own."""
         running = thread.active
         if mode == "steer" and not running:
             raise Refused(f"steer needs a running turn, and none runs (supports: {', '.join(SEND_MODES)})")
+        riders = thread.runs[running].waiters if running in thread.runs else []
+        if running and not joins(waiter, riders):
+            if mode == "steer":
+                raise Refused(
+                    "the running turn answers another conversation or a service's request, and a turn answers"
+                    " one conversation; send it in queue or auto to have a turn of its own"
+                )
+            if mode == "auto":
+                mode = "queue"
         if running and mode in ("auto", "steer"):
             try:
                 return await self._steer(thread, message, running)
@@ -609,28 +737,25 @@ class CodexAdapter:
         if not claimed:
             return False
         delivery, message = claimed["delivery"], claimed["message"]
-        if self._is_peer(message):
-            await self._state(
-                thread, delivery["id"], "failed", reason="peer messages need the bridge tool path"
-            )
-            log.warning(
-                "refused a peer message to %s: peer delivery needs the bridge tool path",
-                thread.title,
-            )
-            return True
         mode = message.get("mode", "auto")
+        request = message["actor"]["kind"] == "service"
+        # The waiter goes on the turn before the broker hears "accepted", so a lost answer cannot orphan it.
+        waiter = Waiter(delivery["id"], claimed["conversation"]["id"], message["id"], request)
         try:
+            # The turn takes the text as framed; the message keeps its id for the reply.
+            message = {**message, "text": self._turn_text(thread, message, claimed["conversation"])}
             if mode not in SEND_MODES:
                 raise Refused(f"mode {mode} is not supported (supports: {', '.join(SEND_MODES)})")
-            turn_id = await self._deliver(thread, mode, message)
+            if request:
+                mode = "queue"  # a turn of its own, whatever a broker stored
+            turn_id = await self._deliver(thread, mode, message, waiter)
         except Refused as err:
+            log.warning("refused a message to %s: %s", thread.title, err)
             await self._state(thread, delivery["id"], "failed", reason=str(err))
             return True
         except (RpcError, TimeoutError) as err:
             await self._state(thread, delivery["id"], "failed", reason=f"the app-server refused it: {err}")
             return True
-        # The waiter goes on the turn before the broker hears "accepted", so a lost answer cannot orphan it.
-        waiter = Waiter(delivery["id"], claimed["conversation"]["id"], message["id"])
         run = self._run(thread, turn_id)
         run.waiters.append(waiter)
         thread.waiters[waiter.delivery_id] = waiter
@@ -711,6 +836,17 @@ class CodexAdapter:
             except asyncio.CancelledError:
                 raise
             except urllib.error.HTTPError as err:
+                reason = refusal(err).reason
+                if 400 <= err.code < 500 and err.code not in (401, 403, 408, 429):
+                    # A refusal no repeat changes (a refused registration, a retired session): say why, stop.
+                    log.error(
+                        "%s: the broker refused it (HTTP %s): %s; no longer serving it",
+                        thread.title,
+                        err.code,
+                        reason,
+                    )
+                    return
+                log.warning("%s: HTTP %s: %s", thread.title, err.code, reason)
                 if err.code in (401, 403):
                     thread.token = ""
                 unsettled = True
@@ -730,10 +866,42 @@ class CodexAdapter:
             await self.close()
 
 
+def joins(waiter: Waiter, riders: list[Waiter]) -> bool:
+    """Whether a delivery may join a running turn that these deliveries rode: the turn then still answers
+    one conversation and holds no request beside anything else."""
+    return not waiter.request and all(
+        r.conversation_id == waiter.conversation_id and not r.request for r in riders
+    )
+
+
+def one_conversation(waiters: list[Waiter]) -> tuple[list[Waiter], list[Waiter]]:
+    """(the deliveries a turn's text answers, the ones it must not). A turn answers one conversation: the
+    first one there that is not a request, or a request that had the turn alone."""
+    alone = len(waiters) == 1
+    candidates = [w for w in waiters if alone or not w.request]
+    if not candidates:
+        return [], waiters
+    conversation = candidates[0].conversation_id
+    answered = [w for w in candidates if w.conversation_id == conversation]
+    return answered, [w for w in waiters if w not in answered]
+
+
+def refused_reason(waiter: Waiter) -> str:
+    if waiter.request:
+        return (
+            "the turn also held other deliveries, and a service's request is answered only from a turn of"
+            " its own"
+        )
+    return "the turn answered another conversation, and one turn answers one conversation"
+
+
 def load(local: Path = LOCAL) -> tuple[Broker, list[ManagedThread]]:
     adapter = json.loads((local / "adapter.json").read_text(encoding="utf-8"))
     config = json.loads((local / "codex.json").read_text(encoding="utf-8"))
     threads = [ManagedThread(str(t["title"]), str(t["cwd"])) for t in config["threads"]]
+    for i, thread in enumerate(threads):
+        if problem := title_problem(thread.title):
+            raise SystemExit(f"codex.json thread {i} ({thread.title!r}): {problem}")
     return Broker(adapter["broker_url"], adapter["enrollment_token"]), threads
 
 

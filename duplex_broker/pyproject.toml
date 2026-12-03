@@ -4,9 +4,9 @@ build-backend = "hatchling.build"
 
 [project]
 name = "duplex-broker"
-version = "0.11.0"
+version = "0.16.6"
 description = "Conversation broker for duplex-chat: group and direct chat with live Claude Code and Codex sessions"
-requires-python = ">=3.12"
+requires-python = ">=3.14"
 license = "MIT"
 dependencies = [
     "fastapi==0.141.1",
@@ -31,7 +31,7 @@ filterwarnings = ["error"]
 
 [tool.mypy]
 strict = true
-python_version = "3.12"
+python_version = "3.14"
 files = ["src", "tests"]
 
 [tool.ruff]

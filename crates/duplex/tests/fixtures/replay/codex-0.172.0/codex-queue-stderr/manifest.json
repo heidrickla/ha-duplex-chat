@@ -1,0 +1,1 @@
+{"runtime": "codex", "version": "0.172.0", "source": "codex queue stderr", "constructed": true, "note": "unknown-argument.txt is recorded 2026-11-24 from codex-cli 0.172.0 given an argument it does not take (exit 2). resume-warning.txt and active-writer.txt are constructed from the warning text duplex 0.12.3 matched, which the 0.172.0 review found unchanged; ids are examples."}

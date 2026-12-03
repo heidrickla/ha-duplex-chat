@@ -1,0 +1,2 @@
+{"type":"auth","token":"inbox-token"}
+{"type":"user","message":{"role":"user","content":"You've got mail · é"}}
