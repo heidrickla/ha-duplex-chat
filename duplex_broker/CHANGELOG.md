@@ -1,3 +1,8 @@
+## 0.16.7
+
+- The cookie crate is 0.18.3, which clears GHSA-8wcq-xq25-7fhm.
+- No broker behavior or database schema change.
+
 ## 0.16.6
 
 - The README opens with the install commands, the output `duplex setup` prints, the requirements and troubleshooting, names the OpenCode and Antigravity adapters, and shows panel screenshots taken from example data. Development setup and the gates are in `docs/contribution-guide.md`.
