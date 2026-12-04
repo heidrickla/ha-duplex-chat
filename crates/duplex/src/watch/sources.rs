@@ -7,7 +7,7 @@ use super::{
     Event, Limit, MATCHED_CHARS, MAX_RESET_SECONDS, Observed, Source, Turn, TurnState, claude_turn,
 };
 use crate::runtime::{Clause, Observation, Verdict, classify};
-use duplex_proto::wake::NOTICE_LINE;
+use duplex_proto::wake::is_notice_line;
 use jiff::tz::TimeZone;
 use serde_json::Value;
 use std::collections::{HashSet, VecDeque};
@@ -289,10 +289,10 @@ impl Source for ClaudeSource {
 /// Codex's queue store under its home (codex-cli 0.172.0).
 pub const QUEUE_STORE: &str = "queue_1.sqlite";
 
-/// Whether Codex's queue store holds `line` for `thread`, read through a read-only connection.
+/// Whether Codex's queue store holds a Duplex notice for `thread`, through a read-only connection.
 /// None when the store cannot be opened or read, or a row of the thread has a shape this
 /// reader does not know: then nobody can say the line is gone.
-pub fn queue_holds(store: &Path, thread: &str, line: &str) -> Option<bool> {
+pub fn queue_holds(store: &Path, thread: &str) -> Option<bool> {
     use rusqlite::{Connection, OpenFlags};
     if !store.is_file() {
         return None;
@@ -314,7 +314,7 @@ pub fn queue_holds(store: &Path, thread: &str, line: &str) -> Option<bool> {
         .ok()?;
     let mut held = false;
     for payload in payloads {
-        held |= queued_text(&payload)?.trim() == line;
+        held |= is_notice_line(&queued_text(&payload)?);
     }
     Some(held)
 }
@@ -588,7 +588,7 @@ impl CodexSource {
         let mut events = Vec::new();
         if codex_user_line(line) {
             let id = line.pointer("/payload/id").and_then(Value::as_str);
-            if let Some(at) = stamp.filter(|_| codex_user_text(line).trim() == NOTICE_LINE) {
+            if let Some(at) = stamp.filter(|_| is_notice_line(&codex_user_text(line))) {
                 let key = format!("codex\u{1}notice\u{1}{}", id.unwrap_or(""));
                 if !self.seen.contains(&key) && !staged.contains(&key) {
                     staged.insert(key);
@@ -685,7 +685,7 @@ impl Source for CodexSource {
     }
 
     fn notice_queued(&mut self) -> Option<bool> {
-        queue_holds(&self.queue, &self.thread, NOTICE_LINE)
+        queue_holds(&self.queue, &self.thread)
     }
 
     fn start_contract(&mut self) -> Vec<(Clause, Verdict)> {

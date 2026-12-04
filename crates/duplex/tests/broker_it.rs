@@ -48,7 +48,7 @@ struct Harness {
     served: Served,
     _scratch: Scratch,
     owner: String,
-    adapter: Adapter,
+    adapter: Arc<Adapter>,
     woken: Arc<Mutex<Vec<String>>>,
     turn: Arc<Mutex<Turn>>,
     events: Arc<Mutex<Vec<Event>>>,
@@ -101,7 +101,7 @@ fn harness_waking(name: &str, participant: Participant, answer: Exit) -> Harness
         _scratch: scratch,
         served,
         owner,
-        adapter,
+        adapter: Arc::new(adapter),
         woken,
         turn,
         events,
@@ -1134,6 +1134,102 @@ fn a_breached_wake_requeues_instead_of_failing() {
     assert!(!h.adapter.poll_once().unwrap());
     assert_eq!(h.woken.lock().unwrap().len(), 1);
     assert_eq!(h.deliveries(&dm).last().map(String::as_str), Some("queued"));
+
+    let device = h._scratch.0.join("owner.json");
+    std::fs::write(
+        &device,
+        json!({"broker_url": h.served.url, "token": h.owner}).to_string(),
+    )
+    .unwrap();
+    let owner = |args: &[&str]| {
+        let args: Vec<_> = args.iter().map(|arg| (*arg).to_owned()).collect();
+        let mut out = Vec::new();
+        duplex_adapter::owner::run(&args, &mut out, &device).unwrap();
+        serde_json::from_slice::<Value>(&out).unwrap()
+    };
+    assert_eq!(owner(&["runtime-reports"]), breaches);
+    let id = open[0]["id"].as_str().unwrap();
+    let closed = owner(&["runtime-report-close", id]);
+    assert_eq!(closed["id"], id);
+    assert_eq!(closed["state"], "closed");
+    assert_eq!(owner(&["runtime-reports"]), json!([]));
+    assert_eq!(owner(&["runtime-reports", "--all"])[0], closed);
+}
+
+#[test]
+#[ignore = "needs the real broker: DUPLEX_BROKER_PYTHON"]
+fn an_archive_notice_and_other_mail_have_separate_reply_rules() {
+    for regular_mail in [false, true] {
+        let task = CodexTask {
+            thread_id: "01a00000-0000-7000-8000-00000000000a".into(),
+            title_text: "Codex archive notice".into(),
+            cwd: "/work".into(),
+            codex_argv: vec!["codex".into()],
+        };
+        let h = harness("archive-notice", Participant::Codex(task));
+        h.adapter.register().unwrap();
+        let conversation = call(
+            "POST",
+            &h.url("/api/conversations"),
+            &h.owner,
+            Some(json!({"title": "Retired test"})),
+        );
+        let group = conversation["id"].as_str().unwrap();
+        let group_url = h.url(&format!("/api/conversations/{group}"));
+        call(
+            "POST",
+            &format!("{group_url}/members"),
+            &h.owner,
+            Some(json!({"binding_id": h.adapter.binding_id()})),
+        );
+        call("POST", &format!("{group_url}/archive"), &h.owner, None);
+        assert!(h.adapter.poll_once().unwrap());
+        let wake = h.woken.lock().unwrap();
+        assert_eq!(wake.len(), 1);
+        assert!(wake[0].contains("Reply only when needed"), "{wake:?}");
+        drop(wake);
+
+        let direct = regular_mail.then(|| h.say("Please acknowledge this message"));
+        let server = duplex_adapter::mcp::tools::Server::new(json!({"host": "codex"}));
+        server.set(Arc::clone(&h.adapter));
+        let tools = duplex_adapter::mcp::tools::tools();
+        let invoke = |name: &str, arguments: Value| {
+            let response = duplex_adapter::mcp::handle(
+                &server,
+                &tools,
+                &json!({"id": 1, "method": "tools/call", "params": {"name": name, "arguments": arguments}}),
+            )
+            .unwrap();
+            assert_eq!(response["result"]["isError"], false, "{response}");
+            serde_json::from_str::<Value>(
+                response["result"]["content"][0]["text"].as_str().unwrap(),
+            )
+            .unwrap()
+        };
+        let read = invoke("bridge_receive", json!({}));
+        let messages = read["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 1 + usize::from(regular_mail));
+        assert_eq!(messages[0]["notice"]["kind"], "conversation_archived");
+        let guidance = read["note"].as_str().unwrap();
+        assert!(guidance.contains("conversation_archived") && guidance.contains("needs no reply"));
+        if let Some((_, message)) = direct {
+            let regular = &messages[1];
+            assert_eq!(
+                regular["message_id"].as_str().unwrap().replace('-', ""),
+                message
+            );
+            let reply = invoke(
+                "bridge_send",
+                json!({
+                    "conversation_id": regular["conversation"]["id"],
+                    "reply_to": regular["message_id"],
+                    "text": "Received"
+                }),
+            );
+            assert_eq!(reply["answered"], true);
+        }
+        assert_eq!(call("GET", &group_url, &h.owner, None)["archived"], true);
+    }
 }
 
 #[test]

@@ -281,7 +281,8 @@ impl Adapter {
         source: Box<dyn Source>,
         wake: Wake,
     ) -> Self {
-        let client = BrokerClient::new(&config.broker_url, Duration::from_secs(15));
+        let client = BrokerClient::new(&config.broker_url, Duration::from_secs(15))
+            .declaring(identity.declared_client(), Some(identity.native_id()));
         Self {
             config,
             identity,

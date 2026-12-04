@@ -68,7 +68,7 @@ def test_a_schema_11_database_upgrades_in_place(tmp_path: Path, monkeypatch: pyt
 
     check = sqlite3.connect(path)
     assert check.execute("SELECT version FROM schema_version").fetchone()[0] == store_module.SCHEMA_VERSION
-    assert store_module.SCHEMA_VERSION == 22
+    assert store_module.SCHEMA_VERSION == 23
     assert check.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
     assert check.execute("PRAGMA foreign_key_check").fetchall() == []
     # nosemgrep: formatted-sql-query -- table names are fixed literals

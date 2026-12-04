@@ -406,6 +406,13 @@ impl Participant {
         matches!(self, Self::Gui(_))
     }
 
+    /// The client this session declares to the broker (`Estate-Client`), from the estate's name
+    /// table; the session it serves is its `native_id`. The adapter knows both, so it never
+    /// reads them from its process tree, which a Codex app-server shares among threads.
+    pub fn declared_client(&self) -> &'static str {
+        self.provider()
+    }
+
     pub fn native_id(&self) -> &str {
         match self {
             Self::Claude(s) => &s.session_id,
@@ -540,7 +547,7 @@ pub fn missing_inbox_vars(env: &HashMap<String, String>) -> Vec<&'static str> {
 /// What started this MCP server, each known only by its own mark: Claude Code sets
 /// `CLAUDECODE=1` in its children; Codex gives them no variable of its own (measured on
 /// 26.1111), so a Codex host is a parent process named `codex`. Neither is inferred from the
-/// other's absence.
+/// other's absence. A Codex parent wins: Codex started from a Claude session inherits its mark.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Host {
     Claude,
@@ -550,12 +557,12 @@ pub enum Host {
 
 impl Host {
     pub fn detect(env: &HashMap<String, String>, parent_name: Option<&str>) -> Self {
-        if env.get("CLAUDECODE").is_some_and(|v| v == "1") {
-            return Self::Claude;
-        }
         let stem = parent_name.and_then(|n| Path::new(n).file_stem());
         if stem.is_some_and(|s| s.eq_ignore_ascii_case("codex")) {
             return Self::Codex;
+        }
+        if env.get("CLAUDECODE").is_some_and(|v| v == "1") {
+            return Self::Claude;
         }
         Self::Unknown
     }

@@ -27,6 +27,8 @@ duplex owner mode <conversation> user_directed|consult
 duplex owner collaborate <conversation> <objective> [turns] [minutes]
 duplex owner stop <conversation>
 duplex owner archive|restore <conversation>        remove a group from the lists, or bring it back
+duplex owner runtime-reports [--all]              runtime reports as JSON, including closed with --all
+duplex owner runtime-report-close <id>            close one runtime report and show its JSON record
 duplex owner refusals                              what the broker refused in the last day, and why
 duplex owner subscriptions                         connector subscriptions, renewals, last event
 duplex owner tasks [--all]                         delegated tasks: open ones, or every one
@@ -690,6 +692,29 @@ pub fn run(args: &[String], out: &mut dyn Write, path: &Path) -> Done {
             line(
                 out,
                 &["cancelled".into(), text(&t["id"]), text(&t["status"])],
+            );
+        }
+        "runtime-reports" => {
+            let path = match rest {
+                [] => "/api/runtime/breaches",
+                [flag] if flag == "--all" => "/api/runtime/breaches?all=1",
+                _ => return Err(Failure::Usage),
+            };
+            show(out, &device.get(path)?);
+        }
+        "runtime-report-close" => {
+            let [id] = rest else {
+                return Err(Failure::Usage);
+            };
+            if id.len() != 32 || !id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                return Err(Failure::Said(
+                    "expected a runtime report ID from `duplex owner runtime-reports`".into(),
+                ));
+            }
+            let id = id.to_ascii_lowercase();
+            show(
+                out,
+                &device.post(&format!("/api/runtime/breaches/{id}/close"), None)?,
             );
         }
         "limits" => {

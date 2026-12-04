@@ -62,7 +62,7 @@ def test_a_schema_13_database_upgrades_and_keeps_every_row(tmp_path: Path) -> No
     with closing(sqlite3.connect(path)) as db, db:
         rows_before = db.execute("SELECT * FROM messages ORDER BY id").fetchall()
     store = Store(path, owner="wrong-default")
-    assert store.schema == store_module.SCHEMA_VERSION == 22
+    assert store.schema == store_module.SCHEMA_VERSION == 23
     assert store.owner == "owner"
     store.close()
     assert counts(path) == before

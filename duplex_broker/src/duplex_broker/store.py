@@ -19,7 +19,7 @@ import time
 import uuid
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal, cast, get_args
@@ -112,7 +112,7 @@ log = logging.getLogger(__name__)
 BROKER_BINDING_ID = "broker"
 BROKER_TITLE = "Duplex broker"
 
-SCHEMA_VERSION = 22
+SCHEMA_VERSION = 23
 SCHEMA = """
 CREATE TABLE session_bindings (
   id TEXT PRIMARY KEY,
@@ -554,6 +554,13 @@ ALTER TABLE session_bindings ADD COLUMN turn_request_began_at REAL
 # Schema 22 enrolls native Antigravity sessions through the shared provider registry. The
 # existing constraint-widening migration preserves every binding, conversation and delivery.
 SCHEMA_V22 = ""
+# Schema 23: who each session's adapter says it is (ha-management docs/identity-checkout.md), from its
+# Estate-Client and Estate-Orch headers. Recorded for attribution and never checked; NULL is an adapter that
+# declares nothing, which every binding from before reads as.
+SCHEMA_V23 = """
+ALTER TABLE session_bindings ADD COLUMN declared_client TEXT;
+ALTER TABLE session_bindings ADD COLUMN declared_orch TEXT
+"""
 # A delivery `d` some path ended because it took the delivery for a request: the deadline sweep (failed or
 # uncertain), the delivery window's end of a read, unanswered one, or a retire's end of one (both failed).
 # Other ends, such as REREGISTERED, are any delivery's. Its arguments: REQUEST_EXPIRED, READ_UNANSWERED,
@@ -624,6 +631,7 @@ MIGRATIONS = {
     20: SCHEMA_V20,
     21: SCHEMA_V21,
     22: SCHEMA_V22,
+    23: SCHEMA_V23,
 }
 # Steps that rewrite existing rows after their schema change: the Store method to run.
 REWRITES = {
@@ -831,6 +839,15 @@ class Actor:
 
 
 @dataclass(frozen=True)
+class Declared:
+    """Who a caller says it is: the client (claude, codex, opencode, antigravity, host:<unit>) and the
+    orchestrator session it runs under. Recorded for attribution, never checked, so nothing is gated on it."""
+
+    client: str
+    orch: str | None = None
+
+
+@dataclass(frozen=True)
 class Binding:
     id: str
     provider: Provider
@@ -850,6 +867,7 @@ class Binding:
     turn_waiting_for: str | None = None
     turn_state_at: float | None = None
     turn_seq: int = 0  # the newest reading applied under this lease; registration resets it
+    declared: Declared | None = None  # what its adapter last declared; registration replaces it
 
     @property
     def last_contact(self) -> float:
@@ -926,6 +944,7 @@ class Member:
     adapter_behind: bool | None = None
     idle: bool = False
     send_modes: tuple[str, ...] = ()
+    declared: Declared | None = None
 
 
 @dataclass(frozen=True)
@@ -1046,6 +1065,18 @@ def _content_sha(conversation_id: str, text: str, recipients: Sequence[str], par
 
 def _token_sha(token: str) -> str:
     return hashlib.sha256(token.encode()).hexdigest()
+
+
+def _declared_columns(declared: Declared | None) -> tuple[str | None, str | None]:
+    return (None, None) if declared is None else (declared.client, declared.orch)
+
+
+def _declared_of(row: sqlite3.Row) -> Declared | None:
+    # A migration before schema 23 names parties in rows that do not have these columns yet. A Row's own
+    # `in` tests values, so the names are read from keys().
+    if "declared_client" not in row.keys() or not row["declared_client"]:  # noqa: SIM118
+        return None
+    return Declared(row["declared_client"], row["declared_orch"])
 
 
 def version_key(version: str) -> tuple[int, ...]:
@@ -1497,6 +1528,7 @@ class Store:
         *,
         current_token: str | None = None,
         adapter: dict[str, Any] | None = None,
+        identity: Declared | None = None,
         then: Callable[[sqlite3.Connection, Binding | None, Binding], None] | None = None,
     ) -> tuple[Binding, str]:
         """Attach a native session and return its binding with a fresh adapter token.
@@ -1590,6 +1622,13 @@ class Store:
                         self._now(),
                         reported,
                     ),
+                )
+            # The registration's word replaces what was declared before, an adapter that declares nothing
+            # included; written only on a change, so a store at an older schema registers as it did.
+            if identity != (previous.declared if previous else None):
+                db.execute(
+                    "UPDATE session_bindings SET declared_client = ?, declared_orch = ? WHERE id = ?",
+                    (*_declared_columns(identity), binding_id),
                 )
             if then is not None:
                 binding = self._binding(db, binding_id)
@@ -1887,6 +1926,19 @@ class Store:
     def heartbeat(self, binding_id: str) -> None:
         with self._write() as db:
             db.execute("UPDATE session_bindings SET heartbeat_at = ? WHERE id = ?", (self._now(), binding_id))
+
+    def note_declared(self, binding: Binding, declared: Declared | None) -> Binding:
+        """Record what a call declares when it differs from what the binding holds. A call that declares
+        nothing changes nothing: it is served as before, and the binding keeps its registration's word."""
+        if declared is None or declared == binding.declared:
+            return binding
+        with self._write() as db:
+            db.execute(
+                "UPDATE session_bindings SET declared_client = ?, declared_orch = ?"
+                " WHERE id = ? AND lease_generation = ?",
+                (*_declared_columns(declared), binding.id, binding.lease_generation),
+            )
+        return replace(binding, declared=declared)
 
     def note_binding_contact(self, binding: Binding) -> Binding:
         """Persist contact across restarts, with at most one write per interval."""
@@ -2223,6 +2275,7 @@ class Store:
             turn_waiting_for=row["turn_waiting_for"],
             turn_state_at=row["turn_state_at"],
             turn_seq=row["turn_seq"],
+            declared=_declared_of(row),
         )
 
     def set_notice(self, binding_id: str, lease_generation: int, pending: bool) -> None:
@@ -3246,6 +3299,7 @@ class Store:
                         adapter_behind(binding, highest),
                         self.binding_state(db, binding, now) == "idle",
                         binding.send_modes,
+                        binding.declared,
                     )
                 )
             return members
@@ -3560,13 +3614,17 @@ class Store:
             return ("mode", f'"{binding.title}" has no running turn {supports}')
         return None
 
-    def _party(self, db: sqlite3.Connection, actor: Actor) -> dict[str, str]:
-        """A sender or recipient as every surface names it."""
-        title = actor.id
+    def _party(self, db: sqlite3.Connection, actor: Actor) -> dict[str, Any]:
+        """A sender or recipient as every surface names it, with the identity a session declared, if any."""
+        party: dict[str, Any] = {"kind": actor.kind, "id": actor.id, "title": actor.id}
         if actor.kind == "binding":
-            row = db.execute("SELECT title FROM session_bindings WHERE id = ?", (actor.id,)).fetchone()
-            title = row["title"] if row else actor.id
-        return {"kind": actor.kind, "id": actor.id, "title": title}
+            row = db.execute("SELECT * FROM session_bindings WHERE id = ?", (actor.id,)).fetchone()
+            if row:
+                party["title"] = row["title"]
+                declared = _declared_of(row)
+                if declared is not None:
+                    party["declared"] = asdict(declared)
+        return party
 
     def _envelope(
         self,

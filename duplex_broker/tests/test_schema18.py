@@ -29,7 +29,7 @@ def test_schema18_gives_each_stored_request_its_admission_time_plus_the_window(t
     clock = Clock()
     store = Store(path, now=clock, owner="owner")
     try:
-        assert store.schema == SCHEMA_VERSION == 22
+        assert store.schema == SCHEMA_VERSION == 23
         with store._read() as db:
             deadlines = {
                 r["client_message_id"]: r["answer_by"]

@@ -122,7 +122,8 @@ pub fn run() -> Result<(), String> {
         .map_err(|e| format!("cannot locate the adapter executable: {}", e.kind()))?;
     let endpoints = config::load(&dir.join("opencode.json"))?;
     let old_bindings = config::previous_bindings(&dir.join("opencode-sessions.json"))?;
-    let broker = BrokerClient::new(&adapter.broker_url, Duration::from_secs(20));
+    let broker =
+        BrokerClient::new(&adapter.broker_url, Duration::from_secs(20)).declaring("opencode", None);
     let poll = Duration::from_secs_f64(adapter.poll_seconds.max(0.5));
     log.info(format!("serving {} proxy endpoints", endpoints.len()));
     let log = Arc::new(log);

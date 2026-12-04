@@ -452,6 +452,29 @@ def test_a_restart_keeps_the_binding_and_a_stranger_is_refused(broker_url: str, 
     assert list(kept) == ["thread-1"]
 
 
+def test_each_thread_declares_codex_and_its_own_thread_to_the_broker(broker_url: str, tmp_path: Path) -> None:
+    # The adapter runs outside the agent's process tree, so it names its client and each thread itself.
+    async def scenario() -> list[Any]:
+        threads = [ManagedThread(f"Codex {n}", str(tmp_path), thread_id=f"thread-{n}") for n in (1, 2)]
+        adapter = CodexAdapter(
+            Broker(broker_url, ENROLL), AppServer([], tmp_path), threads, tmp_path / "s.json"
+        )
+        try:
+            for thread in threads:
+                await adapter.register(thread)
+            # An undeclared call keeps the registration's word, so this reads what register sent.
+            return [
+                http(broker_url, "GET", "/api/adapter/binding", token=t.token)["declared"] for t in threads
+            ]
+        finally:
+            await adapter.close()
+
+    assert asyncio.run(scenario()) == [
+        {"client": "codex", "orch": "thread-1"},
+        {"client": "codex", "orch": "thread-2"},
+    ]
+
+
 async def no_sleep(_: float) -> None:
     await asyncio.sleep(0)
 
@@ -469,7 +492,7 @@ class ScriptedBroker(Broker):
         self.sent: list[tuple[str, Any]] = []
         self.claim_bodies: list[Any] = []
 
-    async def call(self, method: str, path: str, body: Any = None, bearer: str = "") -> Any:
+    async def call(self, method: str, path: str, body: Any = None, bearer: str = "", orch: str = "") -> Any:
         for fragment, gate in list(self.hold.items()):
             if fragment in path:
                 del self.hold[fragment]  # the first matching call waits; later ones pass
@@ -1213,12 +1236,12 @@ class FlakyBroker(Broker):
         self.on_loss = on_loss
         self.lost = False
 
-    async def call(self, method: str, path: str, body: Any = None, bearer: str = "") -> Any:
+    async def call(self, method: str, path: str, body: Any = None, bearer: str = "", orch: str = "") -> Any:
         if path == "/api/adapter/claim" and not self.lost:
             self.lost = True
             self.on_loss()
             raise OSError("link dropped")
-        return await super().call(method, path, body, bearer)
+        return await super().call(method, path, body, bearer, orch)
 
 
 def test_a_delivery_left_accepted_with_no_live_run_is_failed_once_serving_resumes(
@@ -1292,14 +1315,14 @@ class HoldFirstTurnReading(Broker):
         self.held_answer: Any = None
         self._taken = False
 
-    async def call(self, method: str, path: str, body: Any = None, bearer: str = "") -> Any:
+    async def call(self, method: str, path: str, body: Any = None, bearer: str = "", orch: str = "") -> Any:
         if path == "/api/adapter/turn" and not self._taken:
             self._taken = True
             self.parked.set()
             await self.gate.wait()
-            self.held_answer = await super().call(method, path, body, bearer)
+            self.held_answer = await super().call(method, path, body, bearer, orch)
             return self.held_answer
-        return await super().call(method, path, body, bearer)
+        return await super().call(method, path, body, bearer, orch)
 
 
 def test_the_newest_reading_reaches_the_broker_though_an_older_one_arrives_late(

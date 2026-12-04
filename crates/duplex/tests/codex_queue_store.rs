@@ -88,6 +88,18 @@ fn the_source_sees_its_notice_queued_then_gone() {
     assert_eq!(source.notice_queued(), Some(true));
     codex.execute("DELETE FROM queued_items", []).unwrap();
     assert_eq!(source.notice_queued(), Some(false));
+    queue(
+        &codex,
+        "b",
+        THREAD,
+        "duplex-chat: you have mail; read it with bridge_receive and reply with bridge_send.",
+        1,
+    );
+    assert_eq!(
+        source.notice_queued(),
+        Some(true),
+        "pending from the previous adapter"
+    );
 }
 
 #[test]
@@ -96,9 +108,9 @@ fn only_the_notice_in_this_thread_counts() {
     let codex = home.codex();
     queue(&codex, "a", "another-thread", NOTICE_LINE, 1);
     queue(&codex, "b", THREAD, "a line the owner typed", 1);
-    assert_eq!(queue_holds(&home.store(), THREAD, NOTICE_LINE), Some(false));
+    assert_eq!(queue_holds(&home.store(), THREAD), Some(false));
     queue(&codex, "c", THREAD, NOTICE_LINE, 2);
-    assert_eq!(queue_holds(&home.store(), THREAD, NOTICE_LINE), Some(true));
+    assert_eq!(queue_holds(&home.store(), THREAD), Some(true));
 }
 
 #[test]
@@ -111,9 +123,9 @@ fn a_row_of_unknown_shape_or_a_store_without_the_table_says_nothing() {
             [THREAD],
         )
         .unwrap();
-    assert_eq!(queue_holds(&home.store(), THREAD, NOTICE_LINE), None);
+    assert_eq!(queue_holds(&home.store(), THREAD), None);
     codex.execute_batch("DROP TABLE queued_items").unwrap();
-    assert_eq!(queue_holds(&home.store(), THREAD, NOTICE_LINE), None);
+    assert_eq!(queue_holds(&home.store(), THREAD), None);
 }
 
 #[test]
@@ -125,7 +137,7 @@ fn reading_never_writes_the_store() {
     let wal = home.0.join(".codex").join(format!("{QUEUE_STORE}-wal"));
     let wal_before = std::fs::read(&wal).unwrap();
     for _ in 0..3 {
-        assert_eq!(queue_holds(&home.store(), THREAD, NOTICE_LINE), Some(true));
+        assert_eq!(queue_holds(&home.store(), THREAD), Some(true));
     }
     assert_eq!(std::fs::read(home.store()).unwrap(), before);
     assert_eq!(

@@ -1,3 +1,14 @@
+## 0.17.0
+
+- Adapters declare who they serve with the `Estate-Client` and `Estate-Orch` headers on every broker call: the Claude adapter its session, the Codex MCP and standalone adapters `codex` and the thread, the Antigravity controller and GUI its conversation, the OpenCode adapter its client, the waker `host:waker`.
+- The broker records the declaration on the binding (schema 23, two nullable columns, no row rewritten) and shows it as `declared` on the binding, on each conversation member, on each party of a message's envelope, and in `bridge_members`. Nothing is gated on it; a call without it is served as before.
+- An MCP server whose parent is `codex` serves Codex even when it inherited Claude Code's `CLAUDECODE` mark.
+
+## 0.16.8
+
+- `duplex owner runtime-reports` lists runtime reports, and `runtime-report-close` closes the selected report.
+- Wake prompts ask agents to read the inbox and reply only when needed. Archive notices explain that posting would reopen the group. The Codex watcher accepts notices queued by the previous adapter.
+
 ## 0.16.7
 
 - The cookie crate is 0.18.3, which clears GHSA-8wcq-xq25-7fhm.

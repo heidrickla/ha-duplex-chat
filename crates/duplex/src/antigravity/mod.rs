@@ -420,10 +420,12 @@ pub fn run() -> Result<(), String> {
     let native = Native::start(&spec, state.native_id.as_deref())?;
     state.native_id = Some(native.id.clone());
     save(&path, &state)?;
+    let broker = BrokerClient::new(&config.broker_url, Duration::from_secs(15))
+        .declaring("antigravity", Some(&native.id));
     let mut controller = Controller {
         spec,
         native,
-        broker: BrokerClient::new(&config.broker_url, Duration::from_secs(15)),
+        broker,
         enrollment: config.enrollment_token,
         state,
         state_path: path,

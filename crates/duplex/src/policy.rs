@@ -128,6 +128,8 @@ pub fn describe(detail: &Value, self_id: &str, now: f64, owner: &str) -> Value {
                 "title": m.get("title"), "id": m.get("id"), "provider": m.get("provider"),
                 "active": m.get("active").and_then(Value::as_bool).unwrap_or(true),
                 "idle": m.get("idle").and_then(Value::as_bool).unwrap_or(false),
+                // The client and session its adapter declared; null from an adapter that does not.
+                "declared": m.get("declared").cloned().unwrap_or(Value::Null),
             })
         })
         .collect();
@@ -467,6 +469,23 @@ mod tests {
         );
         assert_eq!(view["other_sessions"].as_array().unwrap().len(), 3);
         assert_eq!(view["paused"], false);
+    }
+
+    #[test]
+    fn each_other_session_shows_the_client_and_session_it_declared() {
+        let mut here = members();
+        here[1]["declared"] = json!({"client": "claude", "orch": "s-1"});
+        let detail = json!({"id": "c1", "kind": "group", "mode": "user_directed", "members": here});
+        let others = describe(&detail, "me", 0.0, "Sam")["other_sessions"].clone();
+        assert_eq!(
+            others[0]["declared"],
+            json!({"client": "claude", "orch": "s-1"})
+        );
+        assert_eq!(
+            others[1]["declared"],
+            Value::Null,
+            "an undeclared session reads as null"
+        );
     }
 
     /// A service's direct conversation: its sender is the service, not the owner, and the reply

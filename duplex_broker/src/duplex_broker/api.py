@@ -16,6 +16,7 @@ import hashlib
 import hmac
 import html
 import logging
+import re
 import secrets
 import time
 import urllib.parse
@@ -51,6 +52,7 @@ from .store import (
     Actor,
     Binding,
     BrokerError,
+    Declared,
     DeliveryState,
     Device,
     Event,
@@ -189,6 +191,22 @@ def _same(a: str, b: str) -> bool:
 def _public_binding(binding: Binding, highest: str) -> dict[str, Any]:
     """A binding with whether its adapter is older than the newest live adapter."""
     return {**asdict(binding), "adapter_behind": adapter_behind(binding, highest)}
+
+
+# A declared value as a header carries it (the estate-id rule): trimmed, at most 128 characters, anything
+# outside [A-Za-z0-9:._-] replaced, so a stored or shown value is always one plain token.
+DECLARED_MAX = 128
+DECLARED_UNSAFE = re.compile(r"[^A-Za-z0-9:._-]")
+
+
+def _declared_value(raw: str | None) -> str | None:
+    return DECLARED_UNSAFE.sub("_", (raw or "").strip()[:DECLARED_MAX]) or None
+
+
+def declared(headers: Mapping[str, str]) -> Declared | None:
+    """What a caller's Estate-Client and Estate-Orch headers declare; none without a client."""
+    client = _declared_value(headers.get("estate-client"))
+    return None if client is None else Declared(client, _declared_value(headers.get("estate-orch")))
 
 
 def _public_event(event: Event) -> dict[str, Any]:
@@ -702,7 +720,8 @@ def create_app(store: Store, settings: Settings) -> FastAPI:
         header = request.headers.get("authorization", "")
         if not header.startswith("Bearer "):
             raise Unauthenticated("adapter bearer token required")
-        return store.authenticate(header.removeprefix("Bearer "))
+        binding = store.authenticate(header.removeprefix("Bearer "))
+        return store.note_declared(binding, declared(request.headers))
 
     User = Annotated[Actor, Depends(user)]
     Adapter = Annotated[Binding, Depends(adapter)]
@@ -1230,6 +1249,7 @@ def create_app(store: Store, settings: Settings) -> FastAPI:
             body.capabilities,
             current_token=body.current_token,
             adapter=body.adapter.model_dump(exclude={"contract"}) if body.adapter else None,
+            identity=declared(request.headers),
             then=lambda db, previous, new: breaches.registered(db, previous, new, contract),
         )
         tasks.sync_observed(store, binding.id)  # registration resets the turn state a wait was read from

@@ -99,11 +99,15 @@ duplex owner enroll --broker http://homeassistant.local:8790 --pairing-code <pai
 duplex owner sessions
 duplex owner session-ids <id> --json
 duplex owner list
+duplex owner runtime-reports
+duplex owner runtime-report-close <report id>
 ```
 
 `duplex owner` with no arguments lists every command. The device token is kept in `~/.duplex-chat/owner-device.json` and never printed.
 
 `session-ids` looks up an active Claude or Codex binding using an exact ID. The Duplex binding ID also identifies the session in Forge Queue. A desktop ID comes from this machine’s provider records. Missing local records leave fields unavailable, and an ambiguous match is refused.
+
+`runtime-reports` prints open and fixed runtime reports as JSON. Add `--all` to include closed reports. `runtime-report-close` closes the specified report and prints its updated record.
 
 ### The waker (Windows, optional)
 

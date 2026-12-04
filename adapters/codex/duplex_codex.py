@@ -247,7 +247,10 @@ class Broker:
         self.base_url = base_url.rstrip("/")
         self.enrollment_token = enrollment_token
 
-    def _call(self, method: str, path: str, body: Any, bearer: str) -> Any:
+    def _call(self, method: str, path: str, body: Any, bearer: str, orch: str) -> Any:
+        # The declared identity (ha-management docs/identity-checkout.md): this process runs outside the
+        # agent's process tree, so it names its client and the thread a call is for itself.
+        declared = {"estate-client": "codex", **({"estate-orch": orch} if orch else {})}
         request = urllib.request.Request(
             self.base_url + path,
             method=method,
@@ -255,6 +258,7 @@ class Broker:
             headers={
                 "content-type": "application/json",
                 "authorization": f"Bearer {bearer}",
+                **declared,
             },
         )
         try:
@@ -266,8 +270,9 @@ class Broker:
             with err:
                 raise BrokerError(err) from None
 
-    async def call(self, method: str, path: str, body: Any = None, bearer: str = "") -> Any:
-        return await asyncio.to_thread(self._call, method, path, body, bearer)
+    async def call(self, method: str, path: str, body: Any = None, bearer: str = "", orch: str = "") -> Any:
+        """One broker call; `orch` is the Codex thread it is made for."""
+        return await asyncio.to_thread(self._call, method, path, body, bearer, orch)
 
 
 class Refused(Exception):
@@ -462,6 +467,7 @@ class CodexAdapter:
                     "current_token": held,
                 },
                 bearer=self.broker.enrollment_token,
+                orch=thread.thread_id,
             )
             thread.binding_id = result["binding"]["id"]
             thread.token = result["token"]
@@ -502,7 +508,9 @@ class CodexAdapter:
         """Send a reading taken after a change. Every change is sent: a cache of what was sent could hold
         a reading the broker did not apply (a late answer, an older seq) and skip the next."""
         try:
-            await self.broker.call("POST", "/api/adapter/turn", reading, bearer=thread.token)
+            await self.broker.call(
+                "POST", "/api/adapter/turn", reading, bearer=thread.token, orch=thread.thread_id
+            )
         except (OSError, ValueError) as err:
             log.warning("%s: turn state not reported: %s", thread.title, err)
 
@@ -622,9 +630,7 @@ class CodexAdapter:
             body["native_turn_id"] = turn_id
         if reason:
             body["reason"] = reason
-        return await self._acknowledged(
-            "POST", f"/api/adapter/deliveries/{delivery_id}/state", body, thread.token
-        )
+        return await self._acknowledged("POST", f"/api/adapter/deliveries/{delivery_id}/state", body, thread)
 
     @staticmethod
     def _turn_text(thread: ManagedThread, message: dict[str, Any], conversation: dict[str, Any]) -> str:
@@ -733,7 +739,9 @@ class CodexAdapter:
         async with thread.handling:
             await self._drain(thread)
             reading = self._reading(thread)
-        claimed = await self.broker.call("POST", "/api/adapter/claim", {"turn": reading}, bearer=thread.token)
+        claimed = await self.broker.call(
+            "POST", "/api/adapter/claim", {"turn": reading}, bearer=thread.token, orch=thread.thread_id
+        )
         if not claimed:
             return False
         delivery, message = claimed["delivery"], claimed["message"]
@@ -775,14 +783,16 @@ class CodexAdapter:
             "text": text,
             "parent_id": waiter.message_id,
         }
-        return await self._acknowledged("POST", "/api/adapter/messages", body, thread.token)
+        return await self._acknowledged("POST", "/api/adapter/messages", body, thread)
 
-    async def _acknowledged(self, method: str, path: str, body: Any, token: str) -> Rejection | None:
+    async def _acknowledged(
+        self, method: str, path: str, body: Any, thread: ManagedThread
+    ) -> Rejection | None:
         """Send until the broker takes it (None) or refuses it with a client error no repeat changes."""
         attempt = 0
         while True:
             try:
-                await self.broker.call(method, path, body, bearer=token)
+                await self.broker.call(method, path, body, bearer=thread.token, orch=thread.thread_id)
                 return None
             except urllib.error.HTTPError as err:
                 if 400 <= err.code < 500 and err.code not in (408, 429):
@@ -811,7 +821,10 @@ class CodexAdapter:
         since it must not stop the serve loop."""
         try:
             listed = await self.broker.call(
-                "GET", "/api/adapter/deliveries?state=dispatching,accepted", bearer=thread.token
+                "GET",
+                "/api/adapter/deliveries?state=dispatching,accepted",
+                bearer=thread.token,
+                orch=thread.thread_id,
             )
             await self.reconcile(thread, listed or [])
         except (OSError, ValueError, KeyError, TimeoutError) as err:

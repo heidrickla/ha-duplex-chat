@@ -240,7 +240,7 @@ def test_schema15_migrates_a_14_database(tmp_path: Path, monkeypatch: pytest.Mon
         # nosemgrep: formatted-sql-query -- table names are fixed literals
         before = {t: db.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0] for t in tables}
     upgraded = Store(path, owner="owner")
-    assert upgraded.schema == store_module.SCHEMA_VERSION == 22
+    assert upgraded.schema == store_module.SCHEMA_VERSION == 23
     upgraded.close()
     with closing(sqlite3.connect(path)) as db, db:
         # nosemgrep: formatted-sql-query -- table names are fixed literals

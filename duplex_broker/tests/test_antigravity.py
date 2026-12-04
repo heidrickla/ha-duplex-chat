@@ -84,15 +84,18 @@ def test_schema22_adds_antigravity_without_rewriting_any_history(
             direct = store.open_direct("owner", binding.id)
             store.post_message(Actor.user("owner"), direct.id, "history-fixture", "Preserve this work")
             before = snapshot(store)
-    with closing(Store(path)) as upgraded:
-        assert upgraded.schema == 22
-        assert snapshot(upgraded) == before
-        with upgraded._read() as db:
-            assert list(db.execute("PRAGMA foreign_key_check")) == []
-        native, _ = upgraded.register_binding(
-            "antigravity", "fixture-native", "Antigravity", "/fixture", "fixture", {}
-        )
-        assert native.provider == "antigravity"
-        after = snapshot(upgraded)
-    with closing(Store(path)) as repeated:
-        assert snapshot(repeated) == after
+    # Step 22 alone: a later step adds columns, which a snapshot would count as rewritten history.
+    with monkeypatch.context() as at22:
+        at22.setattr(store_module, "SCHEMA_VERSION", 22)
+        with closing(Store(path)) as upgraded:
+            assert upgraded.schema == 22
+            assert snapshot(upgraded) == before
+            with upgraded._read() as db:
+                assert list(db.execute("PRAGMA foreign_key_check")) == []
+            native, _ = upgraded.register_binding(
+                "antigravity", "fixture-native", "Antigravity", "/fixture", "fixture", {}
+            )
+            assert native.provider == "antigravity"
+            after = snapshot(upgraded)
+        with closing(Store(path)) as repeated:
+            assert snapshot(repeated) == after

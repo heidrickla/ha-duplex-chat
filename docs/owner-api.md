@@ -41,6 +41,8 @@ IDs are 32 hexadecimal characters.
 | `GET /api/conversations/{id}/events?after=N&limit=M` | Ordered events after sequence N (limit up to 1000): `message.accepted` (with `from`, `to`, `sent_at`), `delivery.changed`, `delivery.redirected`, `conversation.mode_changed`, `collaboration.*`, `conversation.archived`, `conversation.restored` and more. |
 | `POST /api/deliveries/{id}/redirect` | `{"to": "<session id>", "expected_state": "<state now>"}` sends the owner's message again to another session. |
 | `GET /api/tasks?open=1\|0`, `GET /api/tasks/{id}`, `POST /api/tasks/{id}/cancel` | Delegated tasks, one with its events, and cancel. |
+| `GET /api/runtime/breaches?all=0\|1` | Runtime reports, newest first. The default includes open and fixed reports. Use `all=1` to include closed reports. |
+| `POST /api/runtime/breaches/{id}/close` | Close one runtime report and return its updated record. |
 | `GET /api/refusals` | What the broker refused in the last day, and why. |
 | `GET /api/limits` | Usage-limit resumes and what became of each. |
 | `GET /api/waker/starts` | The waker's recent starts of closed sessions. |

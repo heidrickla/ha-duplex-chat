@@ -63,7 +63,7 @@ def test_schema20_releases_each_session_stuck_behind_an_ended_requests_turn(tmp_
     before = snapshot(path)
     clock = Clock(SWEPT + 60)
     store = Store(path, now=clock, owner="owner")
-    assert store.schema == SCHEMA_VERSION == 22
+    assert store.schema == SCHEMA_VERSION == 23
     # The last request handed over before each busy reading began, ended or not; none for a turn of the
     # session's own or a session that reads idle.
     assert turn_requests(store) == {

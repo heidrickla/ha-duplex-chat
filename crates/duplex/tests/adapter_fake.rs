@@ -26,6 +26,8 @@ const REGISTER: &str = "/api/adapter/register";
 #[derive(Default)]
 struct Seen {
     requests: Vec<(String, Value)>,
+    /// Each request's `estate-*` header lines, lowercased, by path.
+    declared: Vec<(String, Vec<String>)>,
     claims: VecDeque<Value>,
     /// The answer to a runtime report; None answers 404, as a broker before the route.
     runtime: Option<Value>,
@@ -65,13 +67,18 @@ impl Broker {
                     continue;
                 }
                 let mut length = 0usize;
+                let mut declared = Vec::new();
                 loop {
                     let mut line = String::new();
                     if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
                         break;
                     }
-                    if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    let line = line.trim_end().to_ascii_lowercase();
+                    if let Some(v) = line.strip_prefix("content-length:") {
                         length = v.trim().parse().unwrap_or(0);
+                    }
+                    if line.starts_with("estate-") {
+                        declared.push(line);
                     }
                 }
                 let mut body = vec![0u8; length];
@@ -80,6 +87,7 @@ impl Broker {
                 let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
                 let mut state = shared.lock().unwrap();
                 state.requests.push((path.clone(), body.clone()));
+                state.declared.push((path.clone(), declared));
                 let (status, reply) = match path.as_str() {
                     REGISTER if state.refused_register_title.is_some() => {
                         if body["title"] == state.refused_register_title.as_deref().unwrap() {
@@ -151,6 +159,16 @@ impl Broker {
             .iter()
             .filter(|(p, _)| p == path)
             .map(|(_, b)| b.clone())
+            .collect()
+    }
+
+    fn declared(&self, path: &str) -> Vec<Vec<String>> {
+        let state = self.seen.lock().unwrap();
+        state
+            .declared
+            .iter()
+            .filter(|(p, _)| p == path)
+            .map(|(_, d)| d.clone())
             .collect()
     }
 
@@ -705,6 +723,32 @@ fn a_claude_host_without_its_inbox_reports_an_unbound_breach() {
         &|| "2.1.330".to_owned()
     ));
     assert!(bound.bodies(UNBOUND).is_empty());
+}
+
+#[test]
+fn each_session_declares_its_client_and_its_own_id_on_every_call() {
+    let broker = Broker::start();
+    let (claude, _) = adapter(&broker, &Turns::of(&[Turn::of(TurnState::Idle)]));
+    claude.poll_once().unwrap();
+    let claude_says = ["estate-client: claude", "estate-orch: s-1"];
+    assert_eq!(broker.declared(REGISTER), [claude_says]);
+    assert_eq!(broker.declared(CLAIM), [claude_says]);
+
+    let other = Broker::start();
+    let _codex = codex_adapter(&other, 0, "");
+    assert_eq!(
+        other.declared(REGISTER),
+        [["estate-client: codex", "estate-orch: t-9"]]
+    );
+}
+
+#[test]
+fn a_codex_parent_wins_over_an_inherited_claude_mark() {
+    // A Codex process started from a Claude session inherits CLAUDECODE and the session's
+    // variables; its MCP server serves Codex (the estate's Codex-first rule).
+    let env = vars(&[("CLAUDECODE", "1"), ("CLAUDE_CODE_SESSION_ID", "s-1")]);
+    assert_eq!(Host::detect(&env, Some("codex")), Host::Codex);
+    assert_eq!(Host::detect(&env, Some("claude")), Host::Claude);
 }
 
 #[test]
