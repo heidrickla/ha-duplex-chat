@@ -3,10 +3,12 @@
 //! first alive without calling it (the Codex app-server did on 2026-12-04), so the holder is not
 //! always the process the client talks to.
 //!
-//! The lock file `<provider>-<key>.lock` holds the holder's process id. A process the client
-//! calls that finds it held writes its own id to `<provider>-<key>.takeover`; the holder lets go
-//! at its next watch, and the caller takes the lock and registers. A process the client has not
-//! called (a shell in the session that started `duplex mcp`, say) never asks.
+//! The `<provider>-<key>.lock` file provides exclusive ownership, and the neighboring
+//! `<provider>-<key>.holder` file identifies the holder even where the lock makes its file
+//! unreadable. A process the client calls writes its own id to `<provider>-<key>.takeover`;
+//! the holder lets go at its next watch, and the caller takes the lock and registers.
+//! A process the client has not called (a shell in the session that started `duplex mcp`, say)
+//! never asks.
 
 use crate::log;
 use std::fs::{File, OpenOptions, TryLockError};
@@ -25,7 +27,7 @@ pub enum SessionHold {
     /// Not taken, or let go to a process the client called.
     #[default]
     Unheld,
-    Held(File),
+    Held(HeldLock),
     /// The folder's files cannot be locked: the adapter does without.
     Unlockable,
 }
@@ -36,8 +38,44 @@ impl SessionHold {
     }
 }
 
+/// Keeps the OS lock held until its diagnostic marker has been removed.
+#[derive(Debug)]
+pub struct HeldLock {
+    _file: File,
+    marker: PathBuf,
+}
+
+impl HeldLock {
+    fn new(file: File, path: &Path) -> Self {
+        let marker = holder_path(path);
+        let pid = me();
+        if let Err(err) = std::fs::write(&marker, &pid) {
+            let _ = std::fs::remove_file(&marker);
+            log::info(format!(
+                "{} does not name its holder: {err}",
+                marker.display()
+            ));
+        }
+        name_legacy_holder(&file, path, &pid);
+        Self {
+            _file: file,
+            marker,
+        }
+    }
+}
+
+impl Drop for HeldLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.marker);
+    }
+}
+
 /// Why the lock was not taken: another process holds it and did not let go.
 pub struct HeldElsewhere(pub String);
+
+fn holder_path(lock: &Path) -> PathBuf {
+    lock.with_extension("holder")
+}
 
 fn request_path(lock: &Path) -> PathBuf {
     lock.with_extension("takeover")
@@ -77,8 +115,7 @@ pub fn take(path: &Path, take_over: bool) -> Result<SessionHold, HeldElsewhere> 
                 if asked {
                     withdraw(path);
                 }
-                name_holder(&file, path);
-                return Ok(SessionHold::Held(file));
+                return Ok(SessionHold::Held(HeldLock::new(file, path)));
             }
             Err(TryLockError::WouldBlock) => {
                 let holder = holder(path);
@@ -141,11 +178,11 @@ fn withdraw(path: &Path) {
     }
 }
 
-/// Writes this process's id into the lock it holds, for the next process's message.
-fn name_holder(mut file: &File, path: &Path) {
+/// Keeps the old inline PID readable for adapters that still look in the lock itself.
+fn name_legacy_holder(mut file: &File, path: &Path, pid: &str) {
     let named = file
         .set_len(0)
-        .and_then(|()| file.write_all(me().as_bytes()));
+        .and_then(|()| file.write_all(pid.as_bytes()));
     if let Err(err) = named {
         log::info(format!(
             "{} does not name its holder: {err}",
@@ -154,12 +191,18 @@ fn name_holder(mut file: &File, path: &Path) {
     }
 }
 
-/// The holder's process id as its lock names it; a lock the holder keeps from being read (as
-/// Windows does) or that names none reads `unknown`.
+/// The PID is diagnostic only. A pre-marker adapter can still name itself through the lock.
 fn holder(path: &Path) -> String {
+    read_pid(&holder_path(path))
+        .or_else(|| read_pid(path))
+        .map_or_else(|| "unknown".to_owned(), |pid| pid.to_string())
+}
+
+fn read_pid(path: &Path) -> Option<u32> {
     std::fs::read_to_string(path)
+        .ok()?
+        .trim()
+        .parse::<u32>()
         .ok()
-        .map(|id| id.trim().to_owned())
-        .filter(|id| !id.is_empty())
-        .unwrap_or_else(|| "unknown".to_owned())
+        .filter(|pid| *pid != 0)
 }

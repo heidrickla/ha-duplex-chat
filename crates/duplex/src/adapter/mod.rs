@@ -234,6 +234,12 @@ type Wake = Box<dyn Fn(&str) -> WakeOutcome + Send + Sync>;
 type Clock = Box<dyn Fn() -> f64 + Send + Sync>;
 type Monotonic = Box<dyn Fn() -> Instant + Send + Sync>;
 
+enum Registration {
+    Explicit,
+    IfUnbound,
+    ClientCall,
+}
+
 pub struct Adapter {
     pub config: AdapterConfig,
     pub identity: Participant,
@@ -504,23 +510,28 @@ impl Adapter {
         }
     }
 
-    /// Takes this session's lock: only the adapter holding it registers. With `take_over` (the
-    /// session's client called this process) a holder is asked to let go; without, a holder keeps
-    /// it and this process stays unregistered.
-    fn hold_session(&self, take_over: bool) -> Result<(), AdapterError> {
+    /// Keeps the session guard from the decision to register through storing the new lease.
+    /// The broker loop can arrive while a client call is taking over; when it enters, it checks
+    /// whether that call already registered.
+    fn register_for(&self, reason: Registration) -> Result<bool, AdapterError> {
         let mut held = self
             .session_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if held.serves() {
-            return Ok(());
+        match reason {
+            Registration::IfUnbound if self.st().binding.is_some() => return Ok(false),
+            Registration::ClientCall if held.serves() => return Ok(false),
+            _ => {}
         }
-        let Some(path) = self.session_file("lock") else {
-            *held = lock::SessionHold::Unlockable;
-            return Ok(());
-        };
-        *held = lock::take(&path, take_over).map_err(|refused| AdapterError::Invalid(refused.0))?;
-        Ok(())
+        if !held.serves() {
+            *held = match self.session_file("lock") {
+                Some(path) => lock::take(&path, matches!(reason, Registration::ClientCall))
+                    .map_err(|refused| AdapterError::Invalid(refused.0))?,
+                None => lock::SessionHold::Unlockable,
+            };
+        }
+        self.register_held()?;
+        Ok(true)
     }
 
     /// Lets go of the session's lock when another process asked for it: that process is the one
@@ -549,16 +560,7 @@ impl Adapter {
     /// over from any other process and registers. A process that holds the lock is left as it is
     /// (registered, retired, or waiting on the owner's release).
     pub fn answer_call(&self) -> Result<(), AdapterError> {
-        let serving = self
-            .session_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .serves();
-        if serving {
-            return Ok(());
-        }
-        self.hold_session(true)?;
-        self.register()
+        self.register_for(Registration::ClientCall).map(|_| ())
     }
 
     /// After a registration refused for want of the current token: asks the broker to tell the
@@ -735,7 +737,10 @@ impl Adapter {
     }
 
     pub fn register(&self) -> Result<(), AdapterError> {
-        self.hold_session(false)?;
+        self.register_for(Registration::Explicit).map(|_| ())
+    }
+
+    fn register_held(&self) -> Result<(), AdapterError> {
         let have = self.st().adapter.is_some();
         if !have {
             let info = self.describe_self();

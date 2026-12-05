@@ -512,6 +512,23 @@ fn a_holder_that_never_watches_leaves_the_caller_refused_after_the_wait() {
     let broker = Broker::start();
     let holder = adapter(&broker, &scratch.0);
     holder.register().expect("registered");
+    let bindings = scratch.0.join("bindings");
+    let markers: Vec<_> = std::fs::read_dir(&bindings)
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "holder"))
+        .collect();
+    assert_eq!(
+        markers.len(),
+        1,
+        "the holder publishes its PID beside the lock"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&markers[0]).unwrap(),
+        std::process::id().to_string(),
+        "the PID can be read without opening the locked file"
+    );
     let started = Instant::now();
     let refused = adapter(&broker, &scratch.0)
         .answer_call()
@@ -537,4 +554,6 @@ fn a_holder_that_never_watches_leaves_the_caller_refused_after_the_wait() {
         "the request is withdrawn: {leftover:?}"
     );
     assert_eq!(broker.held().registered.len(), 1);
+    drop(holder);
+    assert!(!markers[0].exists(), "releasing the lock clears its PID");
 }

@@ -1,8 +1,8 @@
 //! The loops: serve the broker (push stream with a polling net) and watch the session.
 
 use super::{
-    Adapter, AdapterError, BACKOFF, LOST_SECONDS, Notice, STREAM_FALLBACK, STREAM_RETRY,
-    TAKEN_SLACK, TITLE_EVERY, TURN_RETRY, TURN_UNSUPPORTED, WATCH_GAP, WATCH_SECONDS,
+    Adapter, AdapterError, BACKOFF, LOST_SECONDS, Notice, Registration, STREAM_FALLBACK,
+    STREAM_RETRY, TAKEN_SLACK, TITLE_EVERY, TURN_RETRY, TURN_UNSUPPORTED, WATCH_GAP, WATCH_SECONDS,
 };
 use crate::log;
 use crate::runtime::{Clause, Observation, Verdict, classify};
@@ -418,8 +418,8 @@ impl Adapter {
     }
 
     fn serve_step(&self, attempt: &mut usize) -> Result<(), AdapterError> {
-        if self.st().binding.is_none() {
-            self.register()?;
+        let unbound = self.st().binding.is_none();
+        if unbound && self.register_for(Registration::IfUnbound)? {
             log::info(format!(
                 "registered with the broker as {}",
                 self.binding_id()
