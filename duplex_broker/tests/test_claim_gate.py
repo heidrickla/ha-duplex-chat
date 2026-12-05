@@ -258,7 +258,9 @@ def test_a_claim_reading_has_every_effect_a_turn_report_has(store: Store, client
     )
     assert made.status_code == 201, made.text
     task_id = made.json()["id"]
-    claim(client, worker_h)
+    handed = claim(client, worker_h).json()["delivery"]["id"]
+    for state in ("accepted", "consumed"):
+        client.post(f"/api/adapter/deliveries/{handed}/state", json={"state": state}, headers=worker_h)
     # Waiting, sent only with a claim, opens the observed question exactly as POST /turn does.
     claim(client, worker_h, {"state": "waiting", "waiting_for": "approval"})
     questions = client.get(f"/api/adapter/tasks/{task_id}", headers=boss_h).json()["questions"]
@@ -266,7 +268,7 @@ def test_a_claim_reading_has_every_effect_a_turn_report_has(store: Store, client
     assert tasks.owner_task(store, task_id.replace("-", ""))["questions"][0]["state"] == "open"
     claim(client, worker_h, {"state": "busy"})
     assert client.get(f"/api/adapter/tasks/{task_id}", headers=boss_h).json()["questions"] == []
-    # Idle with an unreported task nudges the session, once.
+    # Idle with a read, unreported task nudges the session, once.
     claim(client, worker_h, {"state": "idle"})
     claim(client, worker_h, {"state": "busy"})
     claim(client, worker_h, {"state": "idle"})

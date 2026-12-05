@@ -717,7 +717,7 @@ fn the_mcp_server_serves_a_codex_task_from_registration_to_reply() {
             .as_array()
             .unwrap()
             .len(),
-        15
+        16
     );
     let (inactive, status) = mcp.tool("bridge_status", json!({}));
     assert!(!inactive && status["active"] == false, "{status}");

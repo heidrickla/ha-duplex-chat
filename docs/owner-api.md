@@ -23,6 +23,8 @@ IDs are 32 hexadecimal characters.
 | `GET /api/status?days=N` | Everything the status page shows, with no message text: sessions, conversations, messages and deliveries since N days (1 to 400, default 90), open deliveries, `owner_name`, `model`, `ladder`, `version`. |
 | `GET /api/session` | `{"owner", "owner_name", "csrf"}` |
 | `GET /api/sessions` | Live bindings with their capabilities (`send_modes`), turn state, adapter version and `adapter_behind`. Pass `idle=true` for idle bindings and optionally `older_than_days=N` to preview retirement candidates. |
+| `GET /api/roles/ha-management-orchestrator` | The current role as `{role, binding_id, state}`. The state is `active`, `inactive`, or `unassigned`. Only an active assignment includes a binding ID. |
+| `POST /api/roles/ha-management-orchestrator` | Assign a live Claude or Codex binding with `{"binding_id": "<session id>"}` or clear with `{"binding_id": null}`. |
 | `POST /api/sessions/retire-idle` | Retire the still-eligible sessions from the preview. Body `{"days": N, "binding_ids": [...]}`. Returns the IDs retired. |
 | `POST /api/sessions/{id}/release` | The next registration takes the binding. |
 | `POST /api/sessions/{id}/retire` | Retire a binding; its adapter is told it is gone. |

@@ -461,3 +461,80 @@ fn notices_are_read_by_asking_and_a_name_outside_the_service_rule_is_never_sent(
     );
     assert_eq!(broker.held().claims, 0, "reading notices claims nothing");
 }
+
+/// The 2026-12-04 incident: the Codex app-server started a second `duplex mcp` for a thread and
+/// kept the first alive, which held the session's lock while nothing called it; the thread's calls
+/// reached the second, which was refused. The process the client calls takes the session over:
+/// the holder lets go at its next watch, the caller registers with the stored token, and the
+/// holder, superseded, does not register again until it is called.
+#[test]
+fn the_process_the_client_calls_takes_the_session_over_from_one_nobody_calls() {
+    let scratch = Scratch::new("takeover");
+    let broker = Broker::start();
+    let stale = adapter(&broker, &scratch.0);
+    stale.spawn();
+    until("the first registration", || {
+        stale.status()["registered"] == true
+    });
+
+    let called = adapter(&broker, &scratch.0);
+    called
+        .answer_call()
+        .expect("the called process takes the session over");
+    assert_eq!(called.status()["registered"], true);
+    assert_eq!(
+        broker.held().registered,
+        ["", "token-1"],
+        "it presented the token the holder stored"
+    );
+    until("the holder superseded", || {
+        stale.status()["registered"] == false
+    });
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(
+        broker.held().registered.len(),
+        2,
+        "the superseded holder does not take the session back by itself"
+    );
+
+    // Called again, the first process takes it back the same way.
+    called.spawn();
+    stale.answer_call().expect("taken back when called");
+    assert_eq!(broker.held().registered.len(), 3);
+    assert_eq!(broker.held().refused, 0);
+}
+
+/// A process the client has not called (a shell's `duplex mcp`) asks for nothing, and a holder
+/// that does not let go within the wait leaves the caller refused with the holder named.
+#[test]
+fn a_holder_that_never_watches_leaves_the_caller_refused_after_the_wait() {
+    let scratch = Scratch::new("no-yield");
+    let broker = Broker::start();
+    let holder = adapter(&broker, &scratch.0);
+    holder.register().expect("registered");
+    let started = Instant::now();
+    let refused = adapter(&broker, &scratch.0)
+        .answer_call()
+        .expect_err("refused: the holder runs no watch");
+    assert!(
+        started.elapsed() >= duplex_adapter::adapter::lock::TAKEOVER_WAIT,
+        "it waited for the holder"
+    );
+    let text = refused.to_string();
+    assert!(
+        text.contains(&format!("process {} holds", std::process::id()))
+            && text.contains("did not let go"),
+        "{text}"
+    );
+    let leftover: Vec<PathBuf> = std::fs::read_dir(scratch.0.join("bindings"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "takeover"))
+        .collect();
+    assert!(
+        leftover.is_empty(),
+        "the request is withdrawn: {leftover:?}"
+    );
+    assert_eq!(broker.held().registered.len(), 1);
+}

@@ -98,7 +98,7 @@ Every message carries an envelope: `from` and `to` as `{"kind", "id", "title"}` 
 | For the sender | When | How it arrives |
 |---|---|---|
 | Read receipt | a delivery first reaches `consumed` or `responded` | Session: `POST /api/adapter/receipts` returns those not yet reported, each once (`message_id`, `conversation_id`, `recipient`, `state`, `read_at`, `sent_at`); the `duplex` adapter asks on each `bridge_receive`. ChatGPT: `receipts` in its next `inbox`. Never a wake. Owner: `GET /api/messages/{id}` lists each recipient's `state`, `read`, `read_at`, `reason`. |
-| Failure notice | a delivery ends `failed` or `uncertain`: a failed wake (after the adapter's one retry 2 s on), a webhook to the connector with no 2xx after its retry, a wake-ladder close, a re-registration or a retirement | Owner: a post from `Duplex broker` in that conversation. Session: a message from `Duplex broker` in the conversation it wrote in, addressed to it and answering its message, delivered and woken like any other. Its event carries `notice`: `message_id`, `conversation_id`, `recipient`, `state`, `reason`, `at`. |
+| Failure notice | a delivery ends `failed` or `uncertain`: a failed wake (after the adapter's one retry 2 s on), a webhook to the connector with no 2xx after its retry, a wake-ladder close, a re-registration (for a request, or a delivery to a session without a re-wake route; an unread one to a session with one is queued again instead) or a retirement | Owner: a post from `Duplex broker` in that conversation. Session: a message from `Duplex broker` in the conversation it wrote in, addressed to it and answering its message, delivered and woken like any other. Its event carries `notice`: `message_id`, `conversation_id`, `recipient`, `state`, `reason`, `at`. |
 
 A broker message produces no receipt or notice, so a notice that cannot be delivered ends there. Users other than the owner, such as a named service, get neither. Each receipt and notice is kept in `sender_notices`, one of each kind per delivery.
 
@@ -212,7 +212,7 @@ A session asks another to do a piece of work and gets a result back. Each task h
 | `POST /api/adapter/questions/{id}/answer` | `answer` (1 to 20000) | requester | question |
 | `POST /api/adapter/questions/{id}/withdraw` | | assignee | question |
 
-IDs are shown hyphenated and accepted either way. A task is `working`, `waiting_for_children`, `result_available`, `failed` or `cancelled`; the view carries `outcome`, `result`, `delivered_at`, `children`, open `questions` and the times in UTC ISO 8601. `open=1` lists live tasks and finished ones whose result is unread; `open=0` lists every task.
+IDs are shown hyphenated and accepted either way. A task is `working`, `waiting_for_children`, `result_available`, `failed` or `cancelled`; the view carries `outcome`, `result`, `delivered_at` (the requester's first read of the ended task's result), `assignment_read_at` (the assignee's first read of its assigned notice), `children`, open `questions` and the times in UTC ISO 8601. `open=1` lists live tasks and finished ones whose result is unread; `open=0` lists every task.
 
 | Rule | How |
 |---|---|
@@ -221,7 +221,7 @@ IDs are shown hyphenated and accepted either way. A task is `working`, `waiting_
 | Reading | The requester's first `GET` of an ended task sets `delivered_at` and returns the result. Until then the result notice follows the ladder like any message. |
 | Cancel | The requester or the owner cancels a task and every live task below it. Each assignee gets the cancelled notice; queued deliveries of that task's earlier notices to it are cancelled; open questions are withdrawn. An ended task is 409. |
 | Questions | The assignee asks and the requester answers; the assignee may withdraw. Answering a closed question is 409. When a question closes while its notice to the requester is still `queued`, that delivery is cancelled (`question answered` or `question withdrawn`); one already handed over runs on. A task that ends closes its open questions. |
-| Nudge | A session that reports `idle` while it holds a `working` task with no live child and no report gets the nudge notice once per task. |
+| Nudge | A session that reports `idle` while it holds a `working` task it has read the assignment of, with no live child and no report, gets the nudge notice once per task. A task whose assignment is still unread gets none: the assignment is what wakes the session, and a nudge sent beside it would be read in the same turn. |
 | Observed questions | When an assignee's turn state becomes `waiting`, each of its `working` tasks gets one open question of kind `observed`: `<assignee> is waiting for <waiting_for> on task <id>; only the owner or that session can clear it.` It names the kind of wait only. When the state leaves `waiting`, or the session registers again, those questions are withdrawn. |
 | Authority | A task's text is the requester's: it carries no authority beyond what the owner granted, and the adapter's rules for a task notice say so. |
 

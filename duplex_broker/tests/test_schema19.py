@@ -86,7 +86,7 @@ def test_schema19_ends_each_notice_delivery_and_leaves_every_request(tmp_path: P
     clock = Clock(START + REQUEST_ANSWER_WINDOW + 60)
     store = Store(path, now=clock, owner="owner")
     try:
-        assert store.schema == SCHEMA_VERSION == 23
+        assert store.schema == SCHEMA_VERSION == 24
         after = rows(path)
         # Each notice ended as a request keeps its end and its time, and says it was a notice.
         for n in ("n1", "n3", "n4"):

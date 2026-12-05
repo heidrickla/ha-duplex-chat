@@ -1,3 +1,13 @@
+## Unreleased
+
+## 0.17.1
+
+- Owners can assign or clear the HA management orchestrator role from the System panel or `duplex owner orchestrator-role`. Its live holder can transfer it to a live Claude or Codex session with `bridge_transfer_orchestrator`. Services can look up the live holder for routing.
+- The broker migrates schema 23 to 24 by adding the `session_roles` table.
+- When the client starts a replacement adapter while the previous adapter still holds the session lock, the next tool call asks the holder to release the lock. The replacement then registers for the same session.
+- A session with verified re-wake support returns handed-over, unread deliveries to its queue when it re-registers. In-flight service requests and deliveries without a verified re-wake route still close as uncertain.
+- A delegated task's nudge waits until the assignee first reads the assignment. The assignment and nudge both say the work starts in the current turn, and `assignment_read_at` records when the assignment was first read.
+
 ## 0.17.0
 
 - Adapters declare who they serve with the `Estate-Client` and `Estate-Orch` headers on every broker call: the Claude adapter its session, the Codex MCP and standalone adapters `codex` and the thread, the Antigravity controller and GUI its conversation, the OpenCode adapter its client, the waker `host:waker`.

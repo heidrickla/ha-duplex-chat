@@ -651,6 +651,13 @@ impl Adapter {
         Ok(self.get(&format!("/api/adapter/tasks/{}", quote(task_id, "")))?)
     }
 
+    pub fn transfer_orchestrator(&self, binding_id: &str) -> Result<Value, AdapterError> {
+        Ok(self.post(
+            "/api/adapter/roles/ha-management-orchestrator/transfer",
+            Some(&json!({"binding_id": binding_id})),
+        )?)
+    }
+
     fn task_post(&self, path: &str, body: Option<&Value>) -> Result<Value, AdapterError> {
         Ok(self.post(&format!("/api/adapter/{path}"), body)?)
     }

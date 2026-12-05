@@ -479,6 +479,33 @@ def test_reconnect_marks_in_flight_uncertain_and_refuses_the_old_lease(store: St
     assert nxt[0].lease_generation == again.lease_generation
 
 
+def test_an_unread_delivery_waits_for_the_new_lease_of_a_session_with_a_rewake_route(store: Store) -> None:
+    """The 2026-12-04 incident: a second `duplex mcp` took a Codex thread over while a delegated task sat
+    handed to the first and unread; the registration closed it `uncertain` and it was lost. A session that
+    declares `rewake` reads by its own step, so what its old lease had in flight is unread and is queued
+    again, ahead of what waited behind it, for the new lease to claim."""
+    caps = {"receive_messages": "verified", "rewake": "verified"}
+    native = uuid.uuid4().hex
+    first, token = store.register_binding("codex", native, "codex session", "/w", "local", caps)
+    dm = store.open_direct("owner", first.id)
+    handed = store.post_message(OWNER, dm.id, cid(), "handed over, unread")
+    behind = store.post_message(OWNER, dm.id, cid(), "still queued")
+    claimed = store.claim_next(first.id, first.lease_generation)
+    assert claimed is not None
+    store.transition(claimed[0].id, first.id, first.lease_generation, "accepted")
+
+    again, _ = store.register_binding(
+        "codex", native, "codex session", "/w", "local", caps, current_token=token
+    )
+    assert again.lease_generation == first.lease_generation + 1
+    assert store.deliveries_for(handed.message.id)[0].state == "queued"
+    nxt = store.claim_next(again.id, again.lease_generation)
+    assert nxt is not None and nxt[1].id == handed.message.id
+    assert store.deliveries_for(behind.message.id)[0].state == "queued"
+    with pytest.raises(Conflict):
+        store.transition(claimed[0].id, first.id, first.lease_generation, "consumed")
+
+
 def test_conversation_stop_cancels_only_its_own_queue(store: Store) -> None:
     claude = bind(store)
     group = store.create_group("owner", "g")

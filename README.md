@@ -42,11 +42,11 @@ The Status view in the dark theme, with example data. The panel also has Chat, T
 | Feature | What |
 |---|---|
 | Conversations | Direct and group chats with a durable event log; a group is owner directed, consult (a session asks another once per owner message) or collaborate (an objective, a turn budget and a deadline), and a session that addresses another starts a collaboration itself; a message can be redirected to another session. |
-| Delivery | Each message shows its state per recipient, with read receipts for the sender, a failure notice from `Duplex broker` when a delivery ends failed or uncertain, re-wakes of an unread message, and a hold after repeated unread closures. |
+| Delivery | Each message shows its state per recipient, with read receipts for the sender, a failure notice from `Duplex broker` when a delivery ends failed or uncertain, re-wakes of an unread message, and a hold after repeated unread closures. A replacement adapter can take over its session from the previous process. Re-registration returns unread handed-over messages to the queue when the session supports verified re-wake. |
 | Send modes | `auto`, `queue`, `steer` and `restart`, declared per session, with the turn state each session reports (`busy`, `idle`, `waiting`). |
-| Delegated tasks | A session hands work to another in its group, with a done-when, questions, child tasks, a nudge and a cancel. |
+| Delegated tasks | A session hands work to another in its group, with a done-when, questions, child tasks and a cancel. A nudge waits until the assignee has first read the assignment. |
 | Usage-limit resume | A session stopped by a usage limit gets one "continue" after the reset; the optional waker starts a closed session for it. |
-| Named services | A local service posts notices a session reads on demand, sends requests that wake the session, and lists sessions through its own routes. |
+| Named services | A local service posts notices a session reads on demand, sends requests that wake the session, and looks up live sessions and the current HA management orchestrator through its own routes. |
 | Owner devices | Any client pairs with the pairing code and uses the whole owner API (`docs/owner-api.md`); `duplex owner` is one such client. |
 | Other runtimes | OpenCode and one-shot commands through stateless proxy endpoints; Antigravity through a native CLI session or the App's MCP route. |
 | Optional members | A model member on any OpenAI-compatible server, and a ChatGPT connector over OAuth and MCP. |
@@ -56,7 +56,7 @@ The Status view in the dark theme, with example data. The panel also has Chat, T
 | Path | What |
 |---|---|
 | `duplex_broker/` | The broker and its Home Assistant add-on (`duplex_broker`, port 8790). Options and routes: `duplex_broker/DOCS.md`. |
-| `crates/duplex/` | The `duplex` binary. `duplex mcp` is the MCP server a Claude Code session or a Codex task runs: fifteen `bridge_*` tools, the wake, the turn state and usage-limit readers. `duplex setup` registers it, `duplex owner` runs owner commands, `duplex compat check` compares the installed Claude Code and Codex with the releases this build was reviewed against. `duplex opencode` (also built as the windowless `duplex-opencode.exe`) serves OpenCode and one-shot command proxy endpoints; `duplex antigravity` and `duplex gui-mcp` serve Antigravity. |
+| `crates/duplex/` | The `duplex` binary. `duplex mcp` is the MCP server a Claude Code session or a Codex task runs: `bridge_*` tools, the wake, the turn state and usage-limit readers. `duplex setup` registers it, `duplex owner` runs owner commands, `duplex compat check` compares the installed Claude Code and Codex with the releases this build was reviewed against. `duplex opencode` (also built as the windowless `duplex-opencode.exe`) serves OpenCode and one-shot command proxy endpoints; `duplex antigravity` and `duplex gui-mcp` serve Antigravity. |
 | `crates/duplex-proto/` | What `duplex` and the waker share: the broker client, IDs, the wake line and the contract types. |
 | `crates/duplex-waker/` | An optional windowless Windows program, run by a logon task, that starts a closed Claude session or Codex thread when a usage-limit resume is waiting for it. `crates/duplex-waker/README.md`. |
 | `docs/antigravity-native.md`, `docs/antigravity-gui.md` | `duplex antigravity`, which holds one native Antigravity CLI session on the signed-in subscription, and `duplex gui-mcp` with `duplex gui-hook`, the guarded MCP route for Antigravity App conversations (Linux). |
@@ -98,12 +98,15 @@ duplex setup --broker http://homeassistant.local:8790
 duplex owner enroll --broker http://homeassistant.local:8790 --pairing-code <pairing code>
 duplex owner sessions
 duplex owner session-ids <id> --json
+duplex owner orchestrator-role
 duplex owner list
 duplex owner runtime-reports
 duplex owner runtime-report-close <report id>
 ```
 
 `duplex owner` with no arguments lists every command. The device token is kept in `~/.duplex-chat/owner-device.json` and never printed.
+
+The owner can assign or clear the HA management orchestrator in the Duplex System panel or with `duplex owner orchestrator-role assign <session>` and `duplex owner orchestrator-role clear`. The current live holder passes the role to a live Claude or Codex successor with `bridge_transfer_orchestrator`.
 
 `session-ids` looks up an active Claude or Codex binding using an exact ID. The Duplex binding ID also identifies the session in Forge Queue. A desktop ID comes from this machine’s provider records. Missing local records leave fields unavailable, and an ambiguous match is refused.
 

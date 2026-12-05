@@ -548,33 +548,64 @@ def nudges(store: Store, task: dict[str, Any]) -> list[dict[str, Any]]:
     return [m for m in messages(store, task["conversation_id"].replace("-", "")) if m["kind"] == "task_nudge"]
 
 
+def read_inbox(store: Store, binding: Binding) -> None:
+    """The session's adapter hands over everything queued for it and the session reads it."""
+    while (claimed := store.claim_next(binding.id, binding.lease_generation)) is not None:
+        for state in ("accepted", "consumed"):
+            store.transition(claimed[0].id, binding.id, binding.lease_generation, state)
+
+
 def test_an_idle_assignee_with_an_unreported_task_is_nudged_once_per_task(store: Store) -> None:
     a, b = bind(store, "a"), bind(store, "b")
     task = delegate(store, a, b)
+    read_inbox(store, b)
     turn(store, b, "busy", None)
     assert nudges(store, task) == []
     turn(store, b, "idle", None)
     (nudge,) = nudges(store, task)
     assert nudge["to"] == [b.id] and nudge["client"] == f"task:{raw_id(task)}:nudge"
     assert nudge["text"] == (
-        f"Task {task['id']} is open: report a result with bridge_task_report, or ask with bridge_task_ask."
+        f"Task {task['id']} is still open and unreported: carry on with it now, then report the result"
+        " with bridge_task_report, or ask with bridge_task_ask."
     )
     turn(store, b, "busy", None)
     turn(store, b, "idle", None)
     turn(store, b, "idle", None)
     assert len(nudges(store, task)) == 1
     other = delegate(store, a, b, "another")
+    read_inbox(store, b)
     turn(store, b, "idle", None)
     assert len(nudges(store, task)) == 1 and len(nudges(store, other)) == 1
 
 
+def test_the_nudge_waits_until_the_assignee_has_read_its_assignment(store: Store) -> None:
+    """Incident 2026-12-05: the adapter's claim reported the idle assignee before it had read the
+    assignment, so the one nudge went out with it, was read in the same turn, and nothing was left to
+    remind the assignee when that turn ended without starting the task."""
+    a, b = bind(store, "a"), bind(store, "b")
+    task = delegate(store, a, b)
+    turn(store, b, "idle", None)
+    assert nudges(store, task) == []
+    assert tasks.get_task(store, a, task["id"])["assignment_read_at"] is None
+    read_inbox(store, b)
+    seen = tasks.get_task(store, a, task["id"])
+    assert seen["assignment_read_at"] is not None and seen["delivered_at"] is None
+    turn(store, b, "busy", None)
+    assert nudges(store, task) == []
+    turn(store, b, "idle", None)
+    assert len(nudges(store, task)) == 1
+
+
 def test_no_nudge_for_a_reported_task_one_with_live_children_or_another_sessions_task(store: Store) -> None:
     a, b, c, d, parent = family(store)
+    read_inbox(store, b)
     reported = delegate(store, a, c, "reported")
+    read_inbox(store, c)
     tasks.report(store, c, reported["id"], "done", "r")
     turn(store, c, "idle", None)
     assert nudges(store, reported) == []
     child = delegate(store, b, d, "child", parent=parent["id"])
+    read_inbox(store, d)
     turn(store, b, "idle", None)
     assert nudges(store, parent) == []
     turn(store, d, "idle", None)

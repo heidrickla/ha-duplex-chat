@@ -98,6 +98,9 @@ TRANSITIONS: dict[DeliveryState, frozenset[DeliveryState]] = {
 # Why a delivery in flight when its session registered again ends uncertain (and what `requeue_unanswered`
 # recognizes as that end).
 REREGISTERED = "the session registered again before reading it"
+# Why an unread delivery in flight to a session with a re-wake route went back to the queue when it registered
+# again: its new adapter claims it and wakes the session for it.
+REQUEUED_UNREAD = "the session registered again before reading it; it waits for the new adapter"
 # Terminal states that are not a normal end: each change into one records why.
 REASON_STATES: frozenset[DeliveryState] = frozenset({"uncertain", "cancelled", "failed"})
 READ_STATES: frozenset[DeliveryState] = frozenset({"consumed", "responded"})
@@ -111,8 +114,10 @@ ENVELOPE = ("from", "to", "sent_at", "notice")
 log = logging.getLogger(__name__)
 BROKER_BINDING_ID = "broker"
 BROKER_TITLE = "Duplex broker"
+ORCHESTRATOR_ROLE = "ha-management-orchestrator"
+ORCHESTRATOR_PROVIDERS = frozenset({"claude", "codex"})
 
-SCHEMA_VERSION = 23
+SCHEMA_VERSION = 24
 SCHEMA = """
 CREATE TABLE session_bindings (
   id TEXT PRIMARY KEY,
@@ -561,6 +566,12 @@ SCHEMA_V23 = """
 ALTER TABLE session_bindings ADD COLUMN declared_client TEXT;
 ALTER TABLE session_bindings ADD COLUMN declared_orch TEXT
 """
+SCHEMA_V24 = f"""
+CREATE TABLE session_roles (
+  role TEXT PRIMARY KEY CHECK (role = '{ORCHESTRATOR_ROLE}'),
+  binding_id TEXT NOT NULL REFERENCES session_bindings (id)
+)
+"""
 # A delivery `d` some path ended because it took the delivery for a request: the deadline sweep (failed or
 # uncertain), the delivery window's end of a read, unanswered one, or a retire's end of one (both failed).
 # Other ends, such as REREGISTERED, are any delivery's. Its arguments: REQUEST_EXPIRED, READ_UNANSWERED,
@@ -632,6 +643,7 @@ MIGRATIONS = {
     21: SCHEMA_V21,
     22: SCHEMA_V22,
     23: SCHEMA_V23,
+    24: SCHEMA_V24,
 }
 # Steps that rewrite existing rows after their schema change: the Store method to run.
 REWRITES = {
@@ -845,6 +857,13 @@ class Declared:
 
     client: str
     orch: str | None = None
+
+
+@dataclass(frozen=True)
+class OrchestratorRole:
+    state: Literal["unassigned", "inactive", "active"]
+    binding_id: str | None = None
+    role: str = ORCHESTRATOR_ROLE
 
 
 @dataclass(frozen=True)
@@ -1587,12 +1606,19 @@ class Store:
                 )
                 binding_id = cast(str, row["id"])
                 self._name_direct_conversations(db, binding_id, title)
-                # What the old lease had in flight may or may not have run: never resend it silently.
+                # What the old lease had in flight: to a session that declared a re-wake route it was handed
+                # over as a fixed wake line and not read (a read is its own step), so it waits for the new
+                # lease; anything else, and every request, may have run and is never resent silently.
                 stale = db.execute(
                     INFLIGHT_BY_BINDING,
                     (binding_id, *INFLIGHT),
                 ).fetchall()
+                unread = previous is not None and previous.capabilities.get(REWAKE_CAPABILITY) == "verified"
                 for delivery in stale:
+                    handed = self._delivery(db, delivery["id"])
+                    if unread and not is_request(db, handed.message_id):
+                        self.requeue_unanswered(db, handed.id, REQUEUED_UNREAD)
+                        continue
                     self._set_state(
                         db,
                         delivery["id"],
@@ -1892,6 +1918,59 @@ class Store:
         """Registered bindings, with an optional discovery or cleanup view."""
         with self._read() as db:
             return self._active_bindings(db, state=state, older_than_days=older_than_days)
+
+    def orchestrator_role(self) -> OrchestratorRole:
+        with self._read() as db:
+            return self._orchestrator_role(db, self._now())
+
+    def _orchestrator_role(self, db: sqlite3.Connection, now: float) -> OrchestratorRole:
+        holder = db.execute(
+            "SELECT b.* FROM session_roles r JOIN session_bindings b ON b.id = r.binding_id WHERE r.role = ?",
+            (ORCHESTRATOR_ROLE,),
+        ).fetchone()
+        if holder is None:
+            return OrchestratorRole("unassigned")
+        if not self._live_role_binding(db, holder, now):
+            return OrchestratorRole("inactive")
+        return OrchestratorRole("active", holder["id"])
+
+    def _live_role_binding(self, db: sqlite3.Connection, row: sqlite3.Row, now: float) -> bool:
+        return (
+            not cast(str, row["token_sha"]).startswith(RELEASED)
+            and self.binding_state(db, self._binding_row(row), now) == "live"
+        )
+
+    def assign_orchestrator_role(self, actor: Actor, binding_id: str | None) -> OrchestratorRole:
+        if actor != Actor.user(self.owner):
+            raise Forbidden("only the owner assigns or clears the orchestrator role")
+        with self._write() as db:
+            if binding_id is None:
+                db.execute("DELETE FROM session_roles WHERE role = ?", (ORCHESTRATOR_ROLE,))
+                return OrchestratorRole("unassigned")
+            return self._assign_orchestrator_role(db, binding_id, self._now())
+
+    def transfer_orchestrator_role(self, holder: Binding, binding_id: str) -> OrchestratorRole:
+        with self._write() as db:
+            now = self._now()
+            self._require_lease(db, holder.id, holder.lease_generation)
+            if self._orchestrator_role(db, now).binding_id != holder.id:
+                raise Forbidden("only the live orchestrator role holder can transfer it")
+            return self._assign_orchestrator_role(db, binding_id, now)
+
+    def _assign_orchestrator_role(
+        self, db: sqlite3.Connection, binding_id: str, now: float
+    ) -> OrchestratorRole:
+        row = db.execute("SELECT * FROM session_bindings WHERE id = ?", (binding_id,)).fetchone()
+        if row is None:
+            raise NotFound("no such session")
+        if row["provider"] not in ORCHESTRATOR_PROVIDERS or not self._live_role_binding(db, row, now):
+            raise Invalid("the orchestrator role requires a live Claude or Codex session")
+        db.execute(
+            "INSERT INTO session_roles (role, binding_id) VALUES (?, ?)"
+            " ON CONFLICT (role) DO UPDATE SET binding_id = excluded.binding_id",
+            (ORCHESTRATOR_ROLE, binding_id),
+        )
+        return OrchestratorRole("active", binding_id)
 
     def _active_bindings(
         self,

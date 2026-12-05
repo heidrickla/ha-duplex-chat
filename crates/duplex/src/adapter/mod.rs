@@ -6,6 +6,7 @@
 //! arrives as tool data, not as a prompt.
 
 mod chat;
+pub mod lock;
 mod serve;
 
 use crate::compat::adapter_info;
@@ -253,10 +254,10 @@ pub struct Adapter {
     pub(crate) source: Mutex<Box<dyn Source>>,
     /// Held while the outbox is sent, so a verdict goes to the broker once.
     pub(crate) outgoing: Mutex<()>,
-    /// This session's lock file, held for the life of the process once taken: one adapter per
-    /// session on this machine registers, so a second `duplex mcp` with the same session (one a
-    /// shell in the session started) never rotates the token from under the one serving it.
-    pub(crate) session_lock: Mutex<Option<std::fs::File>>,
+    /// This session's lock file (`lock`): one adapter per session on this machine registers, so a
+    /// second `duplex mcp` with the same session (one a shell in the session started) never
+    /// rotates the token from under the one serving it, and the one the client calls takes it over.
+    pub(crate) session_lock: Mutex<lock::SessionHold>,
 }
 
 impl Adapter {
@@ -301,7 +302,7 @@ impl Adapter {
             reading: Mutex::new(0),
             source: Mutex::new(source),
             outgoing: Mutex::new(()),
-            session_lock: Mutex::new(None),
+            session_lock: Mutex::new(lock::SessionHold::Unheld),
         }
     }
 
@@ -503,55 +504,61 @@ impl Adapter {
         }
     }
 
-    /// Takes this session's lock, once: only the adapter holding it registers. Another process
-    /// holding it is serving the session, and this one stays unregistered until that one exits. A
-    /// folder whose files cannot be locked is logged and does without.
-    fn hold_session(&self) -> Result<(), AdapterError> {
+    /// Takes this session's lock: only the adapter holding it registers. With `take_over` (the
+    /// session's client called this process) a holder is asked to let go; without, a holder keeps
+    /// it and this process stays unregistered.
+    fn hold_session(&self, take_over: bool) -> Result<(), AdapterError> {
         let mut held = self
             .session_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if held.is_some() {
+        if held.serves() {
             return Ok(());
         }
         let Some(path) = self.session_file("lock") else {
+            *held = lock::SessionHold::Unlockable;
             return Ok(());
         };
-        if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        let file = match std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(&path)
-        {
-            Ok(file) => file,
-            Err(err) => {
-                log::warn(format!(
-                    "cannot open the session lock {}: {err}; registering without it",
-                    path.display()
-                ));
-                return Ok(());
-            }
+        *held = lock::take(&path, take_over).map_err(|refused| AdapterError::Invalid(refused.0))?;
+        Ok(())
+    }
+
+    /// Lets go of the session's lock when another process asked for it: that process is the one
+    /// the client calls. This lease ends when it registers; this process registers again only once
+    /// it is called or the lock is free. Run from the watch loop.
+    pub fn yield_session(&self) {
+        let Some(path) = self.session_file("lock") else {
+            return;
         };
-        match file.try_lock() {
-            Ok(()) => {
-                *held = Some(file);
-                Ok(())
-            }
-            Err(std::fs::TryLockError::WouldBlock) => Err(AdapterError::Invalid(format!(
-                "another duplex adapter on this machine serves this session (it holds {}), so this one does not register",
-                path.display()
-            ))),
-            Err(std::fs::TryLockError::Error(err)) => {
-                log::warn(format!(
-                    "cannot lock {}: {err}; registering without it",
-                    path.display()
-                ));
-                Ok(())
-            }
+        let mut held = self
+            .session_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !matches!(*held, lock::SessionHold::Held(_)) {
+            return;
         }
+        if let Some(asker) = lock::asked_for(&path) {
+            *held = lock::SessionHold::Unheld;
+            log::warn(format!(
+                "process {asker} was called for this session and takes it over; this one stops serving it"
+            ));
+        }
+    }
+
+    /// Serves the session from this process because its client called it here: takes the lock
+    /// over from any other process and registers. A process that holds the lock is left as it is
+    /// (registered, retired, or waiting on the owner's release).
+    pub fn answer_call(&self) -> Result<(), AdapterError> {
+        let serving = self
+            .session_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .serves();
+        if serving {
+            return Ok(());
+        }
+        self.hold_session(true)?;
+        self.register()
     }
 
     /// After a registration refused for want of the current token: asks the broker to tell the
@@ -728,7 +735,7 @@ impl Adapter {
     }
 
     pub fn register(&self) -> Result<(), AdapterError> {
-        self.hold_session()?;
+        self.hold_session(false)?;
         let have = self.st().adapter.is_some();
         if !have {
             let info = self.describe_self();

@@ -191,7 +191,7 @@ mod tests {
         assert_eq!(out.len(), 4, "a notification gets no answer");
         assert_eq!(out[0]["result"]["protocolVersion"], "2024-11-05");
         assert_eq!(out[0]["result"]["serverInfo"]["name"], "duplex");
-        assert_eq!(out[1]["result"]["tools"].as_array().unwrap().len(), 15);
+        assert_eq!(out[1]["result"]["tools"].as_array().unwrap().len(), 16);
         assert_eq!(out[2]["result"], json!({}));
         assert_eq!(out[3]["error"]["code"], -32601);
     }

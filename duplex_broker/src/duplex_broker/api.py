@@ -30,7 +30,7 @@ from typing import Annotated, Any, Literal
 from fastapi import Depends, FastAPI, Query, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from . import __version__, resume, runtime, tasks, waker
 from .assist import DEFAULT_URL as ASSIST_URL
@@ -47,6 +47,7 @@ from .store import (
     DEVICE_TOKEN_PREFIX,
     MAX_COLLABORATION_MINUTES,
     MAX_COLLABORATION_TURNS,
+    ORCHESTRATOR_ROLE,
     OWNER_ONLY,
     SCHEMA_VERSION,
     Actor,
@@ -236,6 +237,16 @@ class DirectIn(BaseModel):
 
 class MemberIn(BaseModel):
     binding_id: str
+
+
+class RoleAssignmentIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    binding_id: Annotated[str, Field(min_length=1, max_length=100)] | None
+
+
+class RoleTransferIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    binding_id: str = Field(min_length=1, max_length=100)
 
 
 SendMode = Literal["auto", "queue", "steer", "restart"]
@@ -984,6 +995,23 @@ def create_app(store: Store, settings: Settings) -> FastAPI:
             {"id": binding.id, "title": binding.title, "provider": binding.provider, "active": binding.active}
             for binding in store.list_bindings(state="live")
         ]
+
+    @app.get(f"/api/service/{{name}}/roles/{ORCHESTRATOR_ROLE}")
+    def service_orchestrator_role(name: str, request: Request) -> dict[str, Any]:
+        require_service(name, request)
+        return asdict(store.orchestrator_role())
+
+    @app.get(f"/api/roles/{ORCHESTRATOR_ROLE}")
+    def owner_orchestrator_role(actor: User) -> dict[str, Any]:
+        return asdict(store.orchestrator_role())
+
+    @app.post(f"/api/roles/{ORCHESTRATOR_ROLE}")
+    def owner_assign_orchestrator_role(body: RoleAssignmentIn, actor: User) -> dict[str, Any]:
+        return asdict(store.assign_orchestrator_role(actor, body.binding_id))
+
+    @app.post(f"/api/adapter/roles/{ORCHESTRATOR_ROLE}/transfer")
+    def adapter_transfer_orchestrator_role(body: RoleTransferIn, binding: Adapter) -> dict[str, Any]:
+        return asdict(store.transfer_orchestrator_role(binding, body.binding_id))
 
     @app.post("/api/sessions/{binding_id}/release")
     def release(binding_id: str, actor: User) -> dict[str, Any]:

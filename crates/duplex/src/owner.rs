@@ -21,6 +21,8 @@ duplex owner sessions [--idle] [--json]            live sessions, or idle sessio
 duplex owner session-ids <id> [--json]            desktop, transcript and active binding IDs
 duplex owner release <session>                     its next registration takes the binding
 duplex owner retire <session>                      retire a binding, named by id or title
+duplex owner orchestrator-role [assign <session>|clear]
+                                                   show or change the HA management orchestrator
 duplex owner group <title> <session>...            create a group with those sessions
 duplex owner detail <conversation>
 duplex owner mode <conversation> user_directed|consult
@@ -554,6 +556,25 @@ pub fn run(args: &[String], out: &mut dyn Write, path: &Path) -> Done {
     match verb.as_str() {
         "sessions" => sessions(&device, rest, out)?,
         "session-ids" => session_ids::run(&device, rest, out)?,
+        "orchestrator-role" => {
+            let path = "/api/roles/ha-management-orchestrator";
+            let role = match rest {
+                [] => device.get(path)?,
+                [action, name] if action == "assign" => {
+                    let id = device
+                        .session_ids(std::slice::from_ref(name))?
+                        .into_iter()
+                        .next()
+                        .ok_or(Failure::Usage)?;
+                    device.post(path, Some(&json!({"binding_id": id})))?
+                }
+                [action] if action == "clear" => {
+                    device.post(path, Some(&json!({"binding_id": null})))?
+                }
+                _ => return Err(Failure::Usage),
+            };
+            show(out, &role);
+        }
         "release" | "retire" => {
             let name = arg(rest, 0)?;
             let all = rows(device.get("/api/sessions")?)

@@ -865,7 +865,7 @@ def test_a_request_its_service_reads_as_failed_is_never_queued_again(
     with store._write() as db:
         assert not store.requeue_unanswered(db, claimed["delivery"]["id"], "the waker's run ended")
     assert read_request(client, "review:30")["state"] == "failed"
-    # Any other message closed by the re-registration still goes out again.
+    # Any other message the old lease held unread goes back to the queue at the re-registration itself.
     direct = store.open_direct(store.owner, binding)
     store.post_message(Actor.user(store.owner), direct.id, "owner-30", "fyi", None)
     fresh = {"authorization": f"Bearer {again.json()['token']}"}
@@ -874,8 +874,8 @@ def test_a_request_its_service_reads_as_failed_is_never_queued_again(
         "/api/adapter/register", headers=enroll, json={**body, "current_token": again.json()["token"]}
     )
     assert third.status_code == 201, third.text
-    with store._write() as db:
-        assert store.requeue_unanswered(db, owners["delivery"]["id"], "the waker's run ended")
+    with store._read() as db:
+        assert store._delivery(db, owners["delivery"]["id"]).state == "queued"
 
 
 def test_an_extension_moves_only_the_named_requests_deadline(

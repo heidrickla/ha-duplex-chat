@@ -218,6 +218,16 @@ button.small { padding: 2px var(--sp-2); }
     </div>
 
     <div class="view" id="view-system" hidden>
+      <section class="card" aria-labelledby="orchestrator-title">
+        <h2 id="orchestrator-title"><i></i>HA management orchestrator</h2>
+        <p id="orchestrator-holder" role="status">Loading role</p>
+        <form class="row" id="orchestrator-form">
+          <label for="orchestrator-session">Claude or Codex session</label>
+          <select id="orchestrator-session" required></select>
+          <button type="submit">Assign</button>
+          <button type="button" id="orchestrator-clear" disabled>Clear assignment</button>
+        </form>
+      </section>
       <section class="card" aria-labelledby="brc-title">
         <h2 id="brc-title"><i></i>Runtime breaches</h2>
         <div class="sub">Clauses of the Claude Code and Codex contract that fail on a runtime version, as the start or run check saw them. Closing one releases the sessions it held; a floor stays.</div>
@@ -390,6 +400,8 @@ const ROUTES = {
   subscriptions: ["GET", "api/subscriptions"],
   devices: ["GET", "api/devices"],
   device: ["POST", "api/devices/{id}/{switch}"],
+  orchestratorRole: ["GET", "api/roles/ha-management-orchestrator"],
+  assignOrchestrator: ["POST", "api/roles/ha-management-orchestrator"],
 };
 
 // One call to the broker: args are the route's {x} values plus `query` and `body`. A write carries the
@@ -1584,7 +1596,46 @@ $("tasks-scope").addEventListener("click", (ev) => {
 });
 
 // ---------------------------------------------------------------- system
+let orchestratorSignature = "";
+async function refreshOrchestrator(quiet) {
+  await act(async () => {
+    const [role, sessions] = await Promise.all([call("orchestratorRole"), call("sessions")]);
+    const candidates = sessions.filter((s) => s.active && ["claude", "codex"].includes(s.provider));
+    const current = candidates.find((s) => s.id === role.binding_id);
+    $("orchestrator-holder").textContent = current ? current.title :
+      role.state === "inactive" ? "Assigned session is inactive" :
+      role.state === "active" ? "Assigned session is active" : "Unassigned";
+    $("orchestrator-clear").disabled = role.state === "unassigned";
+    const signature = JSON.stringify([role.binding_id, candidates.map((s) => [s.id, s.title])]);
+    if (signature === orchestratorSignature) return;
+    orchestratorSignature = signature;
+    const select = $("orchestrator-session");
+    const previous = select.value;
+    select.replaceChildren(...[["", "Choose a Claude or Codex session"], ...candidates.map((s) => [s.id, `${s.title} (${s.provider === "codex" ? "Codex" : "Claude"})`])].map(([id, title]) => {
+      const option = document.createElement("option");
+      option.value = id;
+      option.textContent = title;
+      return option;
+    }));
+    select.value = candidates.some((s) => s.id === previous) ? previous : current?.id || "";
+  }, quiet);
+}
+
+async function setOrchestrator(bindingId) {
+  if (await act(async () => { await call("assignOrchestrator", { body: { binding_id: bindingId } }); return true; })) {
+    notify(bindingId ? "Orchestrator assigned" : "Assignment cleared", true);
+    await refreshOrchestrator();
+  }
+}
+$("orchestrator-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  const id = $("orchestrator-session").value;
+  if (id) setOrchestrator(id);
+});
+$("orchestrator-clear").addEventListener("click", () => setOrchestrator(null));
+
 async function refreshSystem(quiet) {
+  const roleRefresh = refreshOrchestrator(quiet);
   await act(async () => {
     const [breaches, floors, refusals, limits, starts, subs, devices] = await Promise.all([call("breaches", { query: { all: 1 } }), call("floors"), call("refusals"), call("limits"), call("wakerStarts"), call("subscriptions"), call("devices")]);
     fillTable($("brc-table"), ["First seen", "Runtime", "Clause", "Check", "Source", "Adapter", "Seen", "State", ""], breaches.map((b) => [whenIso(b.first_seen), b.runtime + " " + b.runtime_version, b.clause, b.check, b.source, b.adapter_version, b.count, b.state === "closed" ? "closed by " + b.closed_by : b.state === "fixed" ? "fixed in " + b.fixed_in : "open", b.state === "closed" ? "" : button("Close", async () => {
@@ -1601,6 +1652,7 @@ async function refreshSystem(quiet) {
       if (await act(async () => { await call("device", { id: d.id, switch: d.disabled ? "enable" : "disable" }); return true; })) refreshSystem();
     }, "small")]), "No device enrolled.");
   }, quiet);
+  await roleRefresh;
 }
 
 // ---------------------------------------------------------------- loading

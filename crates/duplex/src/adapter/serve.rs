@@ -37,9 +37,11 @@ impl Adapter {
         std::thread::spawn(move || server.serve());
     }
 
-    /// Reads the session once and reports what changed. A failed read or report is noted in
-    /// `watch_error` and tried again on the next call: it never ends the loop.
+    /// Lets the session go to a process its client called, then reads the session once and
+    /// reports what changed. A failed read or report is noted in `watch_error` and tried again on
+    /// the next call: it never ends the loop.
     pub fn watch_once(&self) {
+        self.yield_session();
         if !self.is_registered() {
             return;
         }

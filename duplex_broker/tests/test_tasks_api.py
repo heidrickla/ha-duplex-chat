@@ -238,19 +238,23 @@ def test_the_turn_route_drives_the_nudge_and_the_observed_question(client: TestC
     assert "waiting for approval" in seen[0]["text"]
     client.post("/api/adapter/turn", json={"state": "idle", "seq": next(SEQ)}, headers=worker_h)
     assert client.get(f"/api/adapter/tasks/{task['id']}", headers=boss_h).json()["questions"] == []
-    claimed = []
-    while (r := client.post("/api/adapter/claim", headers=worker_h)).status_code == 200:
-        claimed.append(r.json()["message"]["notice"]["kind"])
-        client.post(
-            f"/api/adapter/deliveries/{r.json()['delivery']['id']}/state",
-            json={"state": "accepted"},
-            headers=worker_h,
-        )
-        client.post(
-            f"/api/adapter/deliveries/{r.json()['delivery']['id']}/state",
-            json={"state": "consumed"},
-            headers=worker_h,
-        )
+    claimed: list[str] = []
+
+    def read_all() -> None:
+        while (r := client.post("/api/adapter/claim", headers=worker_h)).status_code == 200:
+            claimed.append(r.json()["message"]["notice"]["kind"])
+            for state in ("accepted", "consumed"):
+                client.post(
+                    f"/api/adapter/deliveries/{r.json()['delivery']['id']}/state",
+                    json={"state": state},
+                    headers=worker_h,
+                )
+
+    # Idle before it read the assignment: no nudge yet.
+    read_all()
+    assert claimed == ["task_assigned"]
+    client.post("/api/adapter/turn", json={"state": "idle", "seq": next(SEQ)}, headers=worker_h)
+    read_all()
     assert claimed == ["task_assigned", "task_nudge"]
 
 

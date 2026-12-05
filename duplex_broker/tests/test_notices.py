@@ -267,7 +267,7 @@ def test_schema16_turns_each_service_direct_conversation_into_its_notices(
     monkeypatch.undo()
 
     upgraded = Store(path, owner="owner")
-    assert upgraded.schema == 23
+    assert upgraded.schema == 24
     # Schema 17: the service is a service everywhere it was stored, and the owner stays the user.
     with upgraded._read() as db:
         kinds = {

@@ -14,7 +14,7 @@ import json
 import sqlite3
 import uuid
 from collections.abc import Callable
-from typing import Any
+from typing import Any, cast
 
 from .ids import match_sessions, reply_id, stored_id
 from .store import (
@@ -101,6 +101,20 @@ def _at(value: float | None) -> str | None:
     return None if value is None else utc_iso(value)
 
 
+def _assignment_read_at(db: sqlite3.Connection, task: sqlite3.Row) -> float | None:
+    """When the assignee first read the task's assigned notice, or None while it has not."""
+    row = db.execute(
+        "SELECT MIN(e.created_at) FROM messages m JOIN deliveries d ON d.message_id = m.id"
+        " JOIN events e ON e.conversation_id = m.conversation_id AND e.message_id = m.id"
+        " AND e.type = 'delivery.changed'"
+        " AND json_extract(e.payload, '$.delivery_id') = d.id"
+        " AND json_extract(e.payload, '$.state') IN ('consumed', 'responded')"  # READ_STATES
+        " WHERE m.actor_kind = 'binding' AND m.actor_id = ? AND m.client_message_id = ? AND d.binding_id = ?",
+        (BROKER_BINDING_ID, f"task:{task['id']}:assigned", task["assignee_id"]),
+    ).fetchone()
+    return None if row is None else cast(float | None, row[0])
+
+
 def _view(db: sqlite3.Connection, task: sqlite3.Row, shown: Shown) -> dict[str, Any]:
     """A task as its two sessions and the owner read it. The result appears once the task has ended with
     one; a result still held for live children is not shown."""
@@ -123,7 +137,10 @@ def _view(db: sqlite3.Connection, task: sqlite3.Row, shown: Shown) -> dict[str, 
         "status": task["status"],
         "outcome": task["outcome"],
         "result": task["result"] if task["status"] in RESULT else None,
+        # The requester's first read of the ended task's result; the assignee's read of the assignment is
+        # assignment_read_at.
         "delivered_at": _at(task["delivered_at"]),
+        "assignment_read_at": _at(_assignment_read_at(db, task)),
         "children": [{"id": shown(c["id"]), "status": c["status"]} for c in children],
         "questions": [
             {"id": shown(q["id"]), "kind": q["kind"], "text": q["text"], "state": q["state"]}
@@ -650,16 +667,20 @@ def _sync_observed(store: Store, db: sqlite3.Connection, binding: Binding) -> No
 
 
 def _nudge(store: Store, db: sqlite3.Connection, binding: Binding) -> None:
-    """Remind an idle assignee of each task it has not reported, once per task."""
+    """Remind an idle assignee of each task it has read and not reported, once per task. A task whose
+    assignment is still unread gets none: the assignment itself is what wakes the session, and a nudge sent
+    beside it is read in the same turn and leaves nothing for when that turn ends without the work."""
     for task in db.execute(
         "SELECT * FROM tasks WHERE assignee_id = ? AND status = 'working' AND NOT EXISTS"
         " (SELECT 1 FROM tasks c WHERE c.parent_id = tasks.id"
         " AND c.status IN ('working', 'waiting_for_children')) ORDER BY created_at, id",
         (binding.id,),
     ).fetchall():
+        if _assignment_read_at(db, task) is None:
+            continue
         text = (
-            f"Task {reply_id(task['id'])} is open: report a result with bridge_task_report,"
-            " or ask with bridge_task_ask."
+            f"Task {reply_id(task['id'])} is still open and unreported: carry on with it now, then report"
+            " the result with bridge_task_report, or ask with bridge_task_ask."
         )
         posted = _notice(store, db, task, "nudge", binding.id, text)
         if posted is not None and posted.created:
