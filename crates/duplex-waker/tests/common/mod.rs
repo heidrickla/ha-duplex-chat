@@ -5,7 +5,11 @@
 
 use duplex_waker::broker::Request;
 use duplex_waker::launch::{Ended, Launcher, Plan, Started, Tools};
-use duplex_waker::registry::{ProcEntry, ProcState, ProcessTable, WinProcesses};
+#[cfg(target_os = "linux")]
+use duplex_waker::registry::LinuxProcesses as NativeProcesses;
+#[cfg(windows)]
+use duplex_waker::registry::WinProcesses as NativeProcesses;
+use duplex_waker::registry::{CLAUDE_IMAGE, ProcEntry, ProcState, ProcessTable};
 use serde_json::Value;
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -317,14 +321,14 @@ pub fn claude(pid: u32, parent: u32) -> ProcEntry {
     ProcEntry {
         pid,
         parent,
-        image: "claude.exe".to_owned(),
+        image: CLAUDE_IMAGE.to_owned(),
     }
 }
 
 impl ProcessTable for FakeProcs {
     fn state(&self, pid: u32) -> ProcState {
         if self.real_states {
-            WinProcesses.state(pid)
+            NativeProcesses.state(pid)
         } else {
             (self.state)(pid)
         }

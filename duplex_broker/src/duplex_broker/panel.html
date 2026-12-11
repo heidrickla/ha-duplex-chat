@@ -681,7 +681,10 @@ function sessionRow(s) {
   row.appendChild(pd);
   const who = html("div", null, "who");
   who.appendChild(html("div", s.title, "title"));
-  who.appendChild(html("div", (SENDER[s.provider] ? SENDER[s.provider][2] : s.provider) + (s.workspace ? " · " + s.workspace : ""), "ws"));
+  let client = SENDER[s.provider] ? SENDER[s.provider][2] : s.provider;
+  if (s.claude_frontend === "desktop") client = "Claude Desktop";
+  if (s.claude_frontend === "cli") client = "Claude CLI";
+  who.appendChild(html("div", client + (s.workspace ? " · " + s.workspace : ""), "ws"));
   if (s.active && ["claude", "codex", "opencode", "mock"].includes(s.provider)) {
     const acts = html("div", null, "row");
     acts.appendChild(button("Release", () => sessionAction("release", s), "small"));

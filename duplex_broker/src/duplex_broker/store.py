@@ -2599,6 +2599,9 @@ class Store:
                 {
                     "id": row["id"],
                     "provider": row["provider"],
+                    "claude_frontend": (
+                        row["claude_frontend"] if row["claude_frontend"] in ("desktop", "cli") else None
+                    ),
                     "title": row["title"],
                     "workspace": row["workspace"],
                     "active": bool(row["active"]),
@@ -2611,7 +2614,10 @@ class Store:
                     "last_message_at": sent.get(row["id"], (0, None))[1],
                     "deliveries": by_state.get(row["id"], {}),
                 }
-                for row in db.execute("SELECT * FROM session_bindings ORDER BY created_at, id")
+                for row in db.execute(
+                    "SELECT *, CASE WHEN provider = 'claude' THEN json_extract(adapter, '$.claude_frontend') "
+                    "END AS claude_frontend FROM session_bindings ORDER BY created_at, id"
+                )
             ]
             members: dict[str, list[str]] = {}
             for row in db.execute("SELECT conversation_id, member_kind, member_id FROM conversation_members"):

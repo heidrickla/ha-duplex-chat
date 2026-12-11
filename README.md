@@ -29,7 +29,7 @@ Start a Claude Code session, open Duplex in the Home Assistant sidebar, and the 
 | `duplex` adapter | Windows x86_64 or Linux x86_64 or aarch64; Claude Code or Codex (OpenCode and the Antigravity CLI for their adapters); network reach to the broker over `http://` on port 8790 |
 | Building from source | Rust 1.98 or newer |
 | Codex app-server adapter | Python 3.14 |
-| Waker | Windows |
+| Waker | Windows logon task or Linux systemd user service |
 
 ## Screenshots
 
@@ -58,7 +58,7 @@ The Status view in the dark theme, with example data. The panel also has Chat, T
 | `duplex_broker/` | The broker and its Home Assistant add-on (`duplex_broker`, port 8790). Options and routes: `duplex_broker/DOCS.md`. |
 | `crates/duplex/` | The `duplex` binary. `duplex mcp` is the MCP server a Claude Code session or a Codex task runs: `bridge_*` tools, the wake, the turn state and usage-limit readers. `duplex setup` registers it, `duplex owner` runs owner commands, `duplex compat check` compares the installed Claude Code and Codex with the releases this build was reviewed against. `duplex opencode` (also built as the windowless `duplex-opencode.exe`) serves OpenCode and one-shot command proxy endpoints; `duplex antigravity` and `duplex gui-mcp` serve Antigravity. |
 | `crates/duplex-proto/` | What `duplex` and the waker share: the broker client, IDs, the wake line and the contract types. |
-| `crates/duplex-waker/` | An optional windowless Windows program, run by a logon task, that starts a closed Claude session or Codex thread when a usage-limit resume is waiting for it. `crates/duplex-waker/README.md`. |
+| `crates/duplex-waker/` | Starts a closed Claude session or Codex thread when a usage-limit resume is waiting. See the [waker build and setup instructions](crates/duplex-waker/README.md). |
 | `docs/antigravity-native.md`, `docs/antigravity-gui.md` | `duplex antigravity`, which holds one native Antigravity CLI session on the signed-in subscription, and `duplex gui-mcp` with `duplex gui-hook`, the guarded MCP route for Antigravity App conversations (Linux). |
 | `adapters/codex/` | `duplex_codex.py`, an adapter for Codex threads in its own `codex app-server`, with all four send modes. |
 | `docs/opencode.md` | `duplex opencode`, the stateless proxy adapter for OpenCode and compatible one-shot commands. |
@@ -112,13 +112,13 @@ The owner can assign or clear the HA management orchestrator in the Duplex Syste
 
 `runtime-reports` prints open and fixed runtime reports as JSON. Add `--all` to include closed reports. `runtime-report-close` closes the specified report and prints its updated record.
 
-### The waker (Windows, optional)
+### The waker (optional)
 
 ```
 cargo build --release -p duplex-waker
 ```
 
-Or take `duplex-waker.exe` from the release's `duplex-waker-x86_64-pc-windows-msvc.zip` and pass it as `-Binary <path>`. Then run `crates\duplex-waker\install.ps1` in PowerShell, which registers the "Duplex Waker" logon task, with `waker_token` set in the add-on and the same token in `~/.duplex-chat/waker.json`. Details: `crates/duplex-waker/README.md`.
+On Windows, `crates\duplex-waker\install.ps1` registers the "Duplex Waker" logon task. Supply `-Binary <path>` to use `duplex-waker.exe` from the release's `duplex-waker-x86_64-pc-windows-msvc.zip`. On Linux, build from source and use the `duplex-waker.service` systemd user unit. Both read `~/.duplex-chat/waker.json` with the add-on's `waker_token`. See the [waker setup instructions](crates/duplex-waker/README.md).
 
 ### The Codex app-server adapter (optional)
 

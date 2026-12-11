@@ -4,7 +4,7 @@ use serde::Deserialize;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-/// `%USERPROFILE%\.duplex-chat\waker.json`: the broker address and the waker's own token.
+/// `~/.duplex-chat/waker.json`: the broker address and the waker's own token.
 #[derive(Deserialize)]
 pub struct WakerConfig {
     pub broker_url: String,
@@ -43,6 +43,7 @@ impl WakerConfig {
 
 /// `Local\duplex-waker`, or with a `DUPLEX_WAKER_HOME` a name that also holds a hash of it
 /// (FNV-1a over the folder's text, case-folded as Windows paths are).
+#[cfg(windows)]
 pub fn instance_name(home_override: Option<&std::ffi::OsStr>) -> String {
     match home_override {
         None => "Local\\duplex-waker".to_owned(),
@@ -63,7 +64,9 @@ pub fn instance_name(home_override: Option<&std::ffi::OsStr>) -> String {
 #[derive(Clone, Debug)]
 pub struct Paths {
     pub profile: PathBuf,
+    #[cfg(windows)]
     pub local_app_data: PathBuf,
+    #[cfg(windows)]
     pub app_data: PathBuf,
 }
 
@@ -74,14 +77,30 @@ impl Paths {
                 .map(PathBuf::from)
                 .ok_or_else(|| format!("{name} is not set"))
         };
+        #[cfg(target_os = "linux")]
+        let profile = {
+            let profile = var("HOME")?;
+            if !profile.is_absolute() {
+                return Err("HOME must be an absolute path".to_owned());
+            }
+            if std::env::var_os("CLAUDE_CONFIG_DIR").is_some_and(|p| !Path::new(&p).is_absolute()) {
+                return Err("CLAUDE_CONFIG_DIR must be an absolute path".to_owned());
+            }
+            profile
+        };
         Ok(Self {
+            #[cfg(target_os = "linux")]
+            profile,
+            #[cfg(windows)]
             profile: var("USERPROFILE")?,
+            #[cfg(windows)]
             local_app_data: var("LOCALAPPDATA")?,
+            #[cfg(windows)]
             app_data: var("APPDATA")?,
         })
     }
 
-    /// `%USERPROFILE%\.duplex-chat`, or `DUPLEX_WAKER_HOME` for a waker run beside the
+    /// `~/.duplex-chat`, or `DUPLEX_WAKER_HOME` for a waker run beside the
     /// installed one (its own waker.json and log, the same machine otherwise).
     pub fn duplex_dir(&self) -> PathBuf {
         std::env::var_os("DUPLEX_WAKER_HOME")
@@ -90,6 +109,7 @@ impl Paths {
 
     /// The name of the mutex that keeps one waker per home: the installed one's is fixed, and
     /// a waker run with `DUPLEX_WAKER_HOME` has its own, so it can run beside the installed one.
+    #[cfg(windows)]
     pub fn instance_name(&self) -> String {
         instance_name(std::env::var_os("DUPLEX_WAKER_HOME").as_deref())
     }
@@ -104,6 +124,10 @@ impl Paths {
 
     /// Claude Code's live-process records, `<pid>.json` each.
     pub fn claude_sessions(&self) -> PathBuf {
+        #[cfg(target_os = "linux")]
+        if let Some(dir) = std::env::var_os("CLAUDE_CONFIG_DIR") {
+            return PathBuf::from(dir).join("sessions");
+        }
         self.profile.join(".claude").join("sessions")
     }
 }

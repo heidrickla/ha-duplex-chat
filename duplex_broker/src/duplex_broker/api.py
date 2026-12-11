@@ -325,6 +325,7 @@ class AdapterIn(BaseModel):
     commit: str = Field(default="unknown", max_length=64)
     built_against: dict[Name, BuiltAgainstIn] = Field(default_factory=dict, max_length=8)
     runtime: dict[Name, Annotated[str, Field(max_length=100)]] = Field(default_factory=dict, max_length=8)
+    claude_frontend: Name | None = None
     # Probe results by clause, each a verdict or {"verdict", "evidence"}; read leniently (runtime.registered)
     # so no contract content refuses a registration.
     contract: dict[str, Any] = Field(default_factory=dict, max_length=64)
@@ -1276,7 +1277,9 @@ def create_app(store: Store, settings: Settings) -> FastAPI:
             body.endpoint_ref,
             body.capabilities,
             current_token=body.current_token,
-            adapter=body.adapter.model_dump(exclude={"contract"}) if body.adapter else None,
+            adapter=body.adapter.model_dump(exclude={"contract"}, exclude_none=True)
+            if body.adapter
+            else None,
             identity=declared(request.headers),
             then=lambda db, previous, new: breaches.registered(db, previous, new, contract),
         )

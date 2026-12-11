@@ -564,8 +564,12 @@ class Runtime:
         certain = breach.source in CERTAIN_SOURCES
         if breach.state == "open" and start == "new":
             event = "runtime.breach_opened"
-            held = " The session that reported it is held until it is fixed or confirmed." if certain else ""
-            text = f"Runtime breach opened: {name} fails {what}.{held}"
+            context = (
+                " The session that reported it is held until it is fixed or confirmed." if certain else ""
+            )
+            if breach.reporters == [UNBOUND]:
+                context = " The startup check ran before its session registered."
+            text = f"Runtime breach opened: {name} fails {what}.{context}"
         elif breach.state == "open":
             event = "runtime.breach_reopened"
             text = f"Runtime breach reopened: {name} fails {what} again: {by}."
@@ -820,14 +824,20 @@ class Runtime:
     # Flagging
 
     def _flag(self, db: sqlite3.Connection, breach: Breach, now: float) -> bool:
-        """Send an open breach to one session that can fix the adapter, else to the owner. Again only after
-        the last flag's delivery failed or 6 hours passed; after 3 flags the owner is told once, then
-        nothing. Callers pass open breaches only: a fixed one has its fix, and the floor holds the rest."""
+        """Send the first flag or retry a failed delivery. Timed reminders need a new sighting
+        or a live affected session. An eligible fourth flag goes to the owner once."""
         flags = breach.flags
         if len(flags) > MAX_FLAGS:
             return False
-        if flags and not (now - flags[-1]["at"] >= REFLAG_AFTER or self._flag_failed(db, flags[-1])):
-            return False
+        if flags and not self._flag_failed(db, flags[-1]):
+            last_flag_at = flags[-1]["at"]
+            if now - last_flag_at < REFLAG_AFTER:
+                return False
+            if breach.last_seen <= last_flag_at and not any(
+                binding.id in breach.bindings and self._live(binding)
+                for binding in self._on_version(db, breach.runtime, breach.runtime_version)
+            ):
+                return False
         if len(flags) == MAX_FLAGS:
             text = (
                 f"Runtime breach {breach.id} ({NAMES.get(breach.runtime, breach.runtime)} "
@@ -874,14 +884,19 @@ class Runtime:
 
     def _send_flag(self, db: sqlite3.Connection, breach: Breach, n: int, now: float) -> dict[str, Any]:
         name = f"{NAMES.get(breach.runtime, breach.runtime)} {breach.runtime_version}"
+        heading = f"Runtime breach: {name} fails clause {breach.clause}"
+        action = (
+            f"Fix the adapter in {self.repository}. A passing {breach.check} check from the "
+            f"updated adapter running on {name} resolves this report."
+        )
+        if breach.reporters == [UNBOUND]:
+            heading = f"Runtime startup warning: {name} reported {breach.clause}"
+            action = "The check ran before its session registered. Reproduce it in a normal session."
         text = (
-            f"Runtime breach: {name} fails clause {breach.clause} ({breach.check} check) for duplex adapter "
-            f"{breach.adapter_version}, built against {self._built_against(db, breach)}. "
+            f"{heading} ({breach.check} check) for duplex adapter {breach.adapter_version}, "
+            f"built against {self._built_against(db, breach)}. "
             f"First seen {utc_iso(breach.first_seen)}, from {breach.source}. "
-            f"Evidence: {json.dumps(breach.evidence, sort_keys=True)}. Fix the adapter in {self.repository}. "
-            f"Done means an adapter whose {breach.check} check passes {breach.clause} on {name}, with its "
-            "verified_on raised, installed to ~/.cargo/bin/duplex.exe and running: its pass marks this "
-            f"breach fixed (breach {breach.id})."
+            f"Evidence: {json.dumps(breach.evidence, sort_keys=True)}. {action} (report {breach.id})."
         )
         notice = {
             "kind": "runtime_breach",

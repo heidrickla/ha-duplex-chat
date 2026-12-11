@@ -127,6 +127,40 @@ def sign_in(client: TestClient) -> Headers:
     return {"x-csrf-token": session["csrf"]}
 
 
+def test_status_exposes_only_known_claude_frontends(client: TestClient) -> None:
+    sign_in(client)
+    for provider, title, frontend in [
+        ("claude", "Desktop", "desktop"),
+        ("claude", "Terminal", "cli"),
+        ("claude", "Unknown", "sdk"),
+        ("claude", "Legacy", None),
+        ("codex", "Codex", "desktop"),
+    ]:
+        registered = client.post(
+            "/api/adapter/register",
+            headers={"authorization": f"Bearer {ENROLL}"},
+            json={
+                "provider": provider,
+                "native_id": title,
+                "title": title,
+                "workspace": "",
+                "endpoint_ref": "e",
+                "capabilities": {},
+                "adapter": {"version": "0.17.1", "claude_frontend": frontend} if frontend else None,
+            },
+        )
+        assert registered.status_code == 201, registered.text
+
+    sessions = client.get("/api/status").json()["sessions"]
+    assert {row["title"]: row["claude_frontend"] for row in sessions} == {
+        "Desktop": "desktop",
+        "Terminal": "cli",
+        "Unknown": None,
+        "Legacy": None,
+        "Codex": None,
+    }
+
+
 def events(client: TestClient, conversation: str, after: int = 0) -> list[dict[str, Any]]:
     r = client.get(f"/api/conversations/{conversation}/events", params={"after": after, "limit": 1000})
     assert r.status_code == 200

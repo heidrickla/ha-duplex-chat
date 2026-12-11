@@ -1,42 +1,88 @@
-// No console: the waker runs from a logon task and must never show a window.
+// The waker must never show a window.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 mod run {
     use duplex_waker::broker::HttpBroker;
     use duplex_waker::config::{Paths, WakerConfig};
     use duplex_waker::launch::SystemLauncher;
     use duplex_waker::log::Log;
     use duplex_waker::machine::MachineTools;
-    use duplex_waker::registry::WinProcesses;
+    #[cfg(target_os = "linux")]
+    use duplex_waker::registry::LinuxProcesses as NativeProcesses;
+    #[cfg(windows)]
+    use duplex_waker::registry::WinProcesses as NativeProcesses;
     use duplex_waker::waker::Waker;
     use std::sync::Arc;
     use std::time::Duration;
 
     const POLL: Duration = Duration::from_secs(30);
 
-    /// Held for the process's life: a second copy for the same home (a manual start beside
-    /// the task) exits.
-    fn single_instance(mutex: &str) -> bool {
+    #[cfg(windows)]
+    fn single_instance(paths: &Paths) -> Result<Option<()>, String> {
         use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
         use windows_sys::Win32::System::Threading::CreateMutexW;
-        let name: Vec<u16> = mutex.encode_utf16().chain(std::iter::once(0)).collect();
+        let name: Vec<u16> = paths
+            .instance_name()
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
         // SAFETY: a named mutex the process keeps until it exits; the handle is never closed.
         unsafe {
             let handle = CreateMutexW(std::ptr::null(), 0, name.as_ptr());
-            !handle.is_null() && GetLastError() != ERROR_ALREADY_EXISTS
+            if handle.is_null() {
+                return Err(format!("cannot open waker mutex: {}", GetLastError()));
+            }
+            Ok((GetLastError() != ERROR_ALREADY_EXISTS).then_some(()))
         }
     }
 
+    #[cfg(target_os = "linux")]
+    fn single_instance(paths: &Paths) -> Result<Option<std::fs::File>, String> {
+        use std::fs::{DirBuilder, OpenOptions, TryLockError};
+        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+
+        let home = paths.duplex_dir();
+        let result = (|| {
+            DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&home)?;
+            let file = OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .mode(0o600)
+                .open(home.join("waker.lock"))?;
+            match file.try_lock() {
+                Ok(()) => Ok(Some(file)),
+                Err(TryLockError::WouldBlock) => Ok(None),
+                Err(TryLockError::Error(err)) => Err(err),
+            }
+        })();
+        result.map_err(|e| format!("cannot lock {}: {}", home.display(), e))
+    }
+
     pub fn main() {
-        let Ok(paths) = Paths::from_env() else {
-            return;
+        let paths = match Paths::from_env() {
+            Ok(paths) => paths,
+            Err(why) => {
+                eprintln!("{why}");
+                std::process::exit(1);
+            }
         };
         let log = Log::new(&paths.log_file());
-        if !single_instance(&paths.instance_name()) {
-            log.line("another waker is running; exiting");
-            return;
-        }
+        let _instance = match single_instance(&paths) {
+            Ok(Some(instance)) => instance,
+            Ok(None) => {
+                log.line("another waker is running; exiting");
+                return;
+            }
+            Err(why) => {
+                eprintln!("{why}");
+                std::process::exit(1);
+            }
+        };
         log.line(&format!("waker {} started", env!("CARGO_PKG_VERSION")));
         // waker.json is read until it is valid, so the task can start before the file exists.
         let mut config_problem: Option<String> = None;
@@ -57,11 +103,12 @@ mod run {
         let tools = MachineTools {
             paths: paths.clone(),
         };
-        let mut launcher = SystemLauncher::new(Arc::new(WinProcesses), log.clone());
+        let procs = Arc::new(NativeProcesses);
+        let mut launcher = SystemLauncher::new(procs.clone(), log.clone());
         let mut waker = Waker::new(
             &broker,
             &mut launcher,
-            &WinProcesses,
+            procs.as_ref(),
             &tools,
             paths.claude_sessions(),
             &log,
@@ -73,13 +120,13 @@ mod run {
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 fn main() {
     run::main();
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 fn main() {
-    eprintln!("duplex-waker runs on Windows only");
+    eprintln!("duplex-waker runs on Windows and Linux");
     std::process::exit(2);
 }

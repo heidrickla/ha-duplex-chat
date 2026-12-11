@@ -1,4 +1,4 @@
-#![cfg(windows)]
+#![cfg(any(windows, target_os = "linux"))]
 
 mod common;
 
@@ -6,7 +6,11 @@ use common::*;
 use duplex_waker::broker::HttpBroker;
 use duplex_waker::launch::{CLAUDE_ROUTE, CODEX_ROUTE, Ended, OPENED_ELSEWHERE, Settle};
 use duplex_waker::log::Log;
-use duplex_waker::registry::{ProcState, ProcessTable, WinProcesses};
+#[cfg(target_os = "linux")]
+use duplex_waker::registry::LinuxProcesses as NativeProcesses;
+#[cfg(windows)]
+use duplex_waker::registry::WinProcesses as NativeProcesses;
+use duplex_waker::registry::{ProcState, ProcessTable};
 use duplex_waker::waker::{Waker, report_id};
 use serde_json::json;
 use std::path::Path;
@@ -33,7 +37,7 @@ impl Rig {
 }
 
 fn own_start() -> u64 {
-    match WinProcesses.state(std::process::id()) {
+    match NativeProcesses.state(std::process::id()) {
         ProcState::Running(created) => created,
         other => panic!("own process reads as {other:?}"),
     }

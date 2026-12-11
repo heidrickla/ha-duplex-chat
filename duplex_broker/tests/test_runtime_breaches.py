@@ -747,7 +747,9 @@ def test_reflag_waits_six_hours_and_stops_after_three(store: Store, clock: Clock
         return breach.flags
 
     later(0)
-    rt.report(bind(store), "codex.rollout.turn_events", "breach", {})
+    affected = bind(store)
+    seen.streams.add(affected.id)
+    rt.report(affected, "codex.rollout.turn_events", "breach", {})
     assert [f["binding"] for f in flags()] == [fixer.id]
     later(3600)
     assert rt.sweep() == 0 and len(flags()) == 1  # an hour on, its delivery has not failed
@@ -766,6 +768,78 @@ def test_reflag_waits_six_hours_and_stops_after_three(store: Store, clock: Clock
     later(6 * 3600)
     assert rt.sweep() == 0 and len(flags()) == 4
     assert sum("still open after 3 flags" in line for line in notices(store)) == 1
+
+
+def test_unbound_startup_reflags_only_after_another_sighting(store: Store, clock: Clock) -> None:
+    seen = Seen()
+    rt = Runtime(store, seen.streaming, seen.polled)
+    fixer = bind(store)
+    seen.streams.add(fixer.id)
+    # A working Claude session on a later version cannot confirm an old startup failure.
+    seen.streams.add(bind(store, "claude", "2.1.335").id)
+    startup = (
+        "claude",
+        "2.1.334",
+        "0.17.0",
+        "claude.inbox.accepts",
+        {"observed": "startup had no inbox"},
+    )
+
+    rt.unbound(*startup)
+    (first,) = rows(store)
+    assert first.state == "open"
+    assert not first.bindings
+    assert [flag["binding"] for flag in first.flags] == [fixer.id]
+    notice = store.message_record(OWNER, first.flags[0]["message"]).message.text
+    assert "Runtime startup warning" in notice
+    assert "before its session registered" in notice
+    clock.t += runtime.REFLAG_AFTER
+    assert rt.sweep() == 0
+    assert rows(store) == [first]
+
+    rt.unbound(*startup)
+    assert rt.sweep() == 1
+    (repeated,) = rows(store)
+    assert repeated.count == 2
+    assert len(repeated.flags) == 2
+    clock.t += runtime.REFLAG_AFTER
+    assert rt.sweep() == 0
+    assert rows(store) == [repeated]
+
+
+def test_departed_session_does_not_reflag_an_old_breach(store: Store, clock: Clock) -> None:
+    seen = Seen()
+    rt = Runtime(store, seen.streaming, seen.polled)
+    affected, healthy = bind(store), bind(store)
+    seen.streams.update({affected.id, healthy.id})
+    rt.report(affected, FLAGS, "breach", {})
+    (first,) = rows(store)
+    assert len(first.flags) == 1
+    assert held(store, affected.id)
+    assert not held(store, healthy.id)
+
+    seen.streams.remove(affected.id)
+    clock.t += runtime.REFLAG_AFTER
+    assert rt.sweep() == 0
+    assert rows(store) == [first]
+
+
+def test_unbound_startup_flag_is_retried_when_its_recipient_dies(store: Store, clock: Clock) -> None:
+    seen = Seen()
+    rt = Runtime(store, seen.streaming, seen.polled)
+    first, fallback = bind(store), bind(store)
+    seen.streams.add(first.id)
+    rt.unbound("claude", "2.1.334", "0.17.0", "claude.inbox.accepts", {})
+    claim = store.claim_next(first.id, first.lease_generation)
+    assert claim is not None
+    store.transition(claim[0].id, first.id, first.lease_generation, "failed", reason="the wake failed")
+
+    seen.streams.remove(first.id)
+    seen.streams.add(fallback.id)
+    assert rt.sweep() == 1
+    (breach,) = rows(store)
+    assert breach.count == 1 and breach.first_seen == clock.t
+    assert [flag["binding"] for flag in breach.flags] == [first.id, fallback.id]
 
 
 # Unbound reports, evidence, the lock and the claim heartbeat ------------------------------------------------

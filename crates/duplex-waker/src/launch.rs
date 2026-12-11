@@ -5,12 +5,15 @@ use crate::broker::Request;
 use crate::log::Log;
 use crate::registry::{Own, ProcState, ProcessTable, other_holder};
 use std::ffi::{OsStr, OsString};
+#[cfg(windows)]
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+mod codex;
 
 pub const CLAUDE_ROUTE: &str = "claude-print-resume";
 pub const CODEX_ROUTE: &str = "codex-queue-resume";
@@ -100,7 +103,9 @@ pub fn plan(request: &Request, tools: &dyn Tools) -> Result<Plan, String> {
                 .map(PathBuf::from)
                 .filter(|p| p.is_absolute() && p.is_dir())
                 .ok_or("the session's workspace folder does not exist")?;
-            let program = tools.claude().ok_or("claude.exe not found")?;
+            let program = tools
+                .claude()
+                .ok_or("native Claude Code executable not found")?;
             let mut args = vec![
                 "-p".to_owned(),
                 "--resume".to_owned(),
@@ -123,7 +128,7 @@ pub fn plan(request: &Request, tools: &dyn Tools) -> Result<Plan, String> {
             })
         }
         "codex" => {
-            let program = tools.codex().ok_or("codex.exe not found")?;
+            let program = tools.codex().ok_or("Codex executable not found")?;
             let args = vec![
                 "queue".to_owned(),
                 "--thread".to_owned(),
@@ -145,7 +150,7 @@ pub fn plan(request: &Request, tools: &dyn Tools) -> Result<Plan, String> {
     }
 }
 
-/// The only variables a child gets: what Windows, claude.exe and codex.exe need to find
+/// The only variables a child gets: what the platform, Claude and Codex need to find
 /// the user's folders and their own subscription logins (`~/.claude`, `~/.codex`),
 /// none of them a credential. Anything else, an API key or token among it, stays out, so
 /// a resumed session runs on its subscription login. `DUPLEX_ADAPTER_CONFIG` is a path,
@@ -186,23 +191,44 @@ pub const CHILD_ENV: &[&str] = &[
     "WINDIR",
 ];
 
+#[cfg(target_os = "linux")]
+const LINUX_CHILD_ENV: &[&str] = &[
+    "CLAUDE_CONFIG_DIR",
+    "CODEX_HOME",
+    "HOME",
+    "LANG",
+    "LC_ALL",
+    "LOGNAME",
+    "TMPDIR",
+    "USER",
+    "XDG_CACHE_HOME",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_RUNTIME_DIR",
+    "XDG_STATE_HOME",
+];
+
 /// Whether a variable may pass to a child: its name is in CHILD_ENV, in any case.
 pub fn passed(name: &OsStr) -> bool {
     let upper = name.to_string_lossy().to_ascii_uppercase();
+    #[cfg(target_os = "linux")]
+    if LINUX_CHILD_ENV.contains(&upper.as_str()) {
+        return true;
+    }
     CHILD_ENV.contains(&upper.as_str())
 }
 
 /// The one place a child's command is built: the plan's program, arguments and folder,
 /// an environment made only of allowlisted variables from `parent` (nothing is added
-/// after the filter), no window, no stdin and no captured output.
+/// after the filter), no window, and no stdin. The launcher observes only Codex stderr.
 pub fn command(plan: &Plan, parent: impl IntoIterator<Item = (OsString, OsString)>) -> Command {
-    const CREATE_NO_WINDOW: u32 = windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
     let mut command = Command::new(&plan.program);
     command.args(&plan.args);
     if let Some(cwd) = &plan.cwd {
         command.current_dir(cwd);
     }
-    command.creation_flags(CREATE_NO_WINDOW);
+    #[cfg(windows)]
+    command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
     command.stdin(Stdio::null());
     command.stdout(Stdio::null());
     command.stderr(Stdio::null());
@@ -276,6 +302,24 @@ fn lock(child: &Mutex<Child>) -> std::sync::MutexGuard<'_, Child> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+fn stop_child(child: &mut Child, route: &str) {
+    #[cfg(target_os = "linux")]
+    if route == CODEX_ROUTE
+        && let Ok(pid) = libc::pid_t::try_from(child.id())
+        && pid > 1
+        // SAFETY: getpgrp has no arguments or preconditions.
+        && pid != unsafe { libc::getpgrp() }
+        && matches!(child.try_wait(), Ok(None))
+    {
+        // SAFETY: this unreaped child leads the process group created for its command.
+        unsafe { libc::killpg(pid, libc::SIGKILL) };
+    }
+    #[cfg(windows)]
+    let _ = route;
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 /// Watches one exclusive run until it ends; kills it the moment its session is seen
 /// held elsewhere or cannot be checked.
 fn watch(
@@ -323,10 +367,20 @@ fn watch(
 
 impl Launcher for SystemLauncher {
     fn start(&mut self, request_id: &str, session: &str, plan: &Plan) -> Result<Started, String> {
-        let child = command(plan, std::env::vars_os())
+        let mut command = command(plan, std::env::vars_os());
+        if plan.route == CODEX_ROUTE {
+            command.stderr(Stdio::piped());
+            #[cfg(target_os = "linux")]
+            {
+                use std::os::unix::process::CommandExt;
+                command.process_group(0);
+            }
+        }
+        let mut child = command
             .spawn()
             .map_err(|e| format!("could not start {}: {}", file_name(&plan.program), e.kind()))?;
         let pid = child.id();
+        let mut diagnostic = child.stderr.take().map(codex::Diagnostic::new);
         let child = Arc::new(Mutex::new(child));
         let opened = Arc::new(AtomicBool::new(false));
         if let Some(exclusive) = &plan.exclusive {
@@ -350,12 +404,26 @@ impl Launcher for SystemLauncher {
         let deadline = Instant::now() + limit;
         loop {
             let status = lock(&child).try_wait();
+            if let Some(diagnostic) = &mut diagnostic
+                && let Err(error) = diagnostic.poll()
+            {
+                stop_child(&mut lock(&child), plan.route);
+                return Err(error);
+            }
             match status {
                 _ if opened.load(Ordering::SeqCst) => {
                     let _ = lock(&child).kill();
                     return Err(OPENED_ELSEWHERE.to_owned());
                 }
                 Ok(Some(status)) if status.success() => {
+                    if diagnostic
+                        .as_ref()
+                        .is_some_and(codex::Diagnostic::resume_failed)
+                    {
+                        return Err(
+                            "Codex queued the wake but could not resume the thread".to_owned()
+                        );
+                    }
                     return Ok(Started {
                         pid,
                         detail: format!("pid {pid} exited 0"),
@@ -370,9 +438,7 @@ impl Launcher for SystemLauncher {
             }
         }
         if must_exit {
-            let mut child = lock(&child);
-            let _ = child.kill();
-            let _ = child.wait();
+            stop_child(&mut lock(&child), plan.route);
             return Err(format!(
                 "pid {pid} did not finish within {} s",
                 limit.as_secs()

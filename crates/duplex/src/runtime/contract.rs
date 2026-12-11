@@ -4,6 +4,7 @@
 
 use crate::redact::redact;
 use crate::watch::{RecordStatus, record_status};
+use duplex_proto::wake::CODEX_RESUME_WARNING;
 use regex::Regex;
 use serde_json::{Map, Value, json};
 use std::io;
@@ -14,9 +15,6 @@ pub const EVIDENCE_CHARS: usize = 300;
 /// How long a Codex rollout may hold a user line with no turn event before the turn events
 /// count as gone.
 pub const UNTURNED_SECONDS: f64 = 600.0;
-/// What `codex queue --resume` prints, exiting 0, when the line was queued but the resume
-/// failed; "already has an active writer" in it names another app-server holding the thread.
-pub const RESUME_WARNING: &str = "Warning: message was queued, but could not resume thread";
 /// The flags the wake passes to `codex queue`.
 pub const QUEUE_FLAGS: [&str; 3] = ["--thread", "--message", "--resume"];
 /// How long a notice queued in a Codex thread may wait, once the thread's turn has ended, for a
@@ -376,7 +374,7 @@ pub fn judge_wake(provider: &str, outcome: &WakeOutcome) -> Vec<(Clause, Verdict
     };
     let stderr = exit.stderr.trim();
     if exit.succeeded() {
-        let verdict = if stderr.is_empty() || stderr.contains(RESUME_WARNING) {
+        let verdict = if stderr.is_empty() || stderr.contains(CODEX_RESUME_WARNING) {
             Verdict::Pass
         } else {
             Verdict::Fault(Evidence::new(

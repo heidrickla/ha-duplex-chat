@@ -1,7 +1,6 @@
 //! The duplex waker: polls the broker for wake requests and starts the closed Claude
-//! session or Codex thread each one names, so a queued broker message reaches it. It
-//! starts Windows processes, so the crate is empty on other systems.
-#![cfg(windows)]
+//! session or Codex thread each one names, so a queued broker message reaches it.
+#![cfg(any(windows, target_os = "linux"))]
 
 pub mod broker;
 pub mod config;

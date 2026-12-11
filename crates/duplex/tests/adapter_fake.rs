@@ -1807,6 +1807,55 @@ fn titles_sent(broker: &Broker) -> Vec<Value> {
 }
 
 #[test]
+fn claude_declares_the_frontend_from_its_own_session_record() {
+    for (name, session_id, entrypoint, host, frontend) in [
+        (
+            "desktop",
+            "s-1",
+            "claude-desktop",
+            Some("local_session"),
+            Some("desktop"),
+        ),
+        ("cli", "s-1", "cli", None, Some("cli")),
+        ("inherited", "s-1", "claude-desktop", None, None),
+        ("unknown", "s-1", "sdk-ts", None, None),
+        (
+            "wrong-session",
+            "s-2",
+            "claude-desktop",
+            Some("local_session"),
+            None,
+        ),
+    ] {
+        let broker = Broker::start();
+        let home = Home::new(name);
+        home.record(
+            "22",
+            &json!({
+                "sessionId": session_id,
+                "entrypoint": entrypoint,
+                "hostSessionId": host,
+                "version": "2.1.335",
+            }),
+        );
+        let (adapter, _) = titled_adapter(&broker, &home);
+        let registers = broker.bodies(REGISTER);
+        assert_eq!(registers.len(), 1);
+        assert_eq!(registers[0]["provider"], "claude");
+        assert_eq!(
+            registers[0]["adapter"]["claude_frontend"].as_str(),
+            frontend,
+            "{name}"
+        );
+        assert_eq!(
+            adapter.status()["adapter"]["claude_frontend"].as_str(),
+            frontend,
+            "{name}"
+        );
+    }
+}
+
+#[test]
 fn a_rename_in_the_session_record_retitles_the_binding_without_registering_again() {
     let broker = Broker::start();
     let home = Home::new("rename");

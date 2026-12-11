@@ -257,16 +257,14 @@ impl<'a> Waker<'a> {
 /// This process's creation time in UTC milliseconds; the current time when it cannot be
 /// read, which is later than any earlier process's start all the same.
 fn process_start_ms(procs: &dyn ProcessTable) -> u64 {
-    // FILETIME counts 100 ns from 1601; the Unix epoch is 11644473600 s later.
-    const UNIX_EPOCH_FILETIME_MS: u64 = 11_644_473_600_000;
-    match procs.state(std::process::id()) {
-        registry::ProcState::Running(created) if created / 10_000 > UNIX_EPOCH_FILETIME_MS => {
-            created / 10_000 - UNIX_EPOCH_FILETIME_MS
-        }
-        _ => std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX)),
+    if let registry::ProcState::Running(created) = procs.state(std::process::id())
+        && let Some(utc) = registry::start_time_millis(created)
+    {
+        return utc;
     }
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
 /// A 4xx other than a timeout or throttle will not change on a retry.

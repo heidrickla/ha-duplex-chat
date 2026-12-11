@@ -1,10 +1,10 @@
 //! Whether a Claude session has a live process, established from evidence or not at all.
 //!
 //! Each running Claude Code process writes `~/.claude/sessions/<pid>.json` with its
-//! `sessionId` and `procStart` (its creation time as a Windows FILETIME), and the desktop
+//! `sessionId` and `procStart` (Windows FILETIME or Linux start ticks), and the desktop
 //! app starts each one with the session id on its command line (`--resume=<id>`). A
 //! session is closed only when every record was read, none holds it for a running
-//! process, and every running claude.exe command line was read and none names it. Any
+//! process, and every running Claude Code command line was read and none names it. Any
 //! read that fails means the answer is unknown, never closed: a resume beside a live
 //! process forks the transcript silently.
 
@@ -13,7 +13,17 @@ use std::path::Path;
 use std::time::Duration;
 
 /// The image whose command lines are searched for the session id.
+#[cfg(windows)]
 pub const CLAUDE_IMAGE: &str = "claude.exe";
+#[cfg(target_os = "linux")]
+pub const CLAUDE_IMAGE: &str = "claude";
+
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "linux")]
+pub use linux::LinuxProcesses;
+#[cfg(target_os = "linux")]
+pub(crate) use linux::start_time_millis;
 
 #[derive(Debug, PartialEq)]
 pub enum Liveness {
@@ -58,7 +68,7 @@ pub struct Own {
     pub created: u64,
 }
 
-/// A claude.exe whose command line names the session, other than `own` and the
+/// A Claude Code process whose command line names the session, other than `own` and the
 /// processes it started. A descendant counts as the waker's only when it was created no
 /// earlier than `own`, so a reused parent pid cannot hide a process. Every command line
 /// is read; any read that fails is an error.
@@ -187,10 +197,19 @@ fn read_record(path: &Path) -> Option<Record> {
 
 /// The real process table: OpenProcess, GetProcessTimes, a ToolHelp snapshot and
 /// NtQueryInformationProcess for command lines.
+#[cfg(windows)]
 pub struct WinProcesses;
 
+#[cfg(windows)]
+pub(crate) fn start_time_millis(created: u64) -> Option<u64> {
+    // FILETIME counts 100 ns from 1601; the Unix epoch is 11644473600 s later.
+    (created / 10_000).checked_sub(11_644_473_600_000)
+}
+
+#[cfg(windows)]
 struct Handle(windows_sys::Win32::Foundation::HANDLE);
 
+#[cfg(windows)]
 impl Drop for Handle {
     fn drop(&mut self) {
         // SAFETY: the handle was returned open by the call that made this value.
@@ -198,6 +217,7 @@ impl Drop for Handle {
     }
 }
 
+#[cfg(windows)]
 fn open(pid: u32) -> Result<Handle, u32> {
     use windows_sys::Win32::Foundation::GetLastError;
     use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
@@ -212,6 +232,7 @@ fn open(pid: u32) -> Result<Handle, u32> {
     }
 }
 
+#[cfg(windows)]
 fn exited(handle: &Handle) -> bool {
     use windows_sys::Win32::Foundation::STILL_ACTIVE;
     use windows_sys::Win32::System::Threading::GetExitCodeProcess;
@@ -220,6 +241,7 @@ fn exited(handle: &Handle) -> bool {
     unsafe { GetExitCodeProcess(handle.0, &mut code) != 0 && code != STILL_ACTIVE as u32 }
 }
 
+#[cfg(windows)]
 fn command_line(handle: &Handle) -> Option<String> {
     use windows_sys::Wdk::System::Threading::{
         NtQueryInformationProcess, ProcessCommandLineInformation,
@@ -258,6 +280,7 @@ fn command_line(handle: &Handle) -> Option<String> {
     None
 }
 
+#[cfg(windows)]
 impl ProcessTable for WinProcesses {
     fn state(&self, pid: u32) -> ProcState {
         use windows_sys::Win32::Foundation::{ERROR_INVALID_PARAMETER, FILETIME, STILL_ACTIVE};

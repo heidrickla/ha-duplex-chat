@@ -3,6 +3,9 @@
 /// The MCP server name `duplex setup` registers; the wake line names it.
 pub const MCP_SERVER_NAME: &str = "duplex";
 
+/// Codex queues the line and exits successfully even when opening the thread failed.
+pub const CODEX_RESUME_WARNING: &str = "Warning: message was queued, but could not resume thread";
+
 /// The fixed wake line: ids only, never message text or sender names, so the message
 /// reaches the session through `bridge_receive` as tool data, not as a prompt.
 pub fn wake_line(session: &str, message: &str, kind: &str) -> String {

@@ -108,16 +108,31 @@ fn antigravity_cli_registers_acknowledges_and_replies_without_api_fallback() {
     fs::create_dir_all(root.join(".duplex-chat")).unwrap();
     let mut fixture = Fixture { root, child: None };
     let native = fixture.root.join("native-fixture");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().unwrap().port();
     fs::write(&native,format!(r##"#!/bin/sh
 if [ "${{GOOGLE_API_KEY+x}}" = x ] || [ "${{ANTHROPIC_API_KEY+x}}" = x ]; then exit 99; fi
 printf '%s\n' "$@" >> native-args
+case " $* " in
+ *' usage --help '*) printf '%s\n' 'Usage: agy usage [flags]' '  --json JSON output'; exit 0 ;;
+ *' usage --json '*|*' /usage '*)
+  if [ ! -e quota-collection-started ]; then
+   : > quota-collection-started
+   /bin/bash -c 'exec 3<>/dev/tcp/127.0.0.1/$1; printf "GET /quota-collect HTTP/1.1\r\n\r\n" >&3; IFS= read -r status <&3' _ {port} || exit 90
+  fi
+  case " $* " in
+   *' usage --json '*) printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups":[{{"name":"Gemini Models","buckets":[{{"id":"gemini-weekly","window":"weekly","remaining_fraction":0.999,"reset_time":"2099-01-01T00:00:00Z"}},{{"id":"gemini-5h","window":"5h","remaining_fraction":1}}]}}]}}}}}}' ;;
+   *) printf 'Gemini Models\tWeekly Limit Remaining\t99.9%%\t2099-01-01T00:00:00Z\nGemini Models\tFive Hour Limit Remaining\t100%%\t1970-01-01T00:00:00Z\n' ;;
+  esac
+  exit 0 ;;
+esac
 for arg in "$@"; do
  if [ "$arg" = --version ]; then printf '1.5.20\n'; exit 0; fi
  if [ "$arg" = --help ]; then
-  printf '%s\n' '  --settings session settings' '  --model model' '  --sandbox terminal sandbox' '  --input-format text, stream-json' '  --output-format text, stream-json' '  --conversation resume by ID' '  --print one prompt' '  --print-timeout time limit' >&2
+  printf '%s\n' 'Usage of agy:' '  --settings session settings' '  --model model' '  --sandbox terminal sandbox' '  --input-format text, stream-json' '  --output-format text, stream-json' '  --conversation resume by ID' '  --print one prompt' '  --print-timeout time limit' 'Available subcommands:' '  usage           Show account quota usage' >&2
   exit 0
  fi
- if [ "$arg" = /usage ]; then printf 'Gemini Models\tWeekly Limit Remaining\t99.9%%\t2099-01-01T00:00:00Z\nGemini Models\tFive Hour Limit Remaining\t100%%\t1970-01-01T00:00:00Z\n'; exit 0; fi
 done
 printf '%s\n' "$$" > native.pid
 /bin/sleep 60 &
@@ -134,10 +149,8 @@ while IFS= read -r line; do
 done
 "##)).unwrap();
     fs::set_permissions(&native, fs::Permissions::from_mode(0o700)).unwrap();
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.set_nonblocking(true).unwrap();
     fs::write(fixture.root.join(".duplex-chat/adapter.json"),json!({"broker_url":format!("http://{}",listener.local_addr().unwrap()),"enrollment_token":"synthetic-enrollment","poll_seconds":0.2}).to_string()).unwrap();
-    fs::write(fixture.root.join(".duplex-chat/antigravity.json"),json!({"title":"Synthetic native controller","cwd":fixture.root,"model":"gemini-3.8-flash-low","binary":native}).to_string()).unwrap();
+    fs::write(fixture.root.join(".duplex-chat/antigravity.json"),json!({"title":"Synthetic native controller","cwd":fixture.root,"model":"gemini-3.8-flash-low","binary":native,"quota_url":format!("http://127.0.0.1:{port}/quota-publish")}).to_string()).unwrap();
     fixture.child = Some(fixture.command().arg("antigravity").spawn().unwrap());
     let mut registered = false;
     let mut claimed = 0;
@@ -147,6 +160,8 @@ done
     let mut responded = Vec::new();
     let mut seq = 0;
     let mut released = false;
+    let mut collection = None;
+    let mut publication = None;
     let until = Instant::now() + Duration::from_secs(8);
     while Instant::now() < until {
         if fixture
@@ -168,6 +183,18 @@ done
             Err(e) => panic!("{e}"),
         };
         let (path, auth, body) = read_request(&stream);
+        if path == "/quota-collect" {
+            assert!(auth.is_empty());
+            assert!(collection.replace(stream).is_none());
+            continue;
+        }
+        if path == "/quota-publish" {
+            assert!(auth.is_empty());
+            assert_eq!(body["source"], "native-cli");
+            assert_eq!(body["windows"][0]["remaining_pct"], 99.9);
+            assert!(publication.replace(stream).is_none());
+            continue;
+        }
         if path == "/api/adapter/register" {
             assert_eq!(auth, "Bearer synthetic-enrollment");
             assert!(!registered);
@@ -200,6 +227,11 @@ done
                 let current = body["turn"]["seq"].as_u64().unwrap();
                 assert!(current > seq);
                 seq = current;
+                if (claimed == 0 && collection.is_none()) || (claimed == 1 && publication.is_none())
+                {
+                    answer(stream, 200, json!({}));
+                    continue;
+                }
                 if claimed == 3 {
                     released = true;
                     answer(stream, 410, json!({"detail":"fixture released"}));
@@ -262,6 +294,19 @@ done
                     }
                     "responded" => {
                         assert!(replies.len() > responded.len());
+                        if id == "d0" {
+                            answer(
+                                collection.take().expect("quota collection still pending"),
+                                200,
+                                json!({}),
+                            );
+                        } else if id == "d1" {
+                            answer(
+                                publication.take().expect("quota publication still pending"),
+                                200,
+                                json!({}),
+                            );
+                        }
                         responded.push(id);
                     }
                     state => panic!("unexpected delivery state {state}"),
@@ -271,7 +316,10 @@ done
             _ => panic!("unexpected broker route {path}"),
         }
     }
-    assert!(released, "CLI did not complete the broker contract");
+    assert!(
+        released,
+        "CLI stalled during quota work or did not complete the broker contract"
+    );
     assert_eq!(accepted, ["d0", "d1", "d2"]);
     assert_eq!(responded, ["d0", "d1", "d2"]);
     assert_eq!(replies.len(), 3);
@@ -338,6 +386,8 @@ done
     );
     assert_eq!(quota["windows"][1]["resets_at"], Value::Null);
     let args = fs::read_to_string(fixture.root.join("native-args")).unwrap();
+    assert_eq!(args.lines().filter(|line| *line == "--json").count(), 2);
+    assert!(!args.lines().any(|line| line == "/usage"));
     let settings: Vec<Value> = args
         .lines()
         .filter(|l| l.starts_with('{'))

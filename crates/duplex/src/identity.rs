@@ -237,6 +237,19 @@ impl SessionIdentity {
         json!({})
     }
 
+    pub(crate) fn frontend(&self, home: &Path) -> Option<&'static str> {
+        let record = self.registry(home);
+        // A standalone CLI can inherit the Desktop entrypoint. Desktop also assigns a host session.
+        let host_session = record["hostSessionId"]
+            .as_str()
+            .is_some_and(|id| id.starts_with("local_") && id.len() > "local_".len());
+        match (record["entrypoint"].as_str(), host_session) {
+            (Some("claude-desktop"), true) => Some("desktop"),
+            (Some("cli"), false) => Some("cli"),
+            _ => None,
+        }
+    }
+
     fn cwd(&self, home: &Path) -> String {
         self.registry(home)
             .get("cwd")

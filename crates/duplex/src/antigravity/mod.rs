@@ -138,7 +138,7 @@ struct Controller {
     registered: Option<Registered>,
     seq: u64,
     held: Option<Held>,
-    quota_at: Instant,
+    quota: usage::Publisher,
 }
 
 impl Controller {
@@ -358,24 +358,7 @@ impl Controller {
             }
             return Ok(());
         }
-        if self.quota_at.elapsed() > Duration::from_secs(300) {
-            self.quota_at = Instant::now();
-            if let Some(url) = &self.spec.quota_url {
-                let body = match usage::collect(&self.spec) {
-                    Ok(usage) => {
-                        serde_json::to_value(usage).map_err(|_| "cannot encode native usage")?
-                    }
-                    Err(_) => {
-                        json!({"v":1,"at":jiff::Timestamp::now().to_string(),"provider":"antigravity","source":"native-cli","windows":[],"error":"Native quota is unavailable; no API fallback was attempted"})
-                    }
-                };
-                let agent = ureq::Agent::config_builder()
-                    .timeout_global(Some(Duration::from_secs(10)))
-                    .build()
-                    .new_agent();
-                let _ = agent.post(url).send_json(body);
-            }
-        }
+        self.quota.schedule(&self.spec);
         let body = json!({"turn":self.reading("idle")});
         let answer = self
             .broker
@@ -432,7 +415,7 @@ pub fn run() -> Result<(), String> {
         registered: None,
         seq: 0,
         held: None,
-        quota_at: Instant::now() - Duration::from_secs(301),
+        quota: usage::Publisher::default(),
     };
     loop {
         match controller.pass() {

@@ -180,6 +180,221 @@ fn usage_is_native_remaining_metadata_with_unknown_resets() {
 }
 
 #[test]
+fn usage_keeps_the_active_windows_when_a_bucket_is_disabled() {
+    let at = "2026-12-05T18:00:00Z".parse().unwrap();
+    let text = concat!(
+        "Gemini Models\tWeekly Limit Remaining\t35%\t2026-12-08T09:01:43Z\n",
+        "Gemini Models\tFive Hour Limit Remaining\t100%\t2026-12-05T23:18:57Z\n",
+        "Claude and GPT models\tWeekly Limit Remaining\t0%\t2026-12-09T08:27:21Z\n",
+        "Claude and GPT models\tFive Hour Limit Remaining\tdisabled\t1970-01-01T00:00:00Z\n",
+    );
+    let parsed = usage::parse(text, at).unwrap();
+    let windows: Vec<_> = parsed
+        .windows
+        .iter()
+        .map(|w| (w.model_group.as_str(), w.window, w.remaining_pct))
+        .collect();
+    assert_eq!(
+        windows,
+        [
+            ("Gemini Models", "week", 35.0),
+            ("Gemini Models", "5h", 100.0),
+            ("Claude and GPT models", "week", 0.0),
+        ]
+    );
+}
+
+fn structured_usage_fixture() -> Value {
+    json!({"status":"SUCCESS","command":{"name":"usage","data":{"groups":[
+        {"name":"Gemini Models","buckets":[
+            {"id":"gemini-weekly","window":"weekly","remaining_fraction":0.3548803627,
+             "reset_time":"2026-12-08T09:01:43Z"},
+            {"id":"gemini-5h","window":"5h","remaining_fraction":1,"reset_time":"1970-01-01T00:00:00Z"}
+        ]},
+        {"name":"Claude and GPT models","buckets":[
+            {"id":"other-weekly","window":"weekly","remaining_fraction":0},
+            {"id":"other-5h","window":"5h","disabled":true,"remaining_fraction":1}
+        ]}
+    ]}}})
+}
+
+#[test]
+fn structured_usage_preserves_fractional_zero_and_disabled_observations() {
+    let at = "2026-12-05T18:00:00Z".parse().unwrap();
+    let expected = 0.3548803627 * 100.0;
+    let parsed = usage::parse_json(
+        &serde_json::to_vec(&structured_usage_fixture()).unwrap(),
+        at,
+    )
+    .unwrap();
+    assert_eq!(parsed.windows.len(), 3);
+    assert_eq!(parsed.windows[0].remaining_pct, expected);
+    assert_eq!(parsed.windows[0].used_pct, 100.0 - expected);
+    assert_eq!(
+        parsed.windows[0].resets_at.as_deref(),
+        Some("2026-12-08T09:01:43Z")
+    );
+    assert_eq!(parsed.windows[1].resets_at, None);
+    assert_eq!(parsed.windows[2].model_group, "Claude and GPT models");
+    assert_eq!(parsed.windows[2].remaining_pct, 0.0);
+    assert_eq!(parsed.windows[2].used_pct, 100.0);
+    assert_eq!(parsed.windows[2].resets_at, None);
+    assert_eq!(parsed.windows[2].window, "week");
+    assert_eq!(
+        serde_json::to_value(&parsed).unwrap()["source"],
+        "native-cli"
+    );
+    for percent in 0..=100 {
+        let mut value = structured_usage_fixture();
+        let input = f64::from(percent) / 100.0;
+        value["command"]["data"]["groups"][0]["buckets"][0]["remaining_fraction"] = json!(input);
+        let parsed = usage::parse_json(&serde_json::to_vec(&value).unwrap(), at).unwrap();
+        let reading = &parsed.windows[0];
+        assert_eq!(reading.remaining_pct, input * 100.0);
+        assert_eq!(reading.used_pct + reading.remaining_pct, 100.0);
+    }
+}
+
+#[test]
+fn structured_usage_rejects_untrusted_or_ambiguous_observations() {
+    let at = "2026-12-05T18:00:00Z".parse().unwrap();
+    for (pointer, value) in [
+        ("/status", json!("ERROR")),
+        ("/command/name", json!("models")),
+        ("/command/data", json!(false)),
+        ("/command/data/groups/0/name", json!(" ")),
+        ("/command/data/groups/0/buckets/0/id", json!("gemini-5h")),
+        ("/command/data/groups/0/buckets/0/window", json!("monthly")),
+        ("/command/data/groups/0/buckets/0/window", json!("5h")),
+        (
+            "/command/data/groups/0/buckets/0/remaining_fraction",
+            json!(1.01),
+        ),
+        (
+            "/command/data/groups/0/buckets/0/remaining_fraction",
+            json!(-0.01),
+        ),
+        (
+            "/command/data/groups/0/buckets/0/remaining_fraction",
+            Value::Null,
+        ),
+        (
+            "/command/data/groups/0/buckets/0/reset_time",
+            json!("unknown"),
+        ),
+        ("/command/data/groups/1/buckets/1/disabled", json!("true")),
+    ] {
+        let mut message = structured_usage_fixture();
+        *message.pointer_mut(pointer).unwrap() = value;
+        assert!(
+            usage::parse_json(&serde_json::to_vec(&message).unwrap(), at).is_err(),
+            "{pointer}"
+        );
+    }
+    assert!(usage::parse_json(b"truncated", at).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn only_an_unsupported_structured_quota_command_uses_legacy_usage() {
+    use std::os::unix::fs::PermissionsExt;
+    let _guard = PROCESS_FIXTURES.lock().unwrap();
+    let dir = Workspace::new();
+    let mut spec = dir.spec();
+    spec.binary = dir.0.join("quota-fixture");
+    std::fs::write(
+        &spec.binary,
+        r#"#!/bin/sh
+mode=$(cat quota-mode)
+case " $* " in
+ *' usage --help '*)
+  [ "$mode" = bad-help ] && { printf 'not capability help\n'; exit 0; }
+  printf '%s\n' 'Usage: agy usage [flags]' '  --help show help'
+  [ "$mode" = legacy-output ] || printf '%s\n' '  --json JSON output'
+  ;;
+ *' usage --json '*)
+  printf 'json\n' >> quota-calls
+  [ "$mode" = malformed ] && printf 'not JSON\n'
+  [ "$mode" = unavailable ] && exit 1
+  ;;
+ *' --help '*)
+  printf '%s\n' 'Usage of agy:' '  --settings session settings' '  --print one prompt'
+  [ "$mode" = legacy-subcommand ] || printf '%s\n' '  usage Show account quota usage'
+  ;;
+ *' --print /usage '*)
+  printf 'legacy\n' >> quota-calls
+  printf 'Gemini Models\tWeekly Limit Remaining\t0%%\t2099-01-01T00:00:00Z\n'
+  ;;
+ *) exit 2 ;;
+esac
+exit 0
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&spec.binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+    for (mode, expected_calls, success) in [
+        ("legacy-subcommand", "legacy\n", true),
+        ("legacy-output", "legacy\n", true),
+        ("bad-help", "", false),
+        ("malformed", "json\n", false),
+        ("unavailable", "json\n", false),
+    ] {
+        let calls = dir.0.join("quota-calls");
+        std::fs::write(&calls, "").unwrap();
+        std::fs::write(dir.0.join("quota-mode"), mode).unwrap();
+        assert_eq!(usage::collect(&spec).is_ok(), success, "{mode}");
+        assert_eq!(
+            std::fs::read_to_string(calls).unwrap(),
+            expected_calls,
+            "{mode}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn quota_process_bounds_output_and_drains_descendants_that_hold_stdout() {
+    use std::os::unix::fs::PermissionsExt;
+    let _guard = PROCESS_FIXTURES.lock().unwrap();
+    let dir = Workspace::new();
+    let mut spec = dir.spec();
+    spec.binary = dir.0.join("quota-limits-fixture");
+    std::fs::write(
+        &spec.binary,
+        "#!/bin/sh\ncase \"$*\" in *oversized) head -c 1048577 /dev/zero ;; *) /bin/sleep 30 & printf '%s\\n' \"$!\" > descendant.pid ;; esac\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&spec.binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(
+        usage::invoke(&spec, &["oversized"], Duration::from_secs(3))
+            .unwrap_err()
+            .contains("file too large")
+    );
+
+    let started = Instant::now();
+    assert_eq!(
+        usage::invoke(&spec, &["retained-stdout"], Duration::from_millis(350)).unwrap_err(),
+        "native usage process timed out"
+    );
+    assert!(started.elapsed() < Duration::from_secs(3));
+    #[cfg(target_os = "linux")]
+    {
+        let pid = std::fs::read_to_string(dir.0.join("descendant.pid")).unwrap();
+        let stop_deadline = Instant::now() + Duration::from_secs(1);
+        while std::fs::read_to_string(format!("/proc/{}/stat", pid.trim())).is_ok_and(|stat| {
+            stat.rsplit_once(") ")
+                .is_some_and(|(_, tail)| !tail.starts_with('Z'))
+        }) {
+            assert!(
+                Instant::now() < stop_deadline,
+                "quota descendant retained stdout after its deadline"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+#[test]
 fn malformed_or_ambiguous_usage_cannot_become_a_full_quota() {
     let at = "2026-11-30T04:10:00Z".parse().unwrap();
     for text in [
@@ -296,7 +511,7 @@ done
         registered: Some(registered),
         seq: 0,
         held: None,
-        quota_at: Instant::now(),
+        quota: usage::Publisher::default(),
     }
 }
 

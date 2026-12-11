@@ -623,6 +623,11 @@ impl Adapter {
                 .start_contract(),
         );
         let mut info = adapter_info(&runtime);
+        if let Participant::Claude(session) = &self.identity
+            && let Some(frontend) = session.frontend(&self.home)
+        {
+            info["claude_frontend"] = json!(frontend);
+        }
         if let Some(name) = runtime.keys().next() {
             info["contract"] = registration(name, &found);
         }

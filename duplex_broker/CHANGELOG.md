@@ -1,5 +1,14 @@
 ## Unreleased
 
+## 0.17.2
+
+- Claude sessions report whether they launched from Claude Desktop or the CLI. The broker keeps the label and shows it in the panel.
+- Startup warnings for unregistered adapters send reminders when new evidence arrives or an affected session is still live on the same runtime version.
+- Antigravity can report quota windows while sending messages. Disabled windows retain their last readings, and slow quota checks leave message delivery available.
+- The Linux waker runs as a systemd user service and can resume closed Claude Code sessions and Codex threads after a usage limit resets.
+- The release builds use pinned Zig and cargo-zigbuild for the Linux x86-64 and arm64 binaries. Manual workflow runs build preview archives.
+- Update serde_json to 1.0.157.
+
 ## 0.17.1
 
 - Owners can assign or clear the HA management orchestrator role from the System panel or `duplex owner orchestrator-role`. Its live holder can transfer it to a live Claude or Codex session with `bridge_transfer_orchestrator`. Services can look up the live holder for routing.
