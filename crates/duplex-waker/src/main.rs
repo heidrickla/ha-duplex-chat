@@ -13,13 +13,15 @@ mod run {
     #[cfg(windows)]
     use duplex_waker::registry::WinProcesses as NativeProcesses;
     use duplex_waker::waker::Waker;
+    #[cfg(windows)]
+    use std::os::windows::io::{FromRawHandle, OwnedHandle};
     use std::sync::Arc;
     use std::time::Duration;
 
     const POLL: Duration = Duration::from_secs(30);
 
     #[cfg(windows)]
-    fn single_instance(paths: &Paths) -> Result<Option<()>, String> {
+    fn single_instance(paths: &Paths) -> Result<Option<OwnedHandle>, String> {
         use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
         use windows_sys::Win32::System::Threading::CreateMutexW;
         let name: Vec<u16> = paths
@@ -27,13 +29,15 @@ mod run {
             .encode_utf16()
             .chain(std::iter::once(0))
             .collect();
-        // SAFETY: a named mutex the process keeps until it exits; the handle is never closed.
+        // SAFETY: name is NUL-terminated, and a successful call returns an owned handle.
         unsafe {
             let handle = CreateMutexW(std::ptr::null(), 0, name.as_ptr());
             if handle.is_null() {
                 return Err(format!("cannot open waker mutex: {}", GetLastError()));
             }
-            Ok((GetLastError() != ERROR_ALREADY_EXISTS).then_some(()))
+            let already_running = GetLastError() == ERROR_ALREADY_EXISTS;
+            let mutex = OwnedHandle::from_raw_handle(handle);
+            Ok((!already_running).then_some(mutex))
         }
     }
 
