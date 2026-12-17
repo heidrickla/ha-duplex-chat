@@ -421,7 +421,12 @@ mod tests {
             joined
                 .starts_with("-p --input-format stream-json --output-format stream-json --verbose")
         );
-        assert!(joined.contains("--strict-mcp-config --mcp-config /d/s1/mcp.json"));
+        // The config path is joined with the platform's separator.
+        let mcp = dir.join("mcp.json");
+        assert!(joined.contains(&format!(
+            "--strict-mcp-config --mcp-config {}",
+            mcp.display()
+        )));
         assert!(joined.contains("--allowedTools mcp__duplex --name Nonce worker --model haiku"));
         assert!(joined.ends_with("--permission-mode acceptEdits"));
         let mut bad = spec("claude", dir, ws, duplex);
@@ -458,9 +463,10 @@ mod tests {
             plan.args
                 .contains(&"mcp_servers.duplex.command=\"/it's/duplex\"".to_owned())
         );
-        assert!(plan.args.contains(
-            &"mcp_servers.duplex.env={DUPLEX_ADAPTER_CONFIG='/d/s1/adapter.json'}".to_owned()
-        ));
+        let adapter = toml_string(&dir.join("adapter.json").display().to_string());
+        assert!(plan.args.contains(&format!(
+            "mcp_servers.duplex.env={{DUPLEX_ADAPTER_CONFIG={adapter}}}"
+        )));
         // `codex exec` never asks, so the worker's own server must need no approval.
         assert!(
             plan.args

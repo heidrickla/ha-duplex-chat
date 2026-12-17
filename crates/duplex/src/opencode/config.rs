@@ -131,7 +131,9 @@ pub fn load(path: &Path) -> Result<Vec<Endpoint>, String> {
                     .executable
                     .unwrap_or_else(|| PathBuf::from(runtime.program()));
                 if executable.components().count() > 1 && !executable.is_absolute() {
-                    return Err(format!("{title:?}: the executable is an absolute path"));
+                    return Err(format!(
+                        "{title:?}: the executable is a name on PATH or an absolute path"
+                    ));
                 }
                 return Ok(Endpoint {
                     title,
@@ -224,14 +226,17 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("duplex-oc-runtime-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("opencode.json");
-        std::fs::write(
-            &path,
-            r#"{"sessions":[
-                {"title":"Grok proxy","cwd":"work","runtime":"grok"},
-                {"title":"Cursor proxy","cwd":"work","runtime":"cursor","executable":"/opt/cursor-agent","args":["--trust"]}
-            ]}"#,
-        )
-        .unwrap();
+        // An absolute path on the platform the test runs on: `/opt/...` is not one on Windows.
+        let cursor = if cfg!(windows) {
+            r"C:\opt\cursor-agent"
+        } else {
+            "/opt/cursor-agent"
+        };
+        let config = serde_json::json!({"sessions": [
+            {"title": "Grok proxy", "cwd": "work", "runtime": "grok"},
+            {"title": "Cursor proxy", "cwd": "work", "runtime": "cursor", "executable": cursor, "args": ["--trust"]},
+        ]});
+        std::fs::write(&path, config.to_string()).unwrap();
         let endpoints = load(&path).unwrap();
         assert_eq!(
             endpoints[0].backend,
@@ -246,7 +251,7 @@ mod tests {
             endpoints[1].backend,
             Backend::Runtime {
                 runtime: Runtime::Cursor,
-                executable: "/opt/cursor-agent".into(),
+                executable: cursor.into(),
                 args: vec!["--trust".into()],
             }
         );

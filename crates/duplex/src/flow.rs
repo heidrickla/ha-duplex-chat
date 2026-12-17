@@ -594,6 +594,7 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     #[test]
     fn a_check_past_its_timeout_is_stopped_with_what_it_started() {
         let spec = CheckSpec {

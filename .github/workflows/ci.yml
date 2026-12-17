@@ -68,7 +68,7 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Tests, with the ones that need the real broker
-        run: cargo test --workspace --locked -- --include-ignored
+        run: cargo test --workspace --locked --no-fail-fast -- --include-ignored
       - name: Licenses, advisories and sources
         if: runner.os == 'Linux'
         run: |
