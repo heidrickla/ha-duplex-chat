@@ -427,7 +427,9 @@ fn write_back_opens_an_issue_posts_a_comment_and_sets_state_and_labels_each_once
         .map(|c| c["change"].as_str().unwrap())
         .collect();
     assert_eq!(names, ["opened", "commented", "edited"]);
-    // The token is in no file the sync wrote, and in no line it logged.
+    // The token is in no file the sync wrote, and in no line it logged. The engine goes first: it
+    // holds the tree's lock file, which Windows will not let another handle read.
+    drop(run.engine);
     for file in files_under(&scratch.root()) {
         assert!(!read(&file).contains(TOKEN), "{}", file.display());
     }
