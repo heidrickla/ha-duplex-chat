@@ -120,19 +120,15 @@ pub fn handle(server: &Server, listed: &[Tool], request: &Value) -> Option<Value
 
 /// The tools this server lists: the GUI host lists only its own.
 fn listed_tools(server: &Server) -> Vec<Tool> {
+    let mut listed = tools();
+    if server.host["host"] != "codex" {
+        listed.retain(|tool| tool.name != "bridge_listen");
+    }
     #[cfg(target_os = "linux")]
-    {
-        let mut listed = tools();
-        if server.host["host"] == "antigravity-gui" {
-            listed.retain(|tool| crate::gui::TOOLS.contains(&tool.name));
-        }
-        listed
+    if server.host["host"] == "antigravity-gui" {
+        listed.retain(|tool| crate::gui::TOOLS.contains(&tool.name));
     }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = server;
-        tools()
-    }
+    listed
 }
 
 /// Reads requests until the input ends and writes each response.
@@ -191,7 +187,10 @@ mod tests {
         assert_eq!(out.len(), 4, "a notification gets no answer");
         assert_eq!(out[0]["result"]["protocolVersion"], "2024-11-05");
         assert_eq!(out[0]["result"]["serverInfo"]["name"], "duplex");
-        assert_eq!(out[1]["result"]["tools"].as_array().unwrap().len(), 16);
+        assert_eq!(out[1]["result"]["tools"].as_array().unwrap().len(), 23);
+        let other = listed_tools(&Server::new(json!({"host":"claude"})));
+        assert_eq!(other.len(), 22);
+        assert!(other.iter().all(|tool| tool.name != "bridge_listen"));
         assert_eq!(out[2]["result"], json!({}));
         assert_eq!(out[3]["error"]["code"], -32601);
     }

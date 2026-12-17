@@ -22,6 +22,7 @@ path = "src/bin/duplex-opencode.rs"
 
 [dependencies]
 duplex-proto.workspace = true
+duplex-files.workspace = true
 process-wrap = { version = "10.0.1", default-features = false, features = ["creation-flags", "job-object", "kill-on-drop", "process-group", "tokio1"] }
 jiff = { version = "0.2", default-features = false, features = ["std", "tz-system", "tzdb-bundle-platform", "tzdb-zoneinfo"] }
 regex = { version = "1", default-features = false, features = ["std", "perf", "unicode"] }

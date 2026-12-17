@@ -15,6 +15,7 @@ main { padding-bottom: var(--sp-5); }
 .mark path { fill: none; stroke: var(--on-accent); stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
 .header .pill { max-width: 100%; white-space: normal; text-transform: none; letter-spacing: .02em; }
 .tabs { margin-bottom: var(--sp-4); }
+.tabs > button { font-family: var(--sans); text-transform: none; letter-spacing: normal; }
 .card .sub, .sub { color: var(--faint); font-size: var(--fs-md); margin: 0 0 10px; }
 .chart { position: relative; }
 .chart svg { display: block; width: 100%; overflow: visible; }
@@ -41,9 +42,9 @@ svg text.ink2 { fill: var(--dim); }
 }
 .session:first-child { border-top: 0; }
 .session .who { min-width: 0; }
-.session .title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.session .ws { color: var(--faint); font: var(--fs-sm) var(--mono); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.session .seen { color: var(--dim); font-size: var(--fs-md); display: flex; align-items: center; gap: 6px; }
+.session .title { color: var(--text); font-weight: 650; overflow-wrap: anywhere; }
+.session .ws { color: var(--faint); font: var(--fs-sm) var(--mono); overflow-wrap: anywhere; }
+.session .seen { color: var(--dim); font-size: var(--fs-md); display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 .session .seen small { color: var(--faint); white-space: nowrap; }
 .mini { height: 8px; border-radius: var(--r-xs); background: var(--track); display: flex; gap: 2px; overflow: hidden; }
 .mini i { display: block; height: 100%; }
@@ -72,6 +73,8 @@ details.more > summary { cursor: pointer; color: var(--faint); font-size: var(--
 .msg .at { color: var(--faint); font-size: var(--fs-sm); grid-column: 1; }
 .msg .body { grid-row: 1 / span 2; grid-column: 2; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 13px; max-height: 7.5em; overflow: hidden; cursor: pointer; }
 .msg .body.full { max-height: none; }
+.preview-text { display: block; text-align: left; color: var(--text); background: transparent; border: 0; padding: 0; font: inherit; letter-spacing: normal; text-transform: none; white-space: pre-wrap; overflow-wrap: anywhere; }
+.preview-text:hover { background: transparent; box-shadow: none; }
 th:not(.l):not(:first-child), td:not(.l):not(:first-child) { text-align: right; }
 td { white-space: nowrap; }
 td.clip { max-width: 260px; overflow: hidden; text-overflow: ellipsis; }
@@ -87,11 +90,33 @@ button.small { padding: 2px var(--sp-2); }
 #pair-form input { width: auto; }
 .err { margin-top: var(--sp-2); min-height: 1.2em; }
 .row .grow { flex: 1; min-width: 0; }
-.chat { display: grid; grid-template-columns: 300px minmax(0, 1fr); gap: var(--sp-4); align-items: start; }
-.chat-list .row { justify-content: space-between; margin-bottom: var(--sp-2); }
-.chat-main { display: grid; gap: 10px; min-height: 320px; }
+.chat { display: grid; grid-template-columns: minmax(270px, 340px) minmax(0, 1fr); gap: var(--sp-4); align-items: start; }
+.chat-list { display: grid; gap: var(--sp-2); }
+.chat-list h2, .chat-list .row { margin: 0; }
+.chat-list .row, .filter-bar, .thread-nav, .page-nav { justify-content: space-between; }
+.chat-main { min-width: 0; min-height: 320px; }
+#chat-conv { display: grid; gap: var(--sp-2); }
+.filter-bar, .thread-nav, .page-nav { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-2); }
+.filter-bar input[type="search"], .thread-nav input[type="search"] { flex: 1 1 170px; width: auto; min-width: 0; }
+.filter-bar select, .thread-nav select { width: auto; max-width: 100%; }
+.date-field { display: inline-flex; flex-wrap: wrap; align-items: center; gap: var(--sp-1); font-size: var(--fs-md); color: var(--dim); }
+.date-field input { width: auto; min-width: 0; }
+.chat-list select { flex: 1; min-width: 90px; }
+.chat-list-scroll { min-height: 0; padding: 2px; }
+.chat-item { border-radius: var(--r-sm); border-width: 0 0 1px 3px; border-color: var(--line-soft) var(--line-soft) var(--line-soft) transparent; }
+.chat-item[aria-current="true"] { border-color: var(--line-soft) var(--line-soft) var(--line-soft) var(--cyan); }
+.chat-item .ct { white-space: normal; overflow-wrap: anywhere; }
+.list-count { margin: 0; color: var(--dim); font-size: var(--fs-md); }
+.page-nav { justify-content: flex-start; }
+.page-nav .list-count { margin-left: auto; }
+.page-nav button[aria-disabled="true"] { opacity: .45; cursor: default; }
+.page-nav button[aria-disabled="true"]:hover { box-shadow: none; }
+.controls { border: 1px solid var(--line-soft); border-radius: var(--r-md); padding: var(--sp-2); }
+.controls > summary { cursor: pointer; color: var(--dim); }
+.controls[open] > summary { margin-bottom: var(--sp-2); }
+.controls .cv-tools { padding-inline: var(--sp-1); }
 .cv-head { display: flex; align-items: center; gap: var(--sp-2); flex-wrap: wrap; }
-.cv-head h2 { flex: 1; min-width: 0; margin: 0; font-size: var(--fs-lg); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cv-head h2 { flex: 1; min-width: 0; margin: 0; font-size: var(--fs-lg); overflow-wrap: anywhere; }
 .cv-back { display: none; }
 .cv-tools { display: grid; gap: var(--sp-2); border-top: 1px solid var(--line-soft); padding-top: var(--sp-2); }
 .cv-tools .row > .label { color: var(--faint); font-size: var(--fs-md); min-width: 64px; }
@@ -99,12 +124,21 @@ button.small { padding: 2px var(--sp-2); }
 .collab-form { display: grid; gap: 6px; margin-top: 6px; }
 .collab-form .row label { color: var(--faint); font-size: var(--fs-md); display: inline-flex; gap: 6px; align-items: center; }
 .collab-form input[type="number"] { width: 80px; }
-.cv-msgs { display: grid; gap: var(--sp-2); max-height: 56vh; overflow: auto; padding: var(--sp-1) 2px; align-content: start; }
-.bubble { border: 1px solid var(--line); border-radius: var(--r-lg); padding: var(--sp-2) var(--sp-3); background: var(--sunken); max-width: 88%; min-width: 0; }
+.cv-msgs { display: grid; gap: var(--sp-2); max-height: min(53vh, 720px); min-height: 128px; overflow: auto; overscroll-behavior: contain; padding: var(--sp-1) 2px; align-content: start; }
+.thread-date { display: flex; align-items: center; gap: var(--sp-2); color: var(--dim); font-size: var(--fs-md); margin: var(--sp-1) 0; }
+.thread-date::before, .thread-date::after { content: ""; flex: 1; height: 1px; background: var(--line); }
+.bubble { justify-self: start; border: 1px solid var(--line); border-radius: var(--r-lg); padding: var(--sp-2) var(--sp-3); background: var(--sunken); max-width: min(88%, 76ch); min-width: 0; }
 .bubble.mine { justify-self: end; background: var(--hover); }
-.bubble .who { display: flex; gap: 6px; align-items: center; color: var(--dim); font-size: var(--fs-md); }
+.bubble .who { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; color: var(--dim); font-size: var(--fs-md); overflow-wrap: anywhere; }
 .bubble .who small { color: var(--faint); }
 .bubble .txt { white-space: pre-wrap; overflow-wrap: anywhere; margin-top: var(--sp-1); }
+.bubble[data-current="true"] { border-color: var(--cyan); }
+.matches { max-height: 230px; overflow: auto; overscroll-behavior: contain; }
+.match-snippet { color: var(--dim); overflow-wrap: anywhere; font-size: var(--fs-base); line-height: 1.45; white-space: normal; }
+mark { color: var(--text); background: rgba(var(--cyan-rgb), .22); border-radius: 2px; }
+.handoff-summary { display: flex; flex-wrap: wrap; gap: var(--sp-2); margin-block: var(--sp-2); }
+.status-label { letter-spacing: normal; text-transform: none; white-space: normal; }
+.badge.skipped { color: var(--dim); background: repeating-linear-gradient(135deg, transparent 0 3px, rgba(var(--dim-rgb), .12) 3px 6px); }
 .bubble .to { color: var(--faint); font-size: var(--fs-md); margin-top: var(--sp-1); }
 .dels .badge, .cm .badge { display: inline-flex; gap: 5px; align-items: center; flex-wrap: wrap; white-space: normal; max-width: 100%; }
 .dels { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 6px; align-items: center; }
@@ -128,6 +162,10 @@ button.small { padding: 2px var(--sp-2); }
 .task .tt { overflow-wrap: anywhere; }
 .task .tm { color: var(--faint); font-size: var(--fs-md); display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
 .task pre { margin: var(--sp-1) 0 0; }
+.task .detail { overflow-wrap: anywhere; }
+@media (min-width: 861px) {
+  .chat-list-scroll { max-height: 67vh; overflow: auto; overscroll-behavior: contain; }
+}
 @media (max-width: 860px) {
   .chat { grid-template-columns: minmax(0, 1fr); }
   .chat[data-pane="list"] .chat-main, .chat[data-pane="conv"] .chat-list { display: none; }
@@ -137,6 +175,24 @@ button.small { padding: 2px var(--sp-2); }
   .session .ctr { grid-column: 2 / span 2; }
   .msg { grid-template-columns: minmax(0, 1fr); }
   .msg .body { grid-row: auto; grid-column: 1; }
+}
+@media (max-width: 520px) {
+  .header { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); align-items: stretch; gap: var(--sp-2); }
+  .header .logo { grid-column: 1 / 3; min-width: 0; }
+  .header .spacer { display: none; }
+  .header .pill { padding: var(--sp-1) 6px; min-width: 0; }
+  .header .pill span { min-width: 0; overflow-wrap: anywhere; }
+  .header #theme { grid-column: 3; grid-row: 1; justify-self: end; align-self: center; }
+  .tabs > button { min-height: 42px; padding-inline: var(--sp-2); }
+  .chat .small, .chat .controls > summary, .chat select, .chat .chat-input { min-height: 40px; }
+  .chat .controls > summary { align-content: center; }
+  .thread-nav { display: grid; grid-template-columns: minmax(95px, 1fr) minmax(0, 1.2fr); align-items: end; }
+  .thread-nav .chat-input { grid-column: 1 / -1; }
+  .date-field, .date-field input { width: 100%; }
+  .cv-msgs { max-height: 45vh; overscroll-behavior: auto; }
+  .matches { overscroll-behavior: auto; }
+  .session { grid-template-columns: 10px minmax(0, 1fr); }
+  .session .ctr, .session .seen { grid-column: 2; }
 }
 </style>
 </head>
@@ -156,11 +212,13 @@ button.small { padding: 2px var(--sp-2); }
     <span class="pill" id="chip-model"><i class="dot"></i><span>Model</span></span>
     <button id="theme" class="ghost" type="button" aria-label="Switch theme" data-theme-toggle>Light / dark</button>
   </header>
-  <div class="tabs" id="tabs" role="tablist" aria-label="View" hidden>
-    <button type="button" role="tab" data-tab="chat">Chat</button>
-    <button type="button" role="tab" data-tab="tasks">Tasks</button>
-    <button type="button" role="tab" data-tab="status">Status</button>
-    <button type="button" role="tab" data-tab="system">System</button>
+  <div class="tabs" id="tabs" role="tablist" aria-label="Duplex" hidden>
+    <button type="button" id="tab-chat" role="tab" aria-controls="view-chat" data-tab="chat">Chats</button>
+    <button type="button" id="tab-sessions" role="tab" aria-controls="view-sessions" data-tab="sessions">Sessions</button>
+    <button type="button" id="tab-tasks" role="tab" aria-controls="view-tasks" data-tab="tasks">Tasks</button>
+    <button type="button" id="tab-flows" role="tab" aria-controls="view-flows" data-tab="flows">Flows</button>
+    <button type="button" id="tab-status" role="tab" aria-controls="view-status" data-tab="status">Activity</button>
+    <button type="button" id="tab-system" role="tab" aria-controls="view-system" data-tab="system">System</button>
   </div>
 
   <section class="card gate" id="gate" hidden>
@@ -176,20 +234,60 @@ button.small { padding: 2px var(--sp-2); }
   <div class="banner" id="notice" role="status" hidden></div>
 
   <div id="body" hidden>
-    <div class="view" id="view-chat" hidden>
+    <div class="view" id="view-chat" role="tabpanel" aria-labelledby="tab-chat" hidden>
       <div class="chat" id="chat" data-pane="list">
         <aside class="card chat-list" aria-label="Conversations">
-          <div class="row"><h2 class="card-title"><i></i>Chats</h2><button type="button" id="chat-new" class="primary small">New</button></div>
-          <div id="chat-items"></div>
-          <details class="more" id="chat-archived-wrap"><summary id="chat-archived-sum"></summary><div id="chat-archived"></div></details>
+          <div class="row"><h2>Conversations</h2><button type="button" id="chat-new" class="primary small">New chat</button></div>
+          <form class="filter-bar" id="chat-search-form" role="search" aria-label="Search Duplex chats">
+            <input class="chat-input" id="chat-search" type="search" autocomplete="off" maxlength="200" placeholder="Find a conversation" aria-label="Find a conversation or message">
+            <button class="small" type="submit" id="message-search">Search messages</button>
+          </form>
+          <div class="filter-bar" id="chat-filters">
+            <div class="chips" id="chat-scope" role="group" aria-label="Conversation scope">
+              <button type="button" data-scope="chats">Chats</button>
+              <button type="button" data-scope="history">History</button>
+            </div>
+            <select id="chat-kind" aria-label="Conversation type">
+              <option value="">All types</option>
+              <option value="group">Groups</option>
+              <option value="direct">Direct</option>
+              <option value="notices">Notices</option>
+            </select>
+          </div>
+          <button class="small" type="button" id="message-back" hidden>Back to chats</button>
+          <p class="list-count" id="chat-count" role="status"></p>
+          <div class="chat-list-scroll" id="chat-items"></div>
+          <button class="small" type="button" id="message-more" hidden>More matches</button>
         </aside>
         <section class="card chat-main" id="chat-main" aria-label="Conversation">
           <div id="chat-empty" class="empty">Select a conversation or start a new one.</div>
           <form class="newform" id="chat-newform" hidden></form>
           <div id="chat-conv" hidden>
-            <div class="cv-head" id="cv-head"></div>
-            <div class="cv-tools" id="cv-tools"></div>
-            <div class="cv-msgs" id="cv-msgs" tabindex="0"></div>
+            <div class="cv-head" id="cv-head" tabindex="-1"></div>
+            <details class="controls" id="cv-controls">
+              <summary>Members and controls</summary>
+              <div class="cv-tools" id="cv-tools"></div>
+            </details>
+            <div class="thread-nav" role="search" aria-label="Find in this conversation">
+              <input class="chat-input" id="thread-search" type="search" autocomplete="off" maxlength="200" placeholder="Find in conversation" aria-label="Find in conversation">
+              <select id="thread-type" aria-label="Find by event type">
+                <option value="message">Messages</option>
+                <option value="activity">Activity in view</option>
+              </select>
+              <label class="date-field">Jump to date <input id="thread-date" type="date"></label>
+            </div>
+            <div id="thread-matches" hidden>
+              <p class="list-count" id="thread-match-count" role="status"></p>
+              <div class="matches" id="thread-match-items"></div>
+              <button class="small" type="button" id="thread-more" hidden>More matches</button>
+            </div>
+            <div class="page-nav" role="group" aria-label="Message history">
+              <button class="small" type="button" id="thread-older">Earlier</button>
+              <button class="small" type="button" id="thread-newer">Newer</button>
+              <button class="small" type="button" id="thread-latest">Latest</button>
+              <span class="list-count" id="thread-range" role="status"></span>
+            </div>
+            <div class="cv-msgs" id="cv-msgs" role="region" aria-label="Conversation timeline" tabindex="0"></div>
             <form class="compose" id="cv-compose">
               <div class="to" id="cv-to"></div>
               <textarea id="cv-text" rows="3" placeholder="Message" aria-label="Message" maxlength="60000"></textarea>
@@ -204,7 +302,7 @@ button.small { padding: 2px var(--sp-2); }
       </div>
     </div>
 
-    <div class="view" id="view-tasks" hidden>
+    <div class="view" id="view-tasks" role="tabpanel" aria-labelledby="tab-tasks" hidden>
       <section class="card" aria-labelledby="tasks-title">
         <div class="row"><h2 id="tasks-title" class="card-title grow"><i></i>Delegated tasks</h2>
           <div class="chips" id="tasks-scope" role="group" aria-label="Tasks shown">
@@ -212,12 +310,56 @@ button.small { padding: 2px var(--sp-2); }
             <button type="button" data-open="0">All</button>
           </div>
         </div>
-        <div class="sub">Work one session handed another. Open tasks and finished ones whose result is unread are listed first.</div>
+        <div class="filter-bar">
+          <input id="tasks-search" type="search" autocomplete="off" placeholder="Find a task or session" aria-label="Find a task or session">
+          <select id="tasks-state" aria-label="Task status"><option value="">All statuses</option></select>
+        </div>
+        <div class="handoff-summary" id="handoff-summary" role="group" aria-label="Session handoffs" hidden></div>
+        <p class="list-count" id="tasks-count" role="status"></p>
         <div id="task-list"></div>
       </section>
     </div>
 
-    <div class="view" id="view-system" hidden>
+    <!-- Flows (docs/flows.md): its own section, so other panel changes merge around it. -->
+    <div class="view" id="view-flows" role="tabpanel" aria-labelledby="tab-flows" hidden>
+      <section class="card" aria-labelledby="flow-runs-title">
+        <div class="row"><h2 id="flow-runs-title" class="card-title grow"><i></i>Flow runs</h2>
+          <div class="chips" id="flow-runs-scope" role="group" aria-label="Flow runs shown">
+            <button type="button" data-open="1">Open</button>
+            <button type="button" data-open="0">All</button>
+          </div>
+        </div>
+        <form class="row" id="flow-start-form">
+          <select id="flow-start-name" aria-label="Flow to start"><option value="">No approved flow</option></select>
+          <input id="flow-start-inputs" class="grow" autocomplete="off" placeholder='Inputs as JSON, for example {"repo": "duplex"}' aria-label="Flow inputs as JSON">
+          <button type="submit">Start</button>
+        </form>
+        <p class="list-count" id="flow-runs-count" role="status"></p>
+        <div id="flow-run-list"></div>
+      </section>
+      <section class="card" aria-labelledby="flow-defs-title">
+        <h2 id="flow-defs-title"><i></i>Flow definitions</h2>
+        <p class="list-count">Nothing of a definition runs until you approve its digest. A changed definition is a new digest and waits for approval again.</p>
+        <div id="flow-def-list"></div>
+        <form id="flow-propose-form">
+          <textarea id="flow-propose-source" rows="6" placeholder="A flow definition in TOML" aria-label="Flow definition in TOML"></textarea>
+          <button type="submit">Propose</button>
+        </form>
+      </section>
+      <section class="card" aria-labelledby="flow-runners-title">
+        <h2 id="flow-runners-title"><i></i>Flow runners and gate devices</h2>
+        <form class="row" id="flow-runner-form">
+          <input id="flow-runner-host" autocomplete="off" placeholder="Host name" aria-label="Runner host name">
+          <button type="submit">Issue runner token</button>
+        </form>
+        <p id="flow-runner-token" role="status" hidden></p>
+        <div class="tablewrap"><table id="flow-runner-table"></table></div>
+        <p class="list-count">Gates and approvals are decided in this browser, or on a device you allow here.</p>
+        <div class="tablewrap"><table id="flow-device-table"></table></div>
+      </section>
+    </div>
+
+    <div class="view" id="view-system" role="tabpanel" aria-labelledby="tab-system" hidden>
       <section class="card" aria-labelledby="orchestrator-title">
         <h2 id="orchestrator-title"><i></i>HA management orchestrator</h2>
         <p id="orchestrator-holder" role="status">Loading role</p>
@@ -253,6 +395,24 @@ button.small { padding: 2px var(--sp-2); }
         <div class="sub">The waker's recent attempts to open a closed session.</div>
         <div class="tw tablewrap"><table id="wak-table"></table></div>
       </section>
+      <section class="card" aria-labelledby="spw-title">
+        <h2 id="spw-title"><i></i>Spawned workers</h2>
+        <div class="sub">Headless Claude Code and Codex sessions that a session or you asked a host's waker to start. The policy file on each host decides what it starts. Release stops a worker.</div>
+        <form class="row" id="spw-form">
+          <label for="spw-host">Host</label>
+          <select id="spw-host" required></select>
+          <label for="spw-runtime">Runtime</label>
+          <select id="spw-runtime"><option value="claude">Claude Code</option><option value="codex">Codex</option></select>
+          <label for="spw-workspace">Workspace</label>
+          <input id="spw-workspace" required autocomplete="off" placeholder="/home/me/project">
+          <label for="spw-model">Model</label>
+          <input id="spw-model" autocomplete="off" placeholder="default">
+          <label for="spw-task">Task</label>
+          <input id="spw-task" required autocomplete="off">
+          <button type="submit">Start worker</button>
+        </form>
+        <div class="tw tablewrap"><table id="spw-table"></table></div>
+      </section>
       <section class="card" aria-labelledby="sub-title">
         <h2 id="sub-title"><i></i>Connector subscriptions</h2>
         <div class="sub">The ChatGPT connector's event subscriptions, with renewals and the last event each answered.</div>
@@ -265,28 +425,38 @@ button.small { padding: 2px var(--sp-2); }
       </section>
     </div>
 
-    <div class="view" id="view-status" hidden>
+    <div class="view" id="view-sessions" role="tabpanel" aria-labelledby="tab-sessions" hidden>
+      <section class="card" aria-labelledby="sess-title">
+        <h2 id="sess-title"><i></i>Sessions</h2>
+        <div class="filter-bar">
+          <input id="session-search" type="search" autocomplete="off" placeholder="Find a session or workspace" aria-label="Find a session or workspace">
+          <select id="session-provider" aria-label="Session provider"><option value="">All providers</option></select>
+          <div class="chips" id="session-scope" role="group" aria-label="Session scope">
+            <button type="button" data-scope="current">Current</button>
+            <button type="button" data-scope="idle">Idle</button>
+            <button type="button" data-scope="history">History</button>
+          </div>
+        </div>
+        <p class="list-count" id="session-count" role="status"></p>
+        <details class="more" id="idle-tools" hidden>
+          <summary>Retire idle sessions early</summary>
+          <p class="sub">After seven days without activity, sessions automatically move to History and the orchestrator receives open work. Retiring sessions manually cancels queued mail.</p>
+          <form class="row" id="idle-retire-form">
+            <label>Last contact more than <input id="idle-days" type="number" min="1" step="1" placeholder="3" required> days ago</label>
+            <button type="submit" class="small danger">Review matching sessions</button>
+          </form>
+        </details>
+        <div class="sessions" id="sessions"></div>
+        <details class="more"><summary>Delivery legend</summary><div class="legend inline" id="state-legend"></div></details>
+      </section>
+    </div>
+
+    <div class="view" id="view-status" role="tabpanel" aria-labelledby="tab-status" hidden>
     <section class="grid" aria-label="Now">
       <div class="card stat s3"><h2><i></i>Sessions heard from recently</h2><div class="v" id="k-live">–</div><div class="l" id="k-live-note"></div></div>
       <div class="card stat s3"><h2><i></i>Messages, last 7 days</h2><div class="v" id="k-msgs">–</div><div class="l" id="k-msgs-note"></div></div>
       <div class="card stat s3"><h2><i></i>Open deliveries</h2><div class="v" id="k-open">–</div><div class="l" id="k-open-note"></div></div>
       <div class="card stat s3"><h2><i></i>Median time to read</h2><div class="v" id="k-read">–</div><div class="l" id="k-read-note"></div></div>
-    </section>
-
-    <section class="card" aria-labelledby="sess-title">
-      <h2 id="sess-title"><i></i>Sessions</h2>
-      <div class="sub">Last contact and delivery counts for registered sessions.</div>
-      <div class="legend inline" id="state-legend"></div>
-      <div class="sessions" id="sessions"></div>
-      <details class="more" id="idle-wrap">
-        <summary id="idle-sum">Show idle (0)</summary>
-        <form class="row" id="idle-retire-form">
-          <label>Idle for more than <input id="idle-days" type="number" min="1" step="1" value="7" required> days</label>
-          <button type="submit" class="small danger">Retire matching sessions</button>
-        </form>
-        <div class="sessions" id="idle"></div>
-      </details>
-      <details class="more" id="retired-wrap"><summary id="retired-sum"></summary><div class="sessions" id="retired"></div></details>
     </section>
 
     <section class="card" aria-labelledby="open-title" id="open-card">
@@ -327,8 +497,8 @@ button.small { padding: 2px var(--sp-2); }
     </div>
 
     <section class="card" aria-labelledby="conv-title">
-      <h2 id="conv-title"><i></i>Conversations</h2>
-      <div class="sub">Groups and direct conversations, most recent first. Select one for its last messages.</div>
+      <h2 id="conv-title"><i></i>Conversation activity</h2>
+      <div class="filter-bar"><input id="activity-search" type="search" autocomplete="off" placeholder="Filter conversations" aria-label="Filter conversation activity"></div>
       <div class="convs" id="convs"></div>
       <details class="more" id="archived-wrap"><summary id="archived-sum"></summary><div class="convs" id="archived" style="margin-top:8px"></div></details>
       <div class="transcript" id="transcript" hidden></div>
@@ -347,12 +517,12 @@ button.small { padding: 2px var(--sp-2); }
 "use strict";
 const NS = "http://www.w3.org/2000/svg";
 // fixed categorical order: owner, Claude, Codex, model member; anything else folds into Other
-const SENDERS = [["user", "--cyan", "Owner"], ["claude", "--amber", "Claude"], ["codex", "--teal", "Codex"], ["model", "--violet", "Model"], ["other", "--unknown", "Other"]];
+const SENDERS = [["user", "--cyan", "Owner"], ["claude", "--amber", "Claude"], ["codex", "--teal", "Codex"], ["model", "--violet", "Model"], ["grok", "--green", "Grok"], ["gemini", "--blue", "Gemini CLI"], ["cursor", "--pink", "Cursor"], ["pi", "--lime", "Pi"], ["devin", "--red", "Devin"], ["other", "--unknown", "Other"]];
 const SENDER = Object.fromEntries(SENDERS.map((s) => [s[0], s]));
 // delivery state, coloured as state
 const OUTCOMES = [
   ["read", "--ok", "Read or answered", ["consumed", "responded"]],
-  ["open", "--cyan", "Open", ["queued", "dispatching", "accepted"]],
+   ["open", "--working", "Open", ["queued", "dispatching", "accepted"]],
   ["uncertain", "--warn", "Uncertain", ["uncertain"]],
   ["failed", "--bad", "Failed", ["failed"]],
   ["cancelled", "--unknown", "Cancelled", ["cancelled"]],
@@ -360,7 +530,7 @@ const OUTCOMES = [
 const OUTCOME_OF = {};
 for (const o of OUTCOMES) for (const s of o[3]) OUTCOME_OF[s] = o;
 const LIVE_S = 90, STUCK_S = 600;
-const state = { doc: null, days: 30, openConv: null, transcript: null, expanded: new Set(), csrf: null, tab: "chat" };
+const state = { doc: null, sessions: new Map(), conversations: new Map(), directChats: new Map(), days: 30, openConv: null, transcript: null, expanded: new Set(), csrf: null, tab: "chat" };
 const $ = (id) => document.getElementById(id);
 
 // Every broker route this page calls, by name. {x} is filled from the call's arguments.
@@ -386,10 +556,28 @@ const ROUTES = {
   events: ["GET", "api/conversations/{id}/events"],
   post: ["POST", "api/conversations/{id}/messages"],
   message: ["GET", "api/messages/{id}"],
+  searchMessages: ["POST", "api/messages/search"],
   redirect: ["POST", "api/deliveries/{id}/redirect"],
   tasks: ["GET", "api/tasks"],
   task: ["GET", "api/tasks/{id}"],
   cancelTask: ["POST", "api/tasks/{id}/cancel"],
+  // Flows (docs/flows.md)
+  flowDefinitions: ["GET", "api/flows/definitions"],
+  flowPropose: ["POST", "api/flows/definitions"],
+  flowDefinition: ["GET", "api/flows/definitions/{id}"],
+  flowApprove: ["POST", "api/flows/definitions/{id}/approve"],
+  flowReject: ["POST", "api/flows/definitions/{id}/reject"],
+  flowRevoke: ["POST", "api/flows/definitions/{id}/revoke"],
+  flowStart: ["POST", "api/flows/start"],
+  flowRuns: ["GET", "api/flows/runs"],
+  flowRun: ["GET", "api/flows/runs/{id}"],
+  flowCancel: ["POST", "api/flows/runs/{id}/cancel"],
+  flowGate: ["POST", "api/flows/runs/{id}/gates/{step}"],
+  flowRunners: ["GET", "api/flows/runners"],
+  flowIssueRunner: ["POST", "api/flows/runners"],
+  flowRevokeRunner: ["POST", "api/flows/runners/{id}/revoke"],
+  flowGateDevices: ["GET", "api/flows/gate-devices"],
+  flowGateDevice: ["POST", "api/flows/gate-devices/{id}"],
   breaches: ["GET", "api/runtime/breaches"],
   closeBreach: ["POST", "api/runtime/breaches/{id}/close"],
   floors: ["GET", "api/runtime/floors"],
@@ -397,6 +585,11 @@ const ROUTES = {
   refusals: ["GET", "api/refusals"],
   limits: ["GET", "api/limits"],
   wakerStarts: ["GET", "api/waker/starts"],
+  spawns: ["GET", "api/spawns"],
+  spawn: ["POST", "api/spawns"],
+  spawnHosts: ["GET", "api/spawn-hosts"],
+  approveSpawn: ["POST", "api/spawns/{id}/approve"],
+  releaseSpawn: ["POST", "api/spawns/{id}/release"],
   subscriptions: ["GET", "api/subscriptions"],
   devices: ["GET", "api/devices"],
   device: ["POST", "api/devices/{id}/{switch}"],
@@ -467,6 +660,46 @@ function html(tag, content, cls) {
   if (cls) n.className = cls;
   return n;
 }
+function updateText(node, value) {
+  if (node.textContent !== value) node.textContent = value;
+}
+function searchTerms(value) { return value.trim().toLocaleLowerCase().split(/\s+/).filter(Boolean); }
+function matchesTerms(terms, ...fields) {
+  const searchable = fields.filter((v) => v != null).join(" ").toLocaleLowerCase();
+  return terms.every((word) => searchable.includes(word));
+}
+function option(value, label) {
+  const node = html("option", label);
+  node.value = value;
+  return node;
+}
+function fillOptions(select, choices) {
+  const key = JSON.stringify(choices);
+  if (select.dataset.options === key) return;
+  const previous = select.value;
+  select.dataset.options = key;
+  select.replaceChildren(...choices.map(([value, label]) => option(value, label)));
+  if (choices.some(([value]) => value === previous)) select.value = previous;
+}
+function keyed(node, key) { node.dataset.focusKey = key; return node; }
+function focusKey(box, key) {
+  return Array.from(box.querySelectorAll("[data-focus-key]")).find((node) => node.dataset.focusKey === key);
+}
+function keepFocus(box, update, fallback) {
+  const active = document.activeElement;
+  const key = box.contains(active) && active.dataset.focusKey;
+  const selection = key && active instanceof HTMLSelectElement ? active.value : null;
+  const caret = key && active.selectionStart != null ? [active.selectionStart, active.selectionEnd, active.selectionDirection] : null;
+  update();
+  if (!key || active.isConnected) return;
+  const next = focusKey(box, key);
+  if (next instanceof HTMLSelectElement && Array.from(next.options).some((o) => o.value === selection)) next.value = selection;
+  if (caret && next?.setSelectionRange) next.setSelectionRange(...caret);
+  (next || fallback)?.focus({ preventScroll: true });
+}
+function statusLabel(label, color = "unk") {
+  return html("span", label, "status-label " + (color === "in-progress" ? "pill " : "badge ") + color);
+}
 
 const dtf = {
   full: new Intl.DateTimeFormat(undefined, { weekday: "short", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" }),
@@ -483,6 +716,7 @@ function span(sec) {
 }
 function ago(t) { return t ? span(state.doc.now - t) + " ago" : "never"; }
 function num(v) { return v === null || v === undefined ? "–" : Number(v).toLocaleString(); }
+function messageCount(n) { return num(n) + (n === 1 ? " message" : " messages"); }
 function niceTicks(lo, hi, count) {
   if (!(hi > lo)) { const pad = Math.abs(lo) * 0.1 || 1; lo -= pad; hi += pad; }
   const raw = (hi - lo) / count;
@@ -591,13 +825,15 @@ function stacked(id, rows, series, opts) {
 function senderKey(s) { return SENDER[s] ? s : "other"; }
 function contact(s) { return Math.max(s.polled_at || 0, s.heartbeat_at || 0) || null; }
 function recentContact(s) { const c = contact(s); return isAvailable(s) && c !== null && state.doc.now - c < LIVE_S; }
-function isAvailable(s) { return s.active && !s.idle; }
+function isAvailable(s) { return !s.expired && s.active; }
+function sessionActivity(s) { return s.last_activity_at || s.last_message_at || s.created_at || 0; }
+function providerName(provider) { return SENDER[provider]?.[2] || ({ opencode: "OpenCode", antigravity: "Antigravity", chatgpt: "ChatGPT", mock: "Mock" })[provider] || provider; }
 function sessionName(id) {
-  const s = state.doc.sessions.find((x) => x.id === id);
+  const s = state.sessions.get(id);
   return s ? s.title : "unknown session";
 }
 function convName(id) {
-  const c = state.doc.conversations.find((x) => x.id === id);
+  const c = state.conversations.get(id);
   if (!c) return "unknown conversation";
   return c.kind === "direct" ? "Direct: " + c.title : c.title;
 }
@@ -626,7 +862,7 @@ function dayRows(days) {
 function renderHeader() {
   const D = state.doc;
   const active = D.sessions.filter(isAvailable);
-  setChip("chip-live", active.length ? "ok" : "unk", active.length + " sessions available");
+  setChip("chip-live", active.length ? "working" : "unk", active.length + " sessions available");
   const stuck = D.open.filter((o) => D.now - o.since > STUCK_S);
   const held = active.filter((s) => s.held_at);
   const deliveries = (n) => n + (n === 1 ? " delivery" : " deliveries");
@@ -680,32 +916,44 @@ function sessionRow(s) {
   pd.title = SENDER[senderKey(s.provider)][2];
   row.appendChild(pd);
   const who = html("div", null, "who");
-  who.appendChild(html("div", s.title, "title"));
-  let client = SENDER[s.provider] ? SENDER[s.provider][2] : s.provider;
-  if (s.claude_frontend === "desktop") client = "Claude Desktop";
-  if (s.claude_frontend === "cli") client = "Claude CLI";
-  who.appendChild(html("div", client + (s.workspace ? " · " + s.workspace : ""), "ws"));
-  if (s.active && ["claude", "codex", "opencode", "mock"].includes(s.provider)) {
-    const acts = html("div", null, "row");
-    acts.appendChild(button("Release", () => sessionAction("release", s), "small"));
-    acts.appendChild(button("Retire", () => sessionAction("retire", s), "small danger"));
-    who.appendChild(acts);
+  const title = html("div", s.title, "title");
+  who.appendChild(title);
+  const client = clientName(s);
+  const demand = s.capabilities?.delivery === "on_demand" ? " · reads on demand" : "";
+  who.appendChild(html("div", client + demand + (s.workspace ? " · " + s.workspace : ""), "ws"));
+  const acts = html("div", null, "row");
+  const direct = state.directChats.get(s.id);
+  if (direct) acts.appendChild(keyed(button("View chat", () => navigateToChat(direct.id), "small"), s.id + "-chat"));
+  if (s.active && ["claude", "codex", "opencode", "antigravity", "grok", "gemini", "cursor", "pi", "devin", "mock"].includes(s.provider)) {
+    acts.appendChild(keyed(button("Release", () => sessionAction("release", s), "small"), s.id + "-release"));
+    acts.appendChild(keyed(button("Retire", () => sessionAction("retire", s), "small danger"), s.id + "-retire"));
   }
+  if (acts.childElementCount) who.appendChild(acts);
   row.appendChild(who);
   const ctr = html("div", null, "ctr");
   for (const n of miniBar(s.deliveries)) ctr.appendChild(n);
   row.appendChild(ctr);
   const seen = html("div", null, "seen");
-  const c = contact(s), live = recentContact(s);
-  const recent = c !== null && state.doc.now - c < 3600;
-  const held = s.active && s.held_at;
-  seen.appendChild(html("i", null, "dot " + (held ? "bad" : !s.active ? "unk" : live ? "ok" : recent ? "warn" : "unk")));
-  const lbl = html("span", !s.active ? "retired" : s.idle ? "idle" : held ? "held" : live ? (s.polled_at ? "polling" : "heartbeat") : c ? "registered" : "not seen");
-  seen.appendChild(lbl);
-  seen.appendChild(html("small", held ? ago(s.held_at) : c ? ago(c) : "since restart"));
-  seen.title = "Registered " + dtf.full.format(new Date(s.created_at * 1000)) + ". " + num(s.messages) + " messages sent" + (s.last_message_at ? ", the last " + ago(s.last_message_at) : "") + "." + (held ? " Held after " + s.expiries + " unread deliveries in a row: nothing is handed to it until it reads or registers again." : "");
+  const [label, color] = sessionStatus(s);
+  seen.appendChild(statusLabel(label, color));
+  const last = sessionActivity(s);
+  seen.appendChild(html("small", last ? "Activity " + ago(last) : "No activity"));
+  seen.title = "Last activity " + whenEpoch(last) + ". Last contact " + whenEpoch(contact(s)) + ". " +
+    messageCount(s.messages) + " sent." + (s.held_at ? " Held after " + s.expiries + " unread deliveries." : "");
   row.appendChild(seen);
   return row;
+}
+function clientName(s) {
+  if (s.claude_frontend === "desktop") return "Claude Desktop";
+  if (s.claude_frontend === "cli") return "Claude CLI";
+  return providerName(s.provider);
+}
+function sessionStatus(s) {
+  if (s.expired) return ["Expired", "unk"];
+  if (!s.active) return ["Retired", "unk"];
+  if (s.held_at) return ["Held", "bad"];
+  if (s.idle) return ["Idle", "unk"];
+  return recentContact(s) ? ["Active", "working"] : ["Registered", "unk"];
 }
 async function sessionAction(name, s) {
   const ask = name === "release"
@@ -723,11 +971,16 @@ async function sessionAction(name, s) {
   }
 }
 async function retireIdle(days) {
+  if (sessionScope !== "idle") return;
+  const selected = new Set(visibleIdle);
   const age = days + (days === 1 ? " day" : " days");
-  const candidates = await call("sessions", { query: { idle: true, older_than_days: days } });
+  const idle = await call("sessions", { query: { idle: true, older_than_days: days } });
+  const candidates = idle.filter((s) => selected.has(s.id));
   if (!candidates.length) { notify("No idle sessions older than " + age + ".", true); return; }
   const count = candidates.length + (candidates.length === 1 ? " session" : " sessions");
-  if (!confirm("Retire " + count + " idle for more than " + age + "? Queued deliveries will be cancelled.")) return;
+  const preview = candidates.slice(0, 5).map((s) => s.title).join("\n");
+  const more = candidates.length > 5 ? "\nand " + (candidates.length - 5) + " more" : "";
+  if (!confirm("Retire " + count + " idle for more than " + age + "? Queued deliveries will be cancelled.\n\n" + preview + more)) return;
   const result = await call("retireIdle", { body: { days, binding_ids: candidates.map((s) => s.id) } });
   notify("Retired " + result.retired.length + (result.retired.length === 1 ? " session." : " sessions."), true);
   await load();
@@ -739,29 +992,43 @@ $("idle-retire-form").addEventListener("submit", async (ev) => {
   try { await act(() => retireIdle($("idle-days").valueAsNumber)); }
   finally { if (submit) submit.disabled = false; }
 });
+let sessionScope = "current";
+let visibleIdle = [];
 function renderSessions() {
+  if (!state.doc) return;
   legend("state-legend", OUTCOMES);
-  const rank = (s) => (recentContact(s) ? 0 : 1);
-  const byContact = (a, b) => (contact(b) || b.created_at) - (contact(a) || a.created_at);
-  const active = state.doc.sessions.filter(isAvailable).sort((a, b) => rank(a) - rank(b) || byContact(a, b));
-  const idle = state.doc.sessions.filter((s) => s.idle);
-  const retired = state.doc.sessions.filter((s) => !s.active);
+  const filter = $("session-provider"), input = $("session-search");
+  const all = state.doc.sessions;
+  const providers = [...new Set(all.map((s) => s.provider))].sort((a, b) => providerName(a).localeCompare(providerName(b)));
+  fillOptions(filter, [["", "All providers"], ...providers.map((p) => [p, providerName(p)])]);
+  const terms = searchTerms(input.value);
+  const matching = all.filter((s) => (!filter.value || s.provider === filter.value) &&
+    matchesTerms(terms, s.title, s.workspace, s.id, clientName(s), sessionStatus(s)[0]));
+  const groups = {
+    current: matching.filter(isAvailable),
+    idle: matching.filter((s) => isAvailable(s) && s.idle),
+    history: matching.filter((s) => !isAvailable(s)),
+  };
+  for (const b of $("session-scope").querySelectorAll("button")) {
+    const scope = b.dataset.scope;
+    b.setAttribute("aria-pressed", String(scope === sessionScope));
+    updateText(b, scope[0].toUpperCase() + scope.slice(1) + " (" + groups[scope].length + ")");
+  }
+  const rows = groups[sessionScope].sort((a, b) => sessionActivity(b) - sessionActivity(a) || a.title.localeCompare(b.title));
   const box = $("sessions");
-  clear(box);
-  if (!active.length) box.appendChild(html("div", "No sessions available.", "empty"));
-  for (const s of active) box.appendChild(sessionRow(s));
-  const ibox = $("idle");
-  clear(ibox);
-  $("idle-sum").textContent = ($("idle-wrap").open ? "Hide idle" : "Show idle") + " (" + idle.length + ")";
-  $("idle-retire-form").hidden = !idle.length;
-  if ($("idle-wrap").open) for (const s of idle.sort(byContact)) ibox.appendChild(sessionRow(s));
-  const rbox = $("retired");
-  clear(rbox);
-  $("retired-wrap").hidden = !retired.length;
-  $("retired-sum").textContent = retired.length + " retired " + (retired.length === 1 ? "registration" : "registrations");
-  if ($("retired-wrap").open) for (const s of retired.sort(byContact)) rbox.appendChild(sessionRow(s));
+  updateText($("session-count"), rows.length ? rows.length + (rows.length === 1 ? " session" : " sessions by last activity") : "No matching sessions");
+  visibleIdle = sessionScope === "idle" ? rows.map((s) => s.id) : [];
+  $("idle-tools").hidden = !visibleIdle.length;
+  keepFocus(box, () => box.replaceChildren(...rows.map(sessionRow)), input);
 }
-for (const id of ["idle-wrap", "retired-wrap"]) $(id).addEventListener("toggle", () => { if (state.doc) renderSessions(); });
+$("session-search").addEventListener("input", renderSessions);
+$("session-provider").addEventListener("change", renderSessions);
+$("session-scope").addEventListener("click", (event) => {
+  const button = event.target.closest("button");
+  if (!button) return;
+  sessionScope = button.dataset.scope;
+  renderSessions();
+});
 
 // ---------------------------------------------------------------- open deliveries
 function renderOpen() {
@@ -871,7 +1138,7 @@ function renderRead() {
 
 // ---------------------------------------------------------------- conversations
 function convCard(c) {
-  const b = html("button", null, "conv");
+  const b = keyed(html("button", null, "conv"), c.id);
   b.type = "button";
   b.setAttribute("aria-expanded", String(state.openConv === c.id));
   b.appendChild(html("div", c.title, "ct"));
@@ -886,8 +1153,10 @@ function convCard(c) {
     members.appendChild(d);
   }
   meta.appendChild(members);
-  meta.appendChild(html("span", c.kind === "group" ? c.mode.replace("_", " ") : c.kind, "badge"));
-  if (c.paused) meta.appendChild(html("span", "paused", "badge"));
+  meta.appendChild(statusLabel(conversationType(c)));
+  const history = conversationHistory(c);
+  if (history) meta.appendChild(statusLabel(history));
+  if (c.paused) meta.appendChild(statusLabel("Paused", "warn"));
   if (c.open) {
     const t = html("span", null, "badge");
     t.appendChild(html("i", null, "dot warn"));
@@ -895,25 +1164,26 @@ function convCard(c) {
     meta.appendChild(t);
   }
   b.appendChild(meta);
-  b.appendChild(html("div", num(c.messages) + " messages · " + (c.last_message_at ? "last " + ago(c.last_message_at) : "none yet"), "cm"));
+  b.appendChild(html("div", messageCount(c.messages) + " · " + (c.last_message_at ? "last " + ago(c.last_message_at) : "none yet"), "cm"));
   b.addEventListener("click", () => toggleConv(c.id));
   return b;
 }
 function renderConversations() {
-  const D = state.doc;
-  const recent = (a, b) => (b.last_message_at || b.created_at) - (a.last_message_at || a.created_at);
-  const live = D.conversations.filter((c) => !c.archived).sort(recent);
-  const archived = D.conversations.filter((c) => c.archived).sort(recent);
+  if (!state.doc) return;
+  const input = $("activity-search"), terms = searchTerms(input.value);
+  const list = sortedConversations(state.doc.conversations.filter((c) =>
+    matchesTerms(terms, c.title, c.id, c.kind, conversationHistory(c))));
+  const live = list.filter((c) => !conversationHistory(c));
+  const archived = list.filter((c) => conversationHistory(c));
   const box = $("convs");
-  clear(box);
-  if (!live.length) box.appendChild(html("div", "No conversations.", "empty"));
-  for (const c of live) box.appendChild(convCard(c));
   const abox = $("archived");
-  clear(abox);
+  keepFocus(box, () => box.replaceChildren(...live.map(convCard)), input);
+  if (!live.length) box.appendChild(html("div", "No matching conversations.", "empty"));
+  keepFocus(abox, () => abox.replaceChildren(...archived.map(convCard)), input);
   $("archived-wrap").hidden = !archived.length;
-  $("archived-sum").textContent = archived.length + " removed " + (archived.length === 1 ? "group" : "groups");
-  for (const c of archived) abox.appendChild(convCard(c));
+  updateText($("archived-sum"), "History (" + archived.length + ")");
 }
+$("activity-search").addEventListener("input", renderConversations);
 async function toggleConv(id) {
   state.openConv = state.openConv === id ? null : id;
   state.transcript = null;
@@ -922,40 +1192,48 @@ async function toggleConv(id) {
   if (state.openConv) await loadTranscript(id);
 }
 async function loadTranscript(id) {
-  const msgs = [];
-  let after = 0;
   try {
-    for (let page = 0; page < 50; page++) {
-      const evs = await call("events", { id, query: { after, limit: 1000 } });
-      for (const e of evs) if (e.type === "message.accepted") msgs.push(e);
-      if (evs.length < 1000) break;
-      after = evs[evs.length - 1].seq;
+    const detail = await call("conversation", { id });
+    const total = convMeta(id)?.messages;
+    let msgs = [];
+    if (detail.last_event_seq == null) {
+      msgs = (await fetchEvents(id, 0)).filter((e) => e.type === "message.accepted");
+    } else {
+      for (let before = detail.last_event_seq; before && msgs.length < Math.min(40, total ?? 40);) {
+        const after = Math.max(0, before - 250);
+        const page = await call("events", { id, query: { after, limit: before - after } });
+        if (state.openConv !== id) return;
+        msgs = page.filter((e) => e.type === "message.accepted").concat(msgs);
+        before = after;
+      }
+    }
+    if (state.openConv === id) {
+      state.transcript = { id, msgs: msgs.slice(-40), total: total ?? msgs.length };
+      renderTranscript();
     }
   } catch (e) {
     if (state.openConv === id) { state.transcript = { error: e.message }; renderTranscript(); }
-    return;
   }
-  if (state.openConv !== id) return;
-  state.transcript = { id, msgs: msgs.slice(-40), total: msgs.length };
-  renderTranscript();
 }
 function renderTranscript() {
   const box = $("transcript");
-  clear(box);
   box.hidden = !state.openConv;
-  if (!state.openConv) return;
-  box.appendChild(html("h3", convName(state.openConv)));
+  if (!state.openConv) { clear(box); return; }
+  const content = document.createDocumentFragment();
+  content.appendChild(html("h3", convName(state.openConv)));
+  const id = state.openConv;
+  content.appendChild(keyed(button("Open conversation", () => navigateToChat(id), "small"), "open-transcript"));
   const T = state.transcript;
-  if (!T) { box.appendChild(html("div", "Loading.", "empty")); return; }
-  if (T.error) { box.appendChild(html("div", "Could not read the conversation: " + T.error, "empty")); return; }
-  if (!T.msgs.length) { box.appendChild(html("div", "No messages.", "empty")); return; }
-  box.appendChild(html("div", T.total > T.msgs.length ? "The last " + T.msgs.length + " of " + T.total + " messages." : T.total + " messages.", "sub"));
-  for (const e of T.msgs.slice().reverse()) {
+  const notice = !T ? "Loading conversation" : T.error ? "Could not read the conversation. " + T.error :
+    !T.msgs.length ? (T.total ? "Open the conversation to see earlier messages." : "No messages.") : "";
+  if (notice) content.appendChild(html("div", notice, "empty"));
+  else content.appendChild(html("div", (T.total > T.msgs.length ? "The last " + T.msgs.length + " of " : "") + messageCount(T.total) + ".", "sub"));
+  for (const e of notice ? [] : T.msgs.slice().reverse()) {
     const row = html("div", null, "msg");
     const from = html("div", null, "from");
     let key = "user", name = state.doc.owner_name;
     if (e.actor.kind !== "user") {
-      const s = state.doc.sessions.find((x) => x.id === e.actor.id);
+      const s = state.sessions.get(e.actor.id);
       key = senderKey(s ? s.provider : "other");
       name = s ? s.title : "unknown session";
     }
@@ -966,15 +1244,19 @@ function renderTranscript() {
     from.title = name;
     row.appendChild(from);
     // a poll rebuilds the list; the messages opened in full stay open
-    const body = html("div", e.payload.text || "", "body" + (state.expanded.has(e.event_id) ? " full" : ""));
-    body.addEventListener("click", () => {
+    const body = html("div", null, "body" + (state.expanded.has(e.event_id) ? " full" : ""));
+    const expander = keyed(button(e.payload.text || "", () => {
       if (state.expanded.has(e.event_id)) state.expanded.delete(e.event_id); else state.expanded.add(e.event_id);
       body.classList.toggle("full");
-    });
+      expander.setAttribute("aria-expanded", String(state.expanded.has(e.event_id)));
+    }, "preview-text"), e.event_id);
+    expander.setAttribute("aria-expanded", String(state.expanded.has(e.event_id)));
+    body.appendChild(expander);
     row.appendChild(body);
     row.appendChild(html("div", dtf.full.format(new Date(e.created_at * 1000)), "at"));
-    box.appendChild(row);
+    content.appendChild(row);
   }
+  keepFocus(box, () => box.replaceChildren(content), $("activity-search"));
 }
 
 // ---------------------------------------------------------------- shared pieces
@@ -987,17 +1269,18 @@ function button(label, onClick, cls) {
 function seg(options, current, onPick) {
   const box = html("div", null, "chips");
   for (const [value, label] of options) {
-    const b = button(label, () => onPick(value));
+    const b = keyed(button(label, () => onPick(value)), "seg-" + value);
     b.setAttribute("aria-pressed", String(value === current));
     box.appendChild(b);
   }
   return box;
 }
-function checkbox(label, checked, onChange) {
+function checkbox(label, checked, onChange, key) {
   const l = html("label");
   const i = document.createElement("input");
   i.type = "checkbox";
   i.checked = checked;
+  if (key) keyed(i, key);
   i.addEventListener("change", () => onChange(i.checked));
   l.appendChild(i);
   l.appendChild(document.createTextNode(label));
@@ -1016,17 +1299,17 @@ function uuid() {
   return Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("");
 }
 function fillTable(table, heads, rows, empty) {
-  clear(table);
+  const content = document.createDocumentFragment();
   if (!rows.length) {
     const tr = html("tr"), td = html("td", empty, "l");
     td.style.color = "var(--dim)";
     tr.appendChild(td);
-    table.appendChild(tr);
+    keepFocus(table, () => table.replaceChildren(tr));
     return;
   }
   const head = html("tr");
   for (const h of heads) head.appendChild(html("th", h, "l"));
-  table.appendChild(head);
+  content.appendChild(head);
   for (const cells of rows) {
     const tr = html("tr");
     for (const c of cells) {
@@ -1035,8 +1318,9 @@ function fillTable(table, heads, rows, empty) {
       else { td.textContent = c === null || c === undefined || c === "" ? "–" : String(c); td.title = td.textContent; }
       tr.appendChild(td);
     }
-    table.appendChild(tr);
+    content.appendChild(tr);
   }
+  keepFocus(table, () => table.replaceChildren(content));
 }
 const whenEpoch = (t) => (t ? dtf.full.format(new Date(t * 1000)) : "–");
 const whenIso = (s) => (s ? dtf.full.format(new Date(s)) : "–");
@@ -1055,10 +1339,14 @@ async function loadSession() {
 }
 
 // ---------------------------------------------------------------- tabs
-const TABS = ["chat", "tasks", "status", "system"];
+const TABS = ["chat", "sessions", "tasks", "flows", "status", "system"];
 function applyTab() {
   for (const t of TABS) $("view-" + t).hidden = t !== state.tab;
-  for (const b of $("tabs").querySelectorAll("button")) b.setAttribute("aria-selected", String(b.dataset.tab === state.tab));
+  for (const b of $("tabs").querySelectorAll("button")) {
+    const selected = b.dataset.tab === state.tab;
+    b.setAttribute("aria-selected", String(selected));
+    b.tabIndex = selected ? 0 : -1;
+  }
 }
 function showTab(t) {
   state.tab = t;
@@ -1069,17 +1357,30 @@ function showTab(t) {
 async function refreshTab(quiet) {
   if (!state.doc) return;
   if (state.tab === "chat") await refreshChat(quiet);
+  else if (state.tab === "sessions") renderSessions();
   else if (state.tab === "tasks") await refreshTasks(quiet);
+  else if (state.tab === "flows") await refreshFlows(quiet);
   else if (state.tab === "system") await refreshSystem(quiet);
   else renderAll();
 }
 
 // ---------------------------------------------------------------- chat
 const chat = {
-  list: [], sessions: [], sel: null, detail: null, events: [], cursor: 0, creating: false,
-  to: new Set(), mode: "auto", drafts: {}, details: {}, redirecting: null, limit: 100, stick: true,
-  sending: false, pendingKey: "", pendingId: "", composeSig: "", toolsSig: "", threadSig: "", updateFormChoices: null,
+  list: [], sessions: new Map(), sel: null, detail: null, window: null, creating: false, scope: "chats",
+  to: new Set(), mode: "auto", drafts: {}, views: new Map(), details: {}, redirecting: null, returnFocus: null,
+  sending: false, pendingKey: "", pendingId: "", composeSig: "", toolsSig: "", listSig: "", updateFormChoices: null,
 };
+const THREAD_PAGE = 220;
+const SEARCH_PAGE = 30;
+function resultSet() { return { rows: [], next: null, busy: false, error: "", revision: 0 }; }
+const chatSearch = { query: "", results: resultSet() };
+function threadView() {
+  if (!chat.views.has(chat.sel)) chat.views.set(chat.sel, {
+    query: "", kind: "message", date: "", controls: false, results: resultSet(),
+    collaboration: { open: false, objective: "", turns: "6", minutes: "10" },
+  });
+  return chat.views.get(chat.sel);
+}
 const SEND_HINTS = {
   auto: "The session's own choice: it starts an idle session and joins a running turn.",
   queue: "A new turn after the current one.",
@@ -1098,21 +1399,45 @@ const SYSTEM_EVENTS = {
   "delivery.redirected": (p) => "A message was sent again to " + sessionTitle(p.to_binding_id) + " (" + p.disposition + ")",
 };
 function sessionById(id) {
-  return chat.sessions.find((s) => s.id === id) || (state.doc && state.doc.sessions.find((s) => s.id === id)) || null;
+  return chat.sessions.get(id) || state.sessions.get(id) || null;
 }
 function sessionTitle(id) { const s = sessionById(id); return s ? s.title : String(id).slice(0, 8); }
-function pickable() { return chat.sessions.filter((s) => s.active && ["claude", "codex", "opencode", "mock", "model", "chatgpt"].includes(s.provider)); }
-function memberLabel(m) { return m.title + (!m.active ? " (retired)" : m.idle ? " (idle)" : ""); }
-function convMeta(id) { return state.doc && state.doc.conversations.find((c) => c.id === id); }
+function pickable() {
+  return [...chat.sessions.values()].filter(isAvailable).sort((a, b) =>
+    sessionActivity(b) - sessionActivity(a) || a.title.localeCompare(b.title));
+}
+function memberLabel(m) { return m.title + (m.expired ? " (expired)" : !m.active ? " (retired)" : m.idle ? " (idle)" : ""); }
+function convMeta(id) { return state.conversations.get(id); }
 function isGroup() { return chat.detail && chat.detail.kind === "group"; }
+function isBoundChat(c) { return (c.kind === "direct" || c.kind === "notices") && c.dm_binding_id; }
+function conversationHistory(c) {
+  if (c.archived) return "Removed";
+  if (isBoundChat(c)) {
+    const binding = state.sessions.get(c.dm_binding_id);
+    if (binding?.expired) return "Expired";
+    if (binding && !binding.active) return "Retired";
+  }
+  return "";
+}
+function conversationType(c) {
+  if (c.kind === "group") return c.mode === "user_directed" ? "Group" : c.mode === "consult" ? "Consult" : "Collaboration";
+  return c.kind === "notices" ? "Notices" : "Direct";
+}
+function conversationTime(c) {
+  const meta = convMeta(c.id) || c;
+  return meta.last_message_at || meta.created_at || 0;
+}
+function sortedConversations(rows) {
+  return [...rows].sort((a, b) => conversationTime(b) - conversationTime(a) || a.title.localeCompare(b.title));
+}
 
 async function refreshChat(quiet) {
   await act(async () => {
-    const [list, sessions] = await Promise.all([call("conversations"), call("sessions")]);
+    const [list, live, idle] = await Promise.all([call("conversations"), call("sessions"), call("sessions", { query: { idle: true } })]);
     chat.list = list;
-    chat.sessions = sessions;
+    chat.sessions = new Map([...idle, ...live].map((s) => [s.id, s]));
+    renderChat();
     if (chat.sel) await refreshConversation();
-    else renderChat();
   }, quiet);
 }
 async function fetchEvents(id, after) {
@@ -1126,59 +1451,224 @@ async function fetchEvents(id, after) {
   return out;
 }
 async function refreshConversation() {
-  const id = chat.sel;
-  const [detail, evs] = await Promise.all([call("conversation", { id }), fetchEvents(id, chat.cursor)]);
-  if (chat.sel !== id) return;
+  const id = chat.sel, window = chat.window;
+  const detail = await call("conversation", { id });
+  if (chat.window !== window) return;
   chat.detail = detail;
-  if (evs.length) { chat.events.push(...evs); chat.cursor = evs[evs.length - 1].seq; }
   renderChat();
+  if (window.loading || window.error) return;
+  if (window.after === null) {
+    await loadThreadPage({ seq: window.requested, focus: window.requested != null && document.activeElement === $("cv-head") });
+  } else if (window.follow && (detail.last_event_seq == null || window.cursor < detail.last_event_seq)) {
+    await loadThreadPage({ append: true });
+  }
 }
-async function openChat(id) {
-  if (chat.sel) chat.drafts[chat.sel] = $("cv-text").value;
-  Object.assign(chat, { sel: id, creating: false, detail: null, events: [], cursor: 0, to: new Set(), mode: "auto", details: {}, redirecting: null, limit: 100, stick: true, composeSig: "", toolsSig: "", threadSig: "" });
+async function openChat(id, { seq = null, from = null, query = "" } = {}) {
+  if (chat.sel === id && chat.detail) {
+    if (seq != null) await revealMessage(seq, query);
+    else $("cv-head").focus();
+    return;
+  }
+  rememberChat();
+  Object.assign(chat, {
+    sel: id, creating: false, detail: null, to: new Set(), mode: "auto", details: {}, redirecting: null,
+    composeSig: "", toolsSig: "", returnFocus: from,
+    window: { after: null, cursor: 0, events: [], follow: seq == null, loading: false, request: 0, requested: seq, error: "", selected: null, highlight: query },
+  });
   $("cv-text").value = chat.drafts[id] || "";
+  const view = threadView();
+  $("cv-controls").open = view.controls;
+  $("thread-search").value = view.query;
+  $("thread-type").value = view.kind;
+  $("thread-date").value = view.date;
   $("chat").dataset.pane = "conv";
   renderChat();
-  await refreshChat();
+  renderThread();
+  renderThreadMatches();
+  $("cv-head").focus();
+  const window = chat.window;
+  try { await refreshConversation(); } catch (error) {
+    if (chat.window !== window) return;
+    window.error = error.message;
+    renderThread();
+    if (error.auth) load();
+  }
+}
+function rememberChat() {
+  if (!chat.sel) return;
+  chat.drafts[chat.sel] = $("cv-text").value;
+  threadView().controls = $("cv-controls").open;
 }
 function closeChat() {
-  if (chat.sel) chat.drafts[chat.sel] = $("cv-text").value;
-  Object.assign(chat, { sel: null, creating: false, detail: null });
+  rememberChat();
+  Object.assign(chat, { sel: null, creating: false, detail: null, window: null });
   $("chat").dataset.pane = "list";
   renderChat();
+  (focusKey($("chat-items"), chat.returnFocus) || $("chat-search")).focus();
+}
+function navigateToChat(id, options) {
+  if (state.tab !== "chat") {
+    state.tab = "chat";
+    store("tab", "chat");
+    applyTab();
+    const conv = convMeta(id);
+    if (conv) chat.scope = conversationHistory(conv) ? "history" : "chats";
+    chatSearch.query = "";
+    $("chat-search").value = "";
+    $("chat-kind").value = "";
+    refreshChat();
+  }
+  return openChat(id, options);
 }
 
 function chatItem(c) {
   const m = convMeta(c.id) || {};
-  const b = button(null, () => openChat(c.id), "chat-item");
+  const b = keyed(button(null, () => openChat(c.id, { from: c.id }), "chat-item"), c.id);
   b.setAttribute("aria-current", String(chat.sel === c.id));
   b.appendChild(html("div", c.title, "ct"));
   const meta = html("div", null, "cm");
-  meta.appendChild(html("span", c.kind === "group" ? c.mode.replace("_", " ") : c.kind, "badge"));
-  if (c.paused) meta.appendChild(html("span", "paused", "badge"));
+  meta.appendChild(statusLabel(conversationType(c)));
+  const history = conversationHistory(c);
+  if (history) meta.appendChild(statusLabel(history));
+  if (c.paused) meta.appendChild(statusLabel("Paused", "warn"));
   if (m.open) {
     const t = html("span", null, "badge");
     t.appendChild(html("i", null, "dot warn"));
     t.appendChild(document.createTextNode(" " + m.open + " open"));
     meta.appendChild(t);
   }
-  meta.appendChild(html("span", m.last_message_at ? ago(m.last_message_at) : "no messages"));
+  meta.appendChild(html("span", m.last_message_at ? whenEpoch(m.last_message_at) : "No messages"));
   b.appendChild(meta);
   return b;
 }
 function renderChatList() {
-  const recent = (a, b) => ((convMeta(b.id) || b).last_message_at || 0) - ((convMeta(a.id) || a).last_message_at || 0);
+  const searching = !!chatSearch.query;
+  $("chat-filters").hidden = searching;
+  $("message-back").hidden = !searching;
+  $("message-more").hidden = !searching || !chatSearch.results.next;
+  $("message-more").disabled = chatSearch.results.busy;
+  if (searching) {
+    renderChatSearch();
+    return;
+  }
+  const terms = searchTerms($("chat-search").value), kind = $("chat-kind").value;
+  const catalog = new Map(chat.list.map((c) => [c.id, c]));
+  for (const c of state.conversations.values()) if (c.archived) catalog.set(c.id, c);
+  const groups = { chats: [], history: [] };
+  for (const c of catalog.values()) {
+    const history = conversationHistory(c);
+    if ((!kind || c.kind === kind) && matchesTerms(terms, c.title, c.id, c.kind, conversationType(c), history))
+      groups[history ? "history" : "chats"].push(c);
+  }
+  for (const b of $("chat-scope").querySelectorAll("button")) {
+    const scope = b.dataset.scope;
+    b.setAttribute("aria-pressed", String(scope === chat.scope));
+    updateText(b, (scope === "chats" ? "Chats" : "History") + " (" + groups[scope].length + ")");
+  }
   const box = $("chat-items");
-  clear(box);
-  if (!chat.list.length) box.appendChild(html("div", "No conversations yet.", "empty"));
-  for (const c of chat.list.slice().sort(recent)) box.appendChild(chatItem(c));
-  const removed = state.doc ? state.doc.conversations.filter((c) => c.archived && c.kind === "group").sort(recent) : [];
-  $("chat-archived-wrap").hidden = !removed.length;
-  $("chat-archived-sum").textContent = removed.length + " removed " + (removed.length === 1 ? "group" : "groups");
-  const abox = $("chat-archived");
-  clear(abox);
-  for (const c of removed) abox.appendChild(chatItem(c));
+  const list = sortedConversations(groups[chat.scope]);
+  updateText($("chat-count"), list.length ? list.length + (list.length === 1 ? " conversation" : " conversations") : "No matching conversations");
+  const sig = JSON.stringify([chat.sel, list.map((c) => [c, conversationHistory(c), convMeta(c.id)?.last_message_at, convMeta(c.id)?.open])]);
+  if (sig === chat.listSig) return;
+  chat.listSig = sig;
+  keepFocus(box, () => box.replaceChildren(...list.map(chatItem)), $("chat-search"));
 }
+async function findMessages(result, body, repaint, more = false) {
+  if (more && (result.busy || !result.next)) return;
+  const revision = ++result.revision;
+  const before = more ? result.next : null;
+  const firstNew = more ? result.rows.length : 0;
+  if (!more) Object.assign(result, { rows: [], next: null });
+  Object.assign(result, { busy: true, error: "" });
+  repaint();
+  try {
+    const page = await call("searchMessages", { body: { ...body, limit: SEARCH_PAGE, ...(before ? { before } : {}) } });
+    if (revision !== result.revision) return;
+    result.rows.push(...page.results);
+    result.next = page.next_before;
+  } catch (e) {
+    if (revision !== result.revision) return;
+    result.error = e.auth ? "Sign in to search messages." : e.message;
+    if (e.auth) load();
+  } finally {
+    if (revision === result.revision) {
+      result.busy = false;
+      repaint();
+    }
+  }
+  return revision === result.revision ? result.rows[firstNew] : null;
+}
+async function appendMatches(result, body, repaint, more, box) {
+  const focus = document.activeElement === more;
+  const first = await findMessages(result, body, repaint, true);
+  if (focus && first && (document.activeElement === more || document.activeElement === document.body)) {
+    focusKey(box, first.conversation_id + "-" + first.seq)?.focus();
+  }
+}
+function appendMatchText(node, content, query) {
+  const value = String(content || "");
+  const index = query ? value.toLocaleLowerCase().indexOf(query.toLocaleLowerCase()) : -1;
+  if (index < 0) { node.textContent = value; return; }
+  node.append(value.slice(0, index), html("mark", value.slice(index, index + query.length)), value.slice(index + query.length));
+}
+function messageResult(row, query, inThread) {
+  const key = row.conversation_id + "-" + row.seq;
+  const b = keyed(button(null, () => inThread ? revealMessage(row.seq, query) :
+    openChat(row.conversation_id, { seq: row.seq, from: key, query }), "chat-item"), key);
+  const title = inThread ? row.sender : row.conversation_title || convName(row.conversation_id);
+  b.appendChild(html("div", title, "ct"));
+  const snippet = html("span", null, "match-snippet");
+  appendMatchText(snippet, row.text, query);
+  b.appendChild(snippet);
+  const meta = html("span", (inThread ? "" : row.sender + " · ") + whenEpoch(row.created_at), "cm");
+  const conv = convMeta(row.conversation_id);
+  const history = conv && conversationHistory(conv);
+  if (!inThread && history) meta.appendChild(statusLabel(history));
+  b.appendChild(meta);
+  b.setAttribute("aria-current", String(chat.sel === row.conversation_id && chat.window?.selected === row.seq));
+  return b;
+}
+function matchCount(result) {
+  if (result.error) return "Search failed. " + result.error;
+  if (result.busy) return "Searching messages";
+  if (!result.rows.length) return "No matching messages";
+  return result.rows.length + (result.next ? "+" : "") + (result.rows.length === 1 && !result.next ? " match" : " matches");
+}
+function renderChatSearch() {
+  const result = chatSearch.results;
+  updateText($("chat-count"), matchCount(result));
+  const sig = JSON.stringify(["messages", chatSearch.query, chat.sel, chat.window?.selected, result.revision, result.rows.length]);
+  if (sig === chat.listSig) return;
+  chat.listSig = sig;
+  const box = $("chat-items");
+  keepFocus(box, () => box.replaceChildren(...result.rows.map((row) => messageResult(row, chatSearch.query, false))), $("chat-search"));
+}
+$("chat-search").addEventListener("input", () => {
+  chatSearch.query = "";
+  chatSearch.results.revision++;
+  renderChatList();
+});
+$("chat-search-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  const query = $("chat-search").value.trim();
+  if (!query) { $("chat-search").focus(); return; }
+  chatSearch.query = query;
+  findMessages(chatSearch.results, { q: query }, renderChatList);
+});
+$("message-more").addEventListener("click", () => appendMatches(chatSearch.results, { q: chatSearch.query }, renderChatList, $("message-more"), $("chat-items")));
+$("message-back").addEventListener("click", () => {
+  chatSearch.query = "";
+  $("chat-search").value = "";
+  renderChatList();
+  $("chat-search").focus();
+});
+$("chat-kind").addEventListener("change", renderChatList);
+$("chat-scope").addEventListener("click", (event) => {
+  const b = event.target.closest("button");
+  if (!b) return;
+  chat.scope = b.dataset.scope;
+  renderChatList();
+});
 // A poll redraws a part only when what it shows changed, so text typed into a form or a select left open survives it.
 function renderChat() {
   $("chat-empty").hidden = !!chat.sel || chat.creating;
@@ -1192,23 +1682,29 @@ function renderChat() {
     chat.updateFormChoices = null;
   }
   if (!chat.sel) return;
-  const names = pickable().map((s) => [s.id, s.title]);
-  const toolsSig = JSON.stringify([chat.detail, names]);
-  if (toolsSig !== chat.toolsSig) { chat.toolsSig = toolsSig; renderHead(); renderTools(); }
-  const threadSig = JSON.stringify([chat.events.length, chat.cursor, !!chat.detail, names]);
-  if (threadSig !== chat.threadSig) { chat.threadSig = threadSig; renderThread(); }
+  const c = chat.detail, names = pickable().map((s) => [s.id, memberLabel(s)]);
+  const members = c?.members.map((m) => [m.id, memberLabel(m), m.provider, m.adapter_behind]);
+  const toolsSig = JSON.stringify([c?.title, c?.mode, c?.paused, c?.archived, c?.collaboration, members, names, convMeta(chat.sel) && conversationHistory(convMeta(chat.sel))]);
+  if (toolsSig !== chat.toolsSig) {
+    chat.toolsSig = toolsSig;
+    renderHead();
+    keepFocus($("cv-tools"), renderTools, $("cv-controls").querySelector("summary"));
+    if (chat.redirecting) renderThread();
+  }
   renderCompose();
 }
 
 function renderHead() {
   const box = $("cv-head"), c = chat.detail, listed = chat.list.find((x) => x.id === chat.sel) || convMeta(chat.sel);
-  clear(box);
-  box.appendChild(button("Back", closeChat, "cv-back"));
-  box.appendChild(html("h2", c ? c.title : listed ? listed.title : "Conversation"));
-  if (!c) return;
-  box.appendChild(html("span", c.kind === "group" ? c.mode.replace("_", " ") : c.kind, "badge"));
-  if (c.paused) box.appendChild(html("span", "paused", "badge"));
-  if (c.archived) box.appendChild(html("span", "removed", "badge"));
+  const shown = c || listed;
+  keepFocus(box, () => {
+    box.replaceChildren(keyed(button("Back", closeChat, "cv-back"), "back"), html("h2", shown ? shown.title : "Conversation"));
+    if (!shown) return;
+    box.appendChild(statusLabel(conversationType(shown)));
+    if (shown.paused) box.appendChild(statusLabel("Paused", "warn"));
+    const history = conversationHistory(shown) || (shown.kind === "direct" && shown.members?.some((m) => m.expired) ? "Expired" : "");
+    if (history) box.appendChild(statusLabel(history));
+  });
 }
 function toolRow(label) {
   const r = html("div", null, "row");
@@ -1247,11 +1743,11 @@ function renderTools() {
     const addable = pickable().filter((s) => !inChat.has(s.id));
     if (addable.length) {
       const add = toolRow("Add");
-      const pick = document.createElement("select");
+      const pick = keyed(document.createElement("select"), "add-session-choice");
       pick.setAttribute("aria-label", "Session to add");
-      for (const s of addable) { const o = document.createElement("option"); o.value = s.id; o.textContent = s.title; pick.appendChild(o); }
+      for (const s of addable) pick.appendChild(option(s.id, memberLabel(s)));
       add.appendChild(pick);
-      add.appendChild(button("Add to group", () => mutate(() => call("addMember", { id, body: { binding_id: pick.value } }), "Added"), "small"));
+      add.appendChild(keyed(button("Add to group", () => mutate(() => call("addMember", { id, body: { binding_id: pick.value } }), "Added"), "small"), "add-session"));
       box.appendChild(add);
     }
     const mode = toolRow("Mode");
@@ -1261,31 +1757,37 @@ function renderTools() {
     const cb = toolRow("Collaborate");
     if (collab && collab.active) {
       cb.appendChild(html("span", collab.objective + " · " + collab.turns_used + " of " + collab.max_turns + " turns, until " + whenEpoch(collab.expires_at), "collab"));
-      cb.appendChild(button("Stop collaboration", () => mutate(() => call("stopCollaboration", { id }), "Collaboration stopped"), "small danger"));
+      cb.appendChild(keyed(button("Stop collaboration", () => mutate(() => call("stopCollaboration", { id }), "Collaboration stopped"), "small danger"), "stop-collab"));
     } else {
+      const draft = threadView().collaboration;
       const d = document.createElement("details");
-      d.appendChild(html("summary", "Start a collaboration"));
+      d.open = draft.open;
+      d.addEventListener("toggle", () => { if (d.isConnected) draft.open = d.open; });
+      d.appendChild(keyed(html("summary", "Start a collaboration"), "collab-disclosure"));
       const form = html("form", null, "collab-form");
-      const objective = document.createElement("textarea");
+      const objective = keyed(document.createElement("textarea"), "collab-objective");
       objective.rows = 2;
+      objective.value = draft.objective;
       objective.placeholder = "Objective";
       objective.setAttribute("aria-label", "Objective");
-      const turns = document.createElement("input");
-      turns.type = "number"; turns.min = "1"; turns.max = "12"; turns.value = "6";
-      const minutes = document.createElement("input");
-      minutes.type = "number"; minutes.min = "1"; minutes.max = "60"; minutes.value = "10";
+      const turns = keyed(document.createElement("input"), "collab-turns");
+      turns.type = "number"; turns.min = "1"; turns.max = "12"; turns.value = draft.turns;
+      const minutes = keyed(document.createElement("input"), "collab-minutes");
+      minutes.type = "number"; minutes.min = "1"; minutes.max = "60"; minutes.value = draft.minutes;
+      form.addEventListener("input", () => Object.assign(draft, { objective: objective.value, turns: turns.value, minutes: minutes.value }));
       const nums = html("div", null, "row");
       const l1 = html("label", "Turns "); l1.appendChild(turns);
       const l2 = html("label", "Minutes "); l2.appendChild(minutes);
       nums.appendChild(l1); nums.appendChild(l2);
-      const start = html("button", "Start", "primary");
+      const start = keyed(html("button", "Start", "primary"), "collab-start");
       start.type = "submit";
       nums.appendChild(start);
       form.appendChild(objective);
       form.appendChild(nums);
       form.addEventListener("submit", (ev) => {
         ev.preventDefault();
-        mutate(() => call("collaborate", { id, body: { objective: objective.value, max_turns: +turns.value, minutes: +minutes.value } }), "Collaboration started");
+        mutate(() => call("collaborate", { id, body: { objective: objective.value, max_turns: +turns.value, minutes: +minutes.value } }), "Collaboration started")
+          .then((ok) => { if (ok) Object.assign(draft, { open: false, objective: "", turns: "6", minutes: "10" }); });
       });
       d.appendChild(form);
       cb.appendChild(d);
@@ -1294,11 +1796,11 @@ function renderTools() {
   }
   const ctl = toolRow("Control");
   if (c.archived) {
-    ctl.appendChild(button("Restore group", () => mutate(() => call("restore", { id }), "Group restored"), "small"));
+    ctl.appendChild(keyed(button("Restore group", () => mutate(() => call("restore", { id }), "Group restored"), "small"), "restore"));
   } else {
-    ctl.appendChild(button(c.paused ? "Resume" : "Pause", () => mutate(() => call("control", { id, body: { action: c.paused ? "resume" : "pause" } })), "small"));
-    ctl.appendChild(button("Cancel queued", () => { if (confirm("Cancel every message still waiting to be handed to a session?")) mutate(() => call("control", { id, body: { action: "stop" } }), "Queued messages cancelled"); }, "small danger"));
-    if (isGroup()) ctl.appendChild(button("Remove group", () => { if (confirm("Remove this group from the lists? History is kept and it can be restored.")) mutate(() => call("archive", { id }), "Group removed").then((ok) => { if (ok) closeChat(); }); }, "small danger"));
+    ctl.appendChild(keyed(button(c.paused ? "Resume" : "Pause", () => mutate(() => call("control", { id, body: { action: c.paused ? "resume" : "pause" } })), "small"), "pause-resume"));
+    ctl.appendChild(keyed(button("Cancel queued", () => { if (confirm("Cancel every message still waiting to be handed to a session?")) mutate(() => call("control", { id, body: { action: "stop" } }), "Queued messages cancelled"); }, "small danger"), "cancel-queued"));
+    if (isGroup()) ctl.appendChild(keyed(button("Remove group", () => { if (confirm("Remove this group from the lists? History is kept and it can be restored.")) mutate(() => call("archive", { id }), "Group removed").then((ok) => { if (ok) closeChat(); }); }, "small danger"), "remove-group"));
   }
   box.appendChild(ctl);
 }
@@ -1306,7 +1808,7 @@ function renderTools() {
 // the conversation's events as messages with each recipient's latest delivery state, and the owner's other changes as lines
 function timeline() {
   const dels = new Map(), items = [];
-  for (const e of chat.events) {
+  for (const e of chat.window.events) {
     if (e.type === "delivery.changed") {
       const m = dels.get(e.message_id) || new Map();
       dels.set(e.message_id, m);
@@ -1329,39 +1831,46 @@ function deliveryChip(msg, d, mine) {
   chip.appendChild(document.createTextNode(sessionTitle(d.binding_id) + ": " + d.state));
   if (d.reason) chip.title = d.reason;
   if (mine) {
-    const r = button("Send again", () => { chat.redirecting = chat.redirecting === d.id ? null : d.id; renderThread(); }, "small");
+    const r = keyed(button("Send again", () => { chat.redirecting = chat.redirecting === d.id ? null : d.id; renderThread(); }, "small"), d.id + "-redirect");
+    r.setAttribute("aria-expanded", String(chat.redirecting === d.id));
     chip.appendChild(r);
   }
   return chip;
 }
 function redirectRow(msg, d) {
   const row = html("div", null, "redirect");
-  const pick = document.createElement("select");
+  const pick = keyed(document.createElement("select"), d.id + "-recipient");
   pick.setAttribute("aria-label", "Session to send to");
   const sent = new Set((msg.payload.recipients || []).concat([d.binding_id]));
-  const memberIds = new Set(chat.detail.members.filter((m) => m.kind === "binding").map((m) => m.id));
+  const memberIds = new Set(chat.detail.members.filter((m) => m.kind === "binding" && isAvailable(m)).map((m) => m.id));
   for (const s of pickable()) {
     if (sent.has(s.id) || (isGroup() && !memberIds.has(s.id))) continue;
-    const o = document.createElement("option");
-    o.value = s.id;
-    o.textContent = s.title;
-    pick.appendChild(o);
+    pick.appendChild(option(s.id, memberLabel(s)));
   }
   if (!pick.options.length) { row.appendChild(html("span", "No other session can take it.", "collab")); return row; }
   row.appendChild(html("span", "Send again to", "collab"));
   row.appendChild(pick);
-  row.appendChild(button("Send", async () => {
+  row.appendChild(keyed(button("Send", async () => {
+    if (!pickable().some((s) => s.id === pick.value)) return;
     const r = await act(() => call("redirect", { id: d.id, body: { to: pick.value, expected_state: d.state } }));
-    if (r) { chat.redirecting = null; notify("Sent again to " + sessionTitle(pick.value) + " (" + r.disposition + ")", true); await refreshChat(); load(); }
-  }, "small primary"));
+    if (r) {
+      chat.redirecting = null;
+      delete chat.details[msg.message_id];
+      notify("Sent again to " + sessionTitle(pick.value) + " (" + r.disposition + ")", true);
+      await refreshChat();
+      if (chat.window) renderThread();
+      load();
+    }
+  }, "small primary"), d.id + "-send"));
   return row;
 }
 function detailTable(info) {
   const box = html("div", null, "detail");
   box.appendChild(html("div", "Sent " + whenIso(info.message.sent_at) + (info.seq ? ", event " + info.seq : "")));
-  const table = html("table");
+  const wrap = html("div", null, "tw"), table = html("table");
   fillTable(table, ["To", "State", "Read", "Reason"], info.deliveries.map((v) => [v.to, v.state, v.read ? whenIso(v.read_at) : "not read", v.reason]), "No deliveries.");
-  box.appendChild(table);
+  wrap.appendChild(table);
+  box.appendChild(wrap);
   return box;
 }
 function bubble(e, dels) {
@@ -1374,65 +1883,260 @@ function bubble(e, dels) {
   who.appendChild(html("span", s.name));
   who.appendChild(html("small", dtf.full.format(new Date(e.created_at * 1000))));
   b.appendChild(who);
-  b.appendChild(html("div", p.text || "", "txt"));
+  const body = html("div", null, "txt");
+  appendMatchText(body, p.text, chat.window.selected === e.seq ? chat.window.highlight : "");
+  b.appendChild(body);
   const to = (p.to || []).map((t) => (t.kind === "user" ? state.doc.owner_name : t.title));
   if (to.length) b.appendChild(html("div", "to " + to.join(", "), "to"));
-  const ds = dels.get(e.message_id);
-  if (ds && ds.size) {
-    const row = html("div", null, "dels");
-    for (const d of ds.values()) row.appendChild(deliveryChip(e, d, s.mine));
-    row.appendChild(button(chat.details[e.message_id] ? "Hide details" : "Details", () => toggleDetails(e.message_id), "small"));
-    b.appendChild(row);
-    for (const d of ds.values()) if (s.mine && chat.redirecting === d.id) b.appendChild(redirectRow(e, d));
-    if (chat.details[e.message_id]) b.appendChild(detailTable(chat.details[e.message_id]));
-  }
+  const info = chat.details[e.message_id];
+  const ds = info ? info.deliveries.map((d) => ({ ...d, id: d.delivery_id })) : Array.from(dels.get(e.message_id)?.values() || []);
+  const row = html("div", null, "dels");
+  for (const d of ds) row.appendChild(deliveryChip(e, d, s.mine));
+  const more = keyed(button(info ? "Hide details" : "Details", () => toggleDetails(e.message_id), "small"), e.message_id + "-details");
+  more.setAttribute("aria-expanded", String(!!info));
+  row.appendChild(more);
+  b.appendChild(row);
+  for (const d of ds) if (s.mine && chat.redirecting === d.id && chat.detail) b.appendChild(redirectRow(e, d));
+  if (info) b.appendChild(detailTable(info));
   return b;
 }
 async function toggleDetails(messageId) {
   if (chat.details[messageId]) { delete chat.details[messageId]; renderThread(); return; }
+  const window = chat.window;
   const info = await act(() => call("message", { id: messageId }));
-  if (info) { chat.details[messageId] = info; renderThread(); }
+  if (info && chat.window === window) { chat.details[messageId] = info; renderThread(); }
 }
-function renderThread() {
-  const box = $("cv-msgs");
-  const near = box.scrollHeight - box.scrollTop - box.clientHeight < 80;
-  clear(box);
+function windowHasNewer() {
+  const w = chat.window;
+  return w.after !== null && (chat.detail?.last_event_seq != null ? w.cursor < chat.detail.last_event_seq : !w.follow && w.events.length >= THREAD_PAGE);
+}
+function updateThreadRange(items) {
+  const w = chat.window, first = items[0], last = items.at(-1);
+  $("thread-older").setAttribute("aria-disabled", String(w.loading || !w.after));
+  $("thread-newer").setAttribute("aria-disabled", String(w.loading || !windowHasNewer()));
+  $("thread-latest").setAttribute("aria-disabled", String(w.loading || (!w.events.length && !w.error)));
+  const start = first && dtf.day.format(new Date(first.created_at * 1000));
+  const end = last && dtf.day.format(new Date(last.created_at * 1000));
+  const label = start === end ? start : start + " to " + end;
+  updateText($("thread-range"), w.error ? "Could not load history. " + w.error : w.loading ? "Loading history" : first ? label : "");
+}
+function renderThread({ target = null, focus = false, bottom = false } = {}) {
+  const box = $("cv-msgs"), w = chat.window;
+  if (!w) return;
+  const top = box.getBoundingClientRect().top;
+  const previous = Array.from(box.querySelectorAll("[data-seq]")).find((node) => node.getBoundingClientRect().bottom > top);
+  const offset = previous ? previous.getBoundingClientRect().top - top : 0;
   const { items, dels } = timeline();
-  if (!items.length) box.appendChild(html("div", chat.detail ? "No messages yet." : "Loading.", "empty"));
-  if (items.length > chat.limit) {
-    box.appendChild(button("Show earlier messages", () => { chat.limit += 100; renderThread(); }, "small"));
+  const fragment = document.createDocumentFragment(), bySequence = new Map();
+  let day = null;
+  for (const e of items) {
+    const nextDay = localDay(e.created_at);
+    if (nextDay !== day) {
+      day = nextDay;
+      fragment.appendChild(html("div", dtf.day.format(new Date(day)), "thread-date"));
+    }
+    const row = e.type === "message.accepted" ? bubble(e, dels) :
+      html("div", SYSTEM_EVENTS[e.type](e.payload) + " · " + whenEpoch(e.created_at), "sysline");
+    row.dataset.seq = String(e.seq);
+    row.dataset.current = String(w.selected === e.seq);
+    row.tabIndex = -1;
+    keyed(row, "event-" + e.seq);
+    bySequence.set(e.seq, row);
+    fragment.appendChild(row);
   }
-  for (const e of items.slice(-chat.limit)) {
-    if (e.type === "message.accepted") box.appendChild(bubble(e, dels));
-    else box.appendChild(html("div", SYSTEM_EVENTS[e.type](e.payload) + " · " + dtf.full.format(new Date(e.created_at * 1000)), "sysline"));
+  if (!items.length) fragment.appendChild(html("div", w.error ? "History could not be loaded." :
+    w.after === null ? "Loading conversation" : w.events.length ? "No messages or activity in this part of the timeline." : "No messages yet.", "empty"));
+  keepFocus(box, () => box.replaceChildren(fragment), box);
+  const next = bySequence.get(target) || (!bottom && previous && bySequence.get(+previous.dataset.seq));
+  if (next) {
+    box.scrollTop += next.getBoundingClientRect().top - top - (target == null ? offset : Math.max(8, box.clientHeight / 5));
+    if (focus) next.focus({ preventScroll: true });
+  } else if (bottom) {
+    box.scrollTop = box.scrollHeight;
+  } else if (!previous) {
+    box.scrollTop = 0;
   }
-  if (chat.stick || near) { box.scrollTop = box.scrollHeight; chat.stick = false; }
+  updateThreadRange(items);
+  if (threadView().kind === "activity") renderThreadMatches();
 }
+async function loadThreadPage({ seq = null, after, target = null, append = false, bottom = false, focus = false } = {}) {
+  const id = chat.sel, w = chat.window, detail = chat.detail;
+  if (!id || !w || !detail) return;
+  const request = ++w.request;
+  const last = detail.last_event_seq;
+  const legacyLatest = last == null && after == null && seq == null && !append;
+  const from = append ? w.cursor : after ?? Math.max(0, seq == null ? (last || 0) - THREAD_PAGE : seq - 70);
+  w.loading = true;
+  w.error = "";
+  updateThreadRange(timeline().items);
+  try {
+    const events = legacyLatest ? await fetchEvents(id, 0) : await call("events", { id, query: { after: from, limit: THREAD_PAGE } });
+    if (chat.window !== w || request !== w.request) return;
+    const near = $("cv-msgs").scrollHeight - $("cv-msgs").scrollTop - $("cv-msgs").clientHeight < 80;
+    const cursor = events.at(-1)?.seq ?? from;
+    if (append) {
+      w.events.push(...events);
+      if (near && w.events.length > THREAD_PAGE * 2) {
+        w.events = w.events.slice(-THREAD_PAGE);
+        w.after = w.events[0].seq - 1;
+      }
+    } else {
+      w.events = legacyLatest ? events.slice(-THREAD_PAGE) : events;
+      w.after = legacyLatest && events.length > THREAD_PAGE ? w.events[0].seq - 1 : from;
+      w.selected = seq;
+      w.follow = seq == null && (after == null || (last != null ? cursor >= last : events.length < THREAD_PAGE));
+    }
+    w.cursor = cursor;
+    w.loading = false;
+    renderThread({ target: seq ?? target, focus, bottom: bottom || (append ? near : seq == null && after == null) });
+    renderChatList();
+  } catch (e) {
+    if (chat.window !== w || request !== w.request) return;
+    w.error = e.message;
+    w.loading = false;
+    renderThread();
+    if (e.auth) load();
+  }
+}
+async function revealMessage(seq, query = "") {
+  if (!chat.window) return;
+  chat.window.highlight = query;
+  if (chat.window.events.some((e) => e.seq === seq)) {
+    chat.window.selected = seq;
+    chat.window.follow = false;
+    renderThread({ target: seq, focus: true });
+    renderChatList();
+  } else {
+    await loadThreadPage({ seq, focus: true });
+  }
+}
+function renderThreadMatches() {
+  if (!chat.window) return;
+  const view = threadView(), wrap = $("thread-matches"), box = $("thread-match-items");
+  wrap.hidden = !view.query;
+  if (wrap.hidden) return;
+  const activity = view.kind === "activity";
+  const result = activity ? {
+    rows: timeline().items.filter((e) => SYSTEM_EVENTS[e.type]).map((e) => ({
+      seq: e.seq, conversation_id: chat.sel, sender: "Conversation activity", text: SYSTEM_EVENTS[e.type](e.payload), created_at: e.created_at,
+    })).filter((row) => matchesTerms(searchTerms(view.query), row.text)).reverse(),
+    next: null, busy: false, error: "",
+  } : view.results;
+  const more = $("thread-more");
+  more.hidden = !result.next;
+  more.disabled = result.busy;
+  updateText($("thread-match-count"), activity && !result.rows.length ? "No matching activity in this view" : matchCount(result));
+  keepFocus(box, () => box.replaceChildren(...result.rows.map((row) => messageResult(row, view.query, true))), $("thread-search"));
+}
+function searchThread() {
+  if (!chat.sel) return;
+  const view = threadView(), id = chat.sel;
+  view.query = $("thread-search").value.trim();
+  view.kind = $("thread-type").value;
+  clearTimeout(view.timer);
+  if (!view.query || view.kind === "activity") {
+    view.results.revision++;
+    renderThreadMatches();
+    return;
+  }
+  const result = view.results;
+  result.revision++;
+  Object.assign(result, { rows: [], next: null, busy: true, error: "" });
+  renderThreadMatches();
+  view.timer = setTimeout(() => {
+    findMessages(result, { q: view.query, conversation_id: id }, () => { if (chat.sel === id) renderThreadMatches(); });
+  }, 250);
+}
+$("thread-search").addEventListener("input", searchThread);
+$("thread-type").addEventListener("change", searchThread);
+$("thread-more").addEventListener("click", () => {
+  const id = chat.sel, view = threadView();
+  appendMatches(view.results, { q: view.query, conversation_id: id }, () => { if (chat.sel === id) renderThreadMatches(); }, $("thread-more"), $("thread-match-items"));
+});
+$("thread-date").addEventListener("change", async () => {
+  const id = chat.sel, view = threadView(), value = $("thread-date").value;
+  view.date = value;
+  if (!value || !id) return;
+  const [year, month, day] = value.split("-").map(Number);
+  const since = new Date(year, month - 1, day);
+  const until = new Date(year, month - 1, day + 1);
+  const found = await act(() => call("searchMessages", {
+    body: { q: "", conversation_id: id, since: since.getTime() / 1000, until: until.getTime() / 1000, limit: 1 },
+  }));
+  if (!found || chat.sel !== id || view.date !== value) return;
+  if (found.results.length) await revealMessage(found.results[0].seq);
+  else notify("No messages on " + dtf.day.format(since) + ".", false);
+});
+$("thread-older").addEventListener("click", () => {
+  const w = chat.window;
+  if (!w?.after || w.loading) return;
+  const target = timeline().items[0]?.seq;
+  loadThreadPage({ after: Math.max(0, w.after - THREAD_PAGE + 35), target, bottom: true });
+});
+$("thread-newer").addEventListener("click", () => {
+  const w = chat.window;
+  if (!w || w.loading || !windowHasNewer()) return;
+  const target = timeline().items.at(-1)?.seq;
+  loadThreadPage({ after: Math.max(w.after + 1, w.cursor - 35), target });
+});
+$("thread-latest").addEventListener("click", async () => {
+  const w = chat.window;
+  if (!w || w.loading || (!w.events.length && !w.error)) return;
+  if (!chat.detail) { await openChat(chat.sel); return; }
+  threadView().date = $("thread-date").value = "";
+  if (w.follow && !w.error && !windowHasNewer()) {
+    w.selected = null;
+    renderThread({ bottom: true });
+    renderChatList();
+  } else {
+    await loadThreadPage();
+  }
+});
 
+function recipientsFor(c) {
+  return c ? c.members.filter((m) => m.kind === "binding" && isAvailable(m)) : [];
+}
+function readOnlyReason(c, recipients) {
+  if (!c) return "Conversation loading";
+  if (c.archived) return "Restore this group to send a message.";
+  if (c.members.some((m) => m.expired) && isBoundChat(c)) return "This session expired. Its conversation history is still available.";
+  if (c.kind === "direct" && !recipients.length) return "The recipient is no longer registered.";
+  if (c.kind === "group" && !recipients.length) return "Add a current member to send a message.";
+  return "";
+}
 function renderCompose() {
-  const c = chat.detail, box = $("cv-to"), closed = !c || c.archived;
-  const sessionMembers = c ? c.members.filter((m) => m.kind === "binding") : [];
-  const group = isGroup();
-  const targets = group ? sessionMembers.filter((m) => chat.to.has(m.id)) : sessionMembers;
-  const modes = ["auto"].concat(["queue", "steer", "restart"].filter((m) => targets.length && targets.every((t) => t.send_modes.includes(m))));
+  const c = chat.detail, box = $("cv-to"), group = isGroup();
+  const recipients = recipientsFor(c);
+  const ids = new Set(recipients.map((m) => m.id));
+  for (const id of chat.to) if (!ids.has(id)) chat.to.delete(id);
+  const closed = readOnlyReason(c, recipients);
+  const targets = group ? recipients.filter((m) => chat.to.has(m.id)) : recipients;
+  const modes = ["auto"].concat(["queue", "steer", "restart"].filter((m) => targets.length && targets.every((t) => t.send_modes?.includes(m))));
   if (!modes.includes(chat.mode)) chat.mode = "auto";
-  const sig = JSON.stringify([c && c.id, closed, group, sessionMembers.map((m) => [m.id, memberLabel(m)]), [...chat.to], modes, chat.mode]);
-  $("cv-text").disabled = $("cv-send").disabled = closed || chat.sending;
-  $("cv-hint").textContent = c && c.archived ? "A removed group takes no message. Restore it first." : SEND_HINTS[chat.mode];
+  const sig = JSON.stringify([c && c.id, closed, group, recipients.map((m) => [m.id, memberLabel(m)]), [...chat.to], modes, chat.mode]);
+  $("cv-text").disabled = $("cv-send").disabled = $("cv-send-mode").disabled = Boolean(closed || chat.sending);
+  updateText($("cv-hint"), closed || SEND_HINTS[chat.mode]);
   if (sig === chat.composeSig) return;
   chat.composeSig = sig;
-  clear(box);
-  if (group) {
-    box.appendChild(html("span", "To", "collab"));
-    const recipients = sessionMembers.filter((m) => m.active);
-    for (const m of recipients) box.appendChild(checkbox(memberLabel(m), chat.to.has(m.id), (on) => { if (on) chat.to.add(m.id); else chat.to.delete(m.id); renderCompose(); }));
-    if (recipients.length > 1) box.appendChild(button("All", () => { for (const m of recipients) chat.to.add(m.id); renderCompose(); }, "small"));
-  } else if (sessionMembers.length) {
-    box.appendChild(html("span", "To " + sessionMembers.map(memberLabel).join(", "), "collab"));
-  }
+  keepFocus(box, () => {
+    clear(box);
+    if (closed || !recipients.length) return;
+    if (group) {
+      box.appendChild(html("span", "To", "collab"));
+      for (const m of recipients) box.appendChild(checkbox(memberLabel(m), chat.to.has(m.id), (on) => {
+        if (on) chat.to.add(m.id); else chat.to.delete(m.id);
+        renderCompose();
+      }, m.id));
+      if (recipients.length > 1) box.appendChild(keyed(button("All", () => {
+        for (const m of recipients) chat.to.add(m.id);
+        renderCompose();
+      }, "small"), "all-recipients"));
+    } else {
+      box.appendChild(html("span", "To " + recipients.map(memberLabel).join(", "), "collab"));
+    }
+  }, $("cv-text"));
   const select = $("cv-send-mode");
-  clear(select);
-  for (const m of modes) { const o = document.createElement("option"); o.value = m; o.textContent = m; select.appendChild(o); }
+  fillOptions(select, modes.map((mode) => [mode, mode]));
   select.value = chat.mode;
 }
 $("cv-send-mode").addEventListener("change", () => { chat.mode = $("cv-send-mode").value; renderCompose(); });
@@ -1443,7 +2147,9 @@ $("cv-compose").addEventListener("submit", async (ev) => {
   ev.preventDefault();
   const c = chat.detail, text = $("cv-text").value;
   if (!c || chat.sending || !text.trim()) return;
-  const recipients = isGroup() ? [...chat.to] : undefined;
+  const available = recipientsFor(c);
+  if (readOnlyReason(c, available)) return;
+  const recipients = isGroup() ? available.filter((m) => chat.to.has(m.id)).map((m) => m.id).sort() : undefined;
   if (recipients && !recipients.length) { notify("Pick who this message goes to.", false); return; }
   // the same text to the same people keeps its id, so a send retried after a lost reply is not posted twice
   const key = JSON.stringify([c.id, text, recipients, chat.mode]);
@@ -1458,7 +2164,7 @@ $("cv-compose").addEventListener("submit", async (ev) => {
   if (ok) {
     chat.pendingKey = "";
     chat.drafts[c.id] = "";
-    if (chat.sel === c.id) { $("cv-text").value = ""; chat.stick = true; }
+    if (chat.sel === c.id) { $("cv-text").value = ""; await loadThreadPage(); }
     await refreshChat();
     load();
   } else {
@@ -1475,6 +2181,7 @@ function renderNewForm() {
   pick.setAttribute("aria-label", "Session");
   direct.appendChild(pick);
   const go = button("Open", async () => {
+    if (!pickable().some((s) => s.id === pick.value && !s.proxy_only)) return;
     const c = await act(() => call("openDirect", { body: { binding_id: pick.value } }));
     if (c) { await refreshChat(); openChat(c.id); }
   }, "primary");
@@ -1497,7 +2204,7 @@ function renderNewForm() {
     if (!title.value.trim()) { notify("A group needs a title.", false); return; }
     const created = await act(() => call("createGroup", { body: { title: title.value.trim(), mode: mode.value } }));
     if (!created) return;
-    for (const id of chosen) await act(() => call("addMember", { id: created.id, body: { binding_id: id } }));
+    for (const s of pickable()) if (chosen.has(s.id)) await act(() => call("addMember", { id: created.id, body: { binding_id: s.id } }));
     await refreshChat();
     load();
     openChat(created.id);
@@ -1507,65 +2214,247 @@ function renderNewForm() {
   let signature = "";
   return () => {
     const sessions = pickable();
-    const next = JSON.stringify(sessions.map((s) => [s.id, s.title, s.provider]));
+    const directSessions = sessions.filter((s) => !s.proxy_only);
+    const next = JSON.stringify(sessions.map((s) => [s.id, memberLabel(s), s.provider, s.proxy_only]));
     if (next === signature) return;
     signature = next;
     const selected = pick.value, ids = new Set(sessions.map((s) => s.id));
     for (const id of chosen) if (!ids.has(id)) chosen.delete(id);
-    clear(pick);
-    clear(picks);
-    for (const s of sessions) {
-      const label = s.title + " (" + s.provider + ")";
-      const o = document.createElement("option");
-      o.value = s.id;
-      o.textContent = label;
-      pick.appendChild(o);
-      picks.appendChild(checkbox(label, chosen.has(s.id), (on) => { if (on) chosen.add(s.id); else chosen.delete(s.id); }));
-    }
-    if (ids.has(selected)) pick.value = selected;
-    go.disabled = !sessions.length;
+    fillOptions(pick, directSessions.map((s) => [s.id, memberLabel(s) + " (" + providerName(s.provider) + ")"]));
+    keepFocus(picks, () => {
+      clear(picks);
+      for (const s of sessions) {
+        const label = memberLabel(s) + " (" + providerName(s.provider) + ")";
+        picks.appendChild(checkbox(label, chosen.has(s.id), (on) => { if (on) chosen.add(s.id); else chosen.delete(s.id); }, s.id));
+      }
+    }, title);
+    if (directSessions.some((s) => s.id === selected)) pick.value = selected;
+    go.disabled = !directSessions.length;
   };
 }
 $("chat-newform").addEventListener("submit", (ev) => ev.preventDefault());
 $("chat-new").addEventListener("click", () => {
-  if (chat.sel) chat.drafts[chat.sel] = $("cv-text").value;
-  Object.assign(chat, { sel: null, detail: null, creating: true });
+  rememberChat();
+  Object.assign(chat, { sel: null, detail: null, window: null, creating: true, returnFocus: null });
   $("chat").dataset.pane = "conv";
   renderChat();
+  $("chat-newform").querySelector("select").focus();
   refreshChat();
 });
 
-// ---------------------------------------------------------------- tasks
-const tasks = { open: 1, list: [], shown: new Map() };
-async function refreshTasks(quiet) {
+// ---------------------------------------------------------------- flows (docs/flows.md)
+const FLOW_STATE = {
+  pending: ["Pending", "unk"], running: ["Running", "in-progress"], checking: ["Checking", "in-progress"],
+  waiting: ["Waiting for you", "working"], passed: ["Passed", "ok"], failed: ["Failed", "bad"],
+  cancelled: ["Cancelled", "unk"], done: ["Done", "ok"], proposed: ["Awaiting approval", "working"],
+  approved: ["Approved", "ok"], rejected: ["Rejected", "bad"], retired: ["Retired", "unk"], revoked: ["Revoked", "bad"],
+};
+function flowState(s) { return FLOW_STATE[s] || [s, "unk"]; }
+const flowsView = { open: 1, runs: [], defs: [], runners: [], devices: [], shown: new Map(), sources: new Map(), request: 0, signature: "" };
+async function refreshFlows(quiet) {
+  const request = ++flowsView.request;
   await act(async () => {
-    tasks.list = await call("tasks", { query: { open: tasks.open } });
-    for (const id of [...tasks.shown.keys()]) tasks.shown.set(id, await call("task", { id }));
+    const [runs, defs, runners, devices] = await Promise.all([
+      call("flowRuns", { query: { open: flowsView.open } }), call("flowDefinitions"), call("flowRunners"), call("flowGateDevices"),
+    ]);
+    if (request !== flowsView.request) return;
+    const details = await Promise.all(runs.filter((r) => flowsView.shown.has(r.id)).map((r) => call("flowRun", { id: r.id })));
+    if (request !== flowsView.request) return;
+    Object.assign(flowsView, { runs, defs, runners, devices });
+    for (const d of details) flowsView.shown.set(d.id, d);
+    renderFlows();
+  }, quiet);
+}
+async function flowAction(work, done) {
+  if (await act(async () => { await work(); return true; })) { if (done) notify(done, true); refreshFlows(); }
+}
+function flowRunNode(r) {
+  const box = html("div", null, "task");
+  const head = html("div", null, "row");
+  head.appendChild(html("div", "Flow " + r.flow + (Object.keys(r.inputs).length ? " (" + Object.entries(r.inputs).map(([k, v]) => k + "=" + v).join(", ") + ")" : ""), "grow tt"));
+  const [label, color] = flowState(r.status);
+  head.appendChild(statusLabel(label, color));
+  box.appendChild(head);
+  const steps = html("div", null, "tm");
+  for (const s of r.steps) {
+    const [sl, sc] = flowState(s.state);
+    steps.appendChild(statusLabel(s.id + ": " + sl + (s.attempt > 1 ? " (attempt " + s.attempt + ")" : ""), sc));
+    if (s.kind === "gate" && s.state === "waiting") {
+      steps.appendChild(keyed(button("Approve " + s.id, () => flowAction(() => call("flowGate", { id: r.id, step: s.id, body: { decision: "approve" } }), "Gate approved"), "small primary"), r.id + "-gate-yes"));
+      steps.appendChild(keyed(button("Reject", () => {
+        const note = prompt("Why reject " + s.id + "? (optional)");
+        if (note === null) return;
+        flowAction(() => call("flowGate", { id: r.id, step: s.id, body: { decision: "reject", note: note || null } }), "Gate rejected");
+      }, "small danger"), r.id + "-gate-no"));
+    }
+  }
+  box.appendChild(steps);
+  const meta = html("div", null, "tm");
+  meta.appendChild(html("span", "Started by " + (r.started_by.title || r.started_by.id) + " · " + whenIso(r.created_at)));
+  if (r.reason) meta.appendChild(html("span", r.reason));
+  const shown = flowsView.shown.has(r.id);
+  const more = keyed(button(shown ? "Hide details" : "Details", async () => {
+    if (shown) flowsView.shown.delete(r.id);
+    else { const d = await act(() => call("flowRun", { id: r.id })); if (!d) return; flowsView.shown.set(r.id, d); }
+    renderFlows();
+  }, "small"), r.id + "-details");
+  more.setAttribute("aria-expanded", String(shown));
+  meta.appendChild(more);
+  meta.appendChild(keyed(button("View conversation", () => navigateToChat(r.conversation_id), "small"), r.id + "-chat"));
+  if (r.status === "running") {
+    meta.appendChild(keyed(button("Cancel", () => {
+      if (confirm("Cancel this flow run? Its open task is cancelled too.")) flowAction(() => call("flowCancel", { id: r.id, body: {} }), "Flow run cancelled");
+    }, "small danger"), r.id + "-cancel"));
+  }
+  box.appendChild(meta);
+  const d = flowsView.shown.get(r.id);
+  if (d) {
+    const detail = html("div", null, "detail");
+    for (const c of d.checks) {
+      detail.appendChild(html("div", "Check " + c.step_id + ", attempt " + c.attempt + " on " + c.host + ": " + c.state + (c.exit_code === null ? "" : " (exit " + c.exit_code + ")")));
+      if (c.output) detail.appendChild(html("pre", c.output));
+    }
+    const wrap = html("div", null, "tw"), table = html("table");
+    fillTable(table, ["When", "Event", "By", "Detail"], d.events.filter((e) => e.type.startsWith("flow.")).map((e) => [whenIso(e.created_at), e.type, e.actor.id.slice(0, 16), JSON.stringify(e.payload)]), "No events.");
+    wrap.appendChild(table);
+    detail.appendChild(wrap);
+    box.appendChild(detail);
+  }
+  return box;
+}
+function flowDefNode(f) {
+  const box = html("div", null, "task");
+  const head = html("div", null, "row");
+  head.appendChild(html("div", f.name + (f.description ? ": " + f.description : ""), "grow tt"));
+  const [label, color] = flowState(f.state);
+  head.appendChild(statusLabel(label, color));
+  box.appendChild(head);
+  const meta = html("div", null, "tm");
+  meta.appendChild(html("span", f.digest));
+  meta.appendChild(html("span", "Proposed by " + (f.proposed_by.title || f.proposed_by.id) + " · " + whenIso(f.created_at)));
+  if (f.schedule) meta.appendChild(html("span", "Schedule " + f.schedule + " UTC" + (f.next_run_at ? ", next " + whenIso(f.next_run_at) : "")));
+  const shown = flowsView.sources.has(f.id);
+  meta.appendChild(keyed(button(shown ? "Hide definition" : "Definition", async () => {
+    if (shown) flowsView.sources.delete(f.id);
+    else { const d = await act(() => call("flowDefinition", { id: f.id })); if (!d) return; flowsView.sources.set(f.id, d); }
+    renderFlows();
+  }, "small"), f.id + "-source"));
+  if (f.state === "proposed") {
+    meta.appendChild(keyed(button("Approve", () => {
+      if (confirm("Approve " + f.name + " at " + f.digest + "? Its checks will run on their hosts.")) flowAction(() => call("flowApprove", { id: f.id, body: { digest: f.digest } }), "Flow approved");
+    }, "small primary"), f.id + "-approve"));
+    meta.appendChild(keyed(button("Reject", () => flowAction(() => call("flowReject", { id: f.id, body: {} }), "Flow rejected"), "small danger"), f.id + "-reject"));
+  }
+  if (f.state === "approved" || f.state === "retired") {
+    meta.appendChild(keyed(button("Revoke", () => {
+      if (confirm("Revoke " + f.name + "? Its open runs are cancelled.")) flowAction(() => call("flowRevoke", { id: f.id, body: {} }), "Approval revoked");
+    }, "small danger"), f.id + "-revoke"));
+  }
+  box.appendChild(meta);
+  const d = flowsView.sources.get(f.id);
+  if (d) box.appendChild(html("pre", d.source));
+  return box;
+}
+function renderFlows() {
+  for (const b of $("flow-runs-scope").querySelectorAll("button")) b.setAttribute("aria-pressed", String(+b.dataset.open === flowsView.open));
+  const approved = flowsView.defs.filter((f) => f.state === "approved");
+  fillOptions($("flow-start-name"), approved.length ? approved.map((f) => [f.name, f.name]) : [["", "No approved flow"]]);
+  updateText($("flow-runs-count"), flowsView.runs.length ? flowsView.runs.length + " runs, newest first" : "No flow runs");
+  const signature = JSON.stringify([flowsView.runs, flowsView.defs, [...flowsView.shown], [...flowsView.sources]]);
+  if (signature !== flowsView.signature) {
+    flowsView.signature = signature;
+    keepFocus($("flow-run-list"), () => $("flow-run-list").replaceChildren(...flowsView.runs.map(flowRunNode)));
+    keepFocus($("flow-def-list"), () => $("flow-def-list").replaceChildren(...flowsView.defs.map(flowDefNode)));
+  }
+  fillTable($("flow-runner-table"), ["Runner host", "Issued", "Last call", ""], flowsView.runners.map((w) => [w.host, whenIso(w.created_at), whenIso(w.last_seen_at), w.revoked ? "revoked" : button("Revoke", () => {
+    if (confirm("Revoke the runner token for " + w.host + "?")) flowAction(() => call("flowRevokeRunner", { id: w.id }), "Runner token revoked");
+  }, "small danger")]), "No runner token issued.");
+  fillTable($("flow-device-table"), ["Device", "Decides gates", ""], flowsView.devices.map((d) => [d.label, d.decides_gates ? "yes" : "no", button(d.decides_gates ? "Disallow" : "Allow", () => flowAction(() => call("flowGateDevice", { id: d.id, body: { decides_gates: !d.decides_gates } })), "small")]), "No device enrolled.");
+}
+$("flow-runs-scope").addEventListener("click", (ev) => {
+  const b = ev.target.closest("button");
+  if (!b) return;
+  flowsView.open = +b.dataset.open;
+  refreshFlows();
+});
+$("flow-start-form").addEventListener("submit", (ev) => {
+  ev.preventDefault();
+  const name = $("flow-start-name").value, raw = $("flow-start-inputs").value.trim();
+  if (!name) return;
+  let inputs = {};
+  try { inputs = raw ? JSON.parse(raw) : {}; } catch (e) { notify("Inputs must be a JSON object", false); return; }
+  flowAction(() => call("flowStart", { body: { name, inputs } }), "Flow started");
+});
+$("flow-propose-form").addEventListener("submit", (ev) => {
+  ev.preventDefault();
+  const source = $("flow-propose-source").value;
+  if (!source.trim()) return;
+  flowAction(async () => { await call("flowPropose", { body: { source } }); $("flow-propose-source").value = ""; }, "Flow proposed");
+});
+$("flow-runner-form").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  const host = $("flow-runner-host").value.trim();
+  if (!host) return;
+  const issued = await act(() => call("flowIssueRunner", { body: { host } }));
+  if (!issued) return;
+  const out = $("flow-runner-token");
+  out.textContent = "Runner token for " + host + ", shown once: " + issued.token + " (give it to duplex flow runner in DUPLEX_FLOW_RUNNER_TOKEN)";
+  out.hidden = false;
+  $("flow-runner-host").value = "";
+  refreshFlows();
+});
+
+// ---------------------------------------------------------------- tasks
+const TASK_STATUS = {
+  working: ["In progress", "in-progress"],
+  waiting_for_children: ["Waiting for child tasks", "dependency"],
+  result_available: ["Completed", "ok"],
+  failed: ["Failed", "bad"],
+  cancelled: ["Cancelled", "unk"],
+};
+function taskState(status) { return TASK_STATUS[status] || [status.replace(/_/g, " "), "unk"]; }
+const tasks = { open: 1, list: [], shown: new Map(), request: 0, signature: "" };
+async function refreshTasks(quiet) {
+  const request = ++tasks.request;
+  await act(async () => {
+    const list = await call("tasks", { query: { open: tasks.open } });
+    if (request !== tasks.request) return;
+    const updates = list.filter((t) => tasks.shown.has(t.id));
+    const details = await Promise.all(updates.map((t) => call("task", { id: t.id })));
+    if (request !== tasks.request) return;
+    tasks.list = list;
+    for (const d of details) if (tasks.shown.has(d.id)) tasks.shown.set(d.id, d);
     renderTasks();
   }, quiet);
 }
 function taskNode(t) {
   const box = html("div", null, "task");
   const head = html("div", null, "row");
-  head.appendChild(html("span", t.requester.title + " → " + t.assignee.title, "grow"));
-  head.appendChild(html("span", t.status.replace(/_/g, " ") + (t.outcome ? ", " + t.outcome : ""), "badge"));
+  const title = t.task.split(/\s+/).join(" ").trim();
+  head.appendChild(html("div", title.length > 190 ? title.slice(0, 187) + "…" : title, "grow tt"));
+  const [label, color] = taskState(t.status);
+  head.appendChild(statusLabel(label, color));
   box.appendChild(head);
-  box.appendChild(html("div", t.task.split(/\s+/).join(" ").slice(0, 200), "tt"));
   const meta = html("div", null, "tm");
-  meta.appendChild(html("span", "created " + whenIso(t.created_at)));
-  if (t.ended_at) meta.appendChild(html("span", "ended " + whenIso(t.ended_at)));
+  meta.appendChild(html("span", "Assigned to " + t.assignee.title + " · Requester " + t.requester.title));
+  meta.appendChild(html("span", "Updated " + whenIso(t.updated_at || t.ended_at || t.created_at)));
+  if (t.outcome && t.outcome !== "done") meta.appendChild(html("span", t.outcome));
+  if (t.ended_at && !t.delivered_at && t.status !== "cancelled") meta.appendChild(statusLabel("Result unread", "working"));
   if (t.questions.length) meta.appendChild(html("span", t.questions.length + " open " + (t.questions.length === 1 ? "question" : "questions")));
   const shown = tasks.shown.has(t.id);
-  meta.appendChild(button(shown ? "Hide" : "Details", async () => {
+  const detailButton = keyed(button(shown ? "Hide details" : "Details", async () => {
     if (shown) tasks.shown.delete(t.id);
     else { const d = await act(() => call("task", { id: t.id })); if (!d) return; tasks.shown.set(t.id, d); }
     renderTasks();
-  }, "small"));
+  }, "small"), t.id + "-details");
+  detailButton.setAttribute("aria-expanded", String(shown));
+  meta.appendChild(detailButton);
+  if (t.conversation_id) meta.appendChild(keyed(button("View conversation", () => navigateToChat(t.conversation_id), "small"), t.id + "-chat"));
   if (!t.ended_at) {
-    meta.appendChild(button("Cancel", async () => {
+    meta.appendChild(keyed(button("Cancel", async () => {
       if (!confirm("Cancel this task and every task below it?")) return;
       if (await act(async () => { await call("cancelTask", { id: t.id, body: {} }); return true; })) { notify("Task cancelled", true); refreshTasks(); }
-    }, "small danger"));
+    }, "small danger"), t.id + "-cancel"));
   }
   box.appendChild(meta);
   const d = tasks.shown.get(t.id);
@@ -1576,20 +2465,44 @@ function taskNode(t) {
     for (const q of d.questions) detail.appendChild(html("div", "Open " + q.kind + " question: " + q.text));
     for (const ch of d.children) detail.appendChild(html("div", "Child task " + ch.id + ": " + ch.status));
     if (d.result !== null) { detail.appendChild(html("div", "Result:")); detail.appendChild(html("pre", d.result)); }
-    const table = html("table");
+    const wrap = html("div", null, "tw"), table = html("table");
     fillTable(table, ["When", "Event", "By", "Detail"], d.events.map((e) => [whenIso(e.created_at), e.type, e.actor.id.slice(0, 8), JSON.stringify(e.payload)]), "No events.");
-    detail.appendChild(table);
+    wrap.appendChild(table);
+    detail.appendChild(wrap);
     box.appendChild(detail);
   }
   return box;
 }
 function renderTasks() {
-  const box = $("task-list");
-  clear(box);
+  const box = $("task-list"), input = $("tasks-search"), filter = $("tasks-state");
   for (const b of $("tasks-scope").querySelectorAll("button")) b.setAttribute("aria-pressed", String(+b.dataset.open === tasks.open));
-  if (!tasks.list.length) { box.appendChild(html("div", tasks.open ? "No open tasks." : "No tasks.", "empty")); return; }
-  for (const t of tasks.list.slice().reverse()) box.appendChild(taskNode(t));
+  const statuses = new Set([...Object.keys(TASK_STATUS), ...tasks.list.map((t) => t.status)]);
+  fillOptions(filter, [["", "All statuses"], ...[...statuses].map((status) => [status, taskState(status)[0]])]);
+  const terms = searchTerms(input.value);
+  const list = tasks.list.filter((t) => (!filter.value || t.status === filter.value) && matchesTerms(terms, t.task, t.done_when,
+    t.requester.title, t.assignee.title, t.id, t.result, t.outcome, taskState(t.status)[0], ...t.questions.map((q) => q.text)));
+  list.sort((a, b) => Date.parse(b.updated_at || b.created_at) - Date.parse(a.updated_at || a.created_at));
+  updateText($("tasks-count"), list.length ? list.length + " tasks by last activity" : "No matching tasks");
+  renderHandoffs();
+  const signature = JSON.stringify(list.map((t) => [t, tasks.shown.get(t.id)]));
+  if (signature === tasks.signature) return;
+  tasks.signature = signature;
+  keepFocus(box, () => box.replaceChildren(...list.map(taskNode)), input);
 }
+function renderHandoffs() {
+  const box = $("handoff-summary"), counts = state.doc?.session_handoffs;
+  box.hidden = !counts;
+  if (!counts) return;
+  const signature = JSON.stringify(counts);
+  if (box.dataset.counts === signature) return;
+  box.dataset.counts = signature;
+  box.replaceChildren(html("span", "Session handoffs", "list-count"),
+    statusLabel(counts.queued + " awaiting orchestrator", "dependency"),
+    statusLabel(counts.transferred + " awaiting acknowledgment", "working"),
+    statusLabel(counts.acknowledged + " acknowledged", "ok"));
+}
+$("tasks-search").addEventListener("input", renderTasks);
+$("tasks-state").addEventListener("change", renderTasks);
 $("tasks-scope").addEventListener("click", (ev) => {
   const b = ev.target.closest("button");
   if (!b) return;
@@ -1603,7 +2516,7 @@ let orchestratorSignature = "";
 async function refreshOrchestrator(quiet) {
   await act(async () => {
     const [role, sessions] = await Promise.all([call("orchestratorRole"), call("sessions")]);
-    const candidates = sessions.filter((s) => s.active && ["claude", "codex"].includes(s.provider));
+    const candidates = sessions.filter((s) => isAvailable(s) && ["claude", "codex"].includes(s.provider));
     const current = candidates.find((s) => s.id === role.binding_id);
     $("orchestrator-holder").textContent = current ? current.title :
       role.state === "inactive" ? "Assigned session is inactive" :
@@ -1637,8 +2550,48 @@ $("orchestrator-form").addEventListener("submit", (event) => {
 });
 $("orchestrator-clear").addEventListener("click", () => setOrchestrator(null));
 
+// ---------------------------------------------------------------- spawned workers
+const SPAWN_ENDED = ["released", "failed", "expired"];
+function spawnActions(s) {
+  if (SPAWN_ENDED.includes(s.state)) return "";
+  const box = html("div", null, "row");
+  if (s.state === "awaiting_approval") box.appendChild(button("Approve", async () => {
+    if (await act(async () => { await call("approveSpawn", { id: s.id }); return true; })) refreshSpawns();
+  }, "small"));
+  if (!s.release_requested) box.appendChild(button("Release", async () => {
+    if (await act(async () => { await call("releaseSpawn", { id: s.id, body: {} }); return true; })) refreshSpawns();
+  }, "small"));
+  return box;
+}
+async function refreshSpawns(quiet) {
+  await act(async () => {
+    const [list, hosts] = await Promise.all([call("spawns"), call("spawnHosts")]);
+    const select = $("spw-host"), previous = select.value;
+    select.replaceChildren(...hosts.map((h) => {
+      const option = html("option", h.taking ? h.host : h.host + " (waker not polling)");
+      option.value = h.host;
+      return option;
+    }));
+    if (hosts.some((h) => h.host === previous)) select.value = previous;
+    const stateOf = (s) => (s.release_requested && !SPAWN_ENDED.includes(s.state) ? s.state + ", stopping" : s.state.replace("_", " "));
+    fillTable($("spw-table"), ["Asked", "By", "Host", "Runtime", "Title", "State", "Reason", ""], list.slice().reverse().map((s) => [whenIso(s.created_at), s.requester.title, s.host, s.runtime + (s.model ? " " + s.model : ""), s.title, stateOf(s), s.reason, spawnActions(s)]), "No worker has been spawned.");
+  }, quiet);
+}
+$("spw-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const body = { host: $("spw-host").value, runtime: $("spw-runtime").value, workspace: $("spw-workspace").value.trim(), task: $("spw-task").value.trim() };
+  const model = $("spw-model").value.trim();
+  if (model) body.model = model;
+  if (await act(async () => { await call("spawn", { body }); return true; })) {
+    $("spw-task").value = "";
+    notify("Worker requested", true);
+    refreshSpawns();
+  }
+});
+
 async function refreshSystem(quiet) {
   const roleRefresh = refreshOrchestrator(quiet);
+  const spawnRefresh = refreshSpawns(quiet);
   await act(async () => {
     const [breaches, floors, refusals, limits, starts, subs, devices] = await Promise.all([call("breaches", { query: { all: 1 } }), call("floors"), call("refusals"), call("limits"), call("wakerStarts"), call("subscriptions"), call("devices")]);
     fillTable($("brc-table"), ["First seen", "Runtime", "Clause", "Check", "Source", "Adapter", "Seen", "State", ""], breaches.map((b) => [whenIso(b.first_seen), b.runtime + " " + b.runtime_version, b.clause, b.check, b.source, b.adapter_version, b.count, b.state === "closed" ? "closed by " + b.closed_by : b.state === "fixed" ? "fixed in " + b.fixed_in : "open", b.state === "closed" ? "" : button("Close", async () => {
@@ -1648,7 +2601,7 @@ async function refreshSystem(quiet) {
       if (await act(async () => { await call("dropFloor", { id: f.id }); return true; })) refreshSystem();
     }, "small")]), "No adapter floor.");
     fillTable($("ref-table"), ["When", "Source", "What", "Reason"], refusals.map((r) => [whenEpoch(r.at), r.source, r.what, r.reason]), "Nothing refused in the last day.");
-    fillTable($("lim-table"), ["Failed", "Resets", "Source", "State", "Session", "Reason"], limits.map((r) => [whenEpoch(r.failed_at), whenEpoch(r.reset_at), r.source, r.state, sessionTitle(r.binding_id), r.reason]), "No usage-limit resumes.");
+    fillTable($("lim-table"), ["Failed", "Resets", "Source", "State", "Session", "Reason"], limits.map((r) => [whenEpoch(r.failed_at), whenEpoch(r.reset_at), r.source, r.state === "skipped" ? statusLabel("Skipped", "skipped") : r.state, sessionTitle(r.binding_id), r.reason]), "No usage-limit resumes.");
     fillTable($("wak-table"), ["When", "Result", "Route", "Session", "Detail"], starts.map((w) => [whenIso(w.at), w.ok ? "ok" : "failed", w.route, w.title, w.detail]), "The waker has started nothing.");
     fillTable($("sub-table"), ["Host", "Created", "Renewals", "Last renewed", "Valid until", "Last event", "Status"], subs.map((s) => [s.host, whenEpoch(s.created_at), s.renewals, whenEpoch(s.renewed_at), whenEpoch(s.refresh_before), s.last_event_id ? s.last_event_id + " " + whenEpoch(s.last_event_at) : "", s.last_status]), "No subscriptions.");
     fillTable($("dev-table"), ["Device", "State", "Last call", ""], devices.map((d) => [d.label, d.disabled ? "disabled" : "enabled", whenEpoch(d.last_seen_at), button(d.disabled ? "Enable" : "Disable", async () => {
@@ -1656,16 +2609,18 @@ async function refreshSystem(quiet) {
     }, "small")]), "No device enrolled.");
   }, quiet);
   await roleRefresh;
+  await spawnRefresh;
 }
 
 // ---------------------------------------------------------------- loading
 function renderAll() {
   if (!state.doc) return;
   renderHeader();
-  renderChatList();
+  if (state.tab === "chat") renderChatList();
+  if (state.tab === "sessions") renderSessions();
+  if (state.tab === "tasks") renderHandoffs();
   if (state.tab !== "status") return;
   renderKpis();
-  renderSessions();
   renderOpen();
   renderMessages();
   renderDeliveries();
@@ -1676,6 +2631,9 @@ function renderAll() {
 async function load() {
   try {
     state.doc = await call("status", { query: { days: state.days } });
+    state.sessions = new Map(state.doc.sessions.map((s) => [s.id, s]));
+    state.conversations = new Map(state.doc.conversations.map((c) => [c.id, c]));
+    state.directChats = new Map(state.doc.conversations.filter((c) => c.kind === "direct" && c.dm_binding_id).map((c) => [c.dm_binding_id, c]));
     SENDER.user[2] = state.doc.owner_name;
     SENDER.model[2] = state.doc.model.title;
   } catch (e) {
@@ -1737,6 +2695,16 @@ tasks.open = recall("tasks-open") === "0" ? 0 : 1;
 $("tabs").addEventListener("click", (ev) => {
   const b = ev.target.closest("button");
   if (b) showTab(b.dataset.tab);
+});
+$("tabs").addEventListener("keydown", (event) => {
+  const index = TABS.indexOf(event.target.dataset.tab);
+  if (index < 0) return;
+  const moves = { ArrowRight: (index + 1) % TABS.length, ArrowLeft: (index + TABS.length - 1) % TABS.length, Home: 0, End: TABS.length - 1 };
+  if (!(event.key in moves)) return;
+  event.preventDefault();
+  const tab = TABS[moves[event.key]];
+  showTab(tab);
+  $("tab-" + tab).focus();
 });
 $("pair-form").addEventListener("submit", async (ev) => {
   ev.preventDefault();

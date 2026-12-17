@@ -1,6 +1,6 @@
-//! Proxy endpoints, one per configured model or one-shot command.
+//! Proxy endpoints, one per configured model, agent runtime or one-shot command.
 
-use crate::identity::title_problem;
+use crate::identity::{Runtime, title_problem};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -15,6 +15,45 @@ pub enum Backend {
         executable: PathBuf,
         args: Vec<String>,
     },
+    /// An agent runtime's own one-shot headless mode, a fresh run for each delivery: the
+    /// runtime's headless arguments (`headless_args`), then `args`, with the prompt on stdin.
+    Runtime {
+        runtime: Runtime,
+        executable: PathBuf,
+        args: Vec<String>,
+    },
+}
+
+impl Backend {
+    /// The broker provider the endpoint registers as: the runtime's own for a runtime backend,
+    /// so the panel names it, else `opencode`.
+    pub fn provider(&self) -> &'static str {
+        match self {
+            Self::Runtime { runtime, .. } => runtime.name(),
+            _ => "opencode",
+        }
+    }
+}
+
+/// The arguments that run `runtime` once, headless, reading its prompt from stdin, as each
+/// runtime's documentation and a measured run on 2026-12-17 give them (docs/runtimes.md).
+/// Grok and Gemini CLI answer in JSON; Cursor, Devin and Pi print the answer as plain text.
+/// Devin reads a prompt file and not stdin, so its prompt file is the process's stdin, which
+/// needs a Unix system.
+pub fn headless_args(runtime: Runtime) -> &'static [&'static str] {
+    match runtime {
+        Runtime::Grok => &["-p", "-", "--output-format", "json"],
+        Runtime::Gemini => &["--output-format", "json"],
+        Runtime::Cursor => &["--print", "--output-format", "text"],
+        Runtime::Devin => &[
+            "--print",
+            "--prompt-file",
+            "/dev/stdin",
+            "--process-model",
+            "in-process",
+        ],
+        Runtime::Pi => &["--print", "--no-session"],
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -36,6 +75,8 @@ struct RawEndpoint {
     model: Option<String>,
     executable: Option<PathBuf>,
     command: Option<RawCommand>,
+    runtime: Option<String>,
+    args: Option<Vec<String>>,
 }
 
 #[derive(Deserialize)]
@@ -73,6 +114,39 @@ pub fn load(path: &Path) -> Result<Vec<Endpoint>, String> {
             }
             if entry.cwd.to_string_lossy().trim().is_empty() {
                 return Err(format!("{title:?}: cwd is empty"));
+            }
+            if let Some(name) = entry.runtime {
+                let runtime = Runtime::ALL
+                    .into_iter()
+                    .find(|r| r.name() == name)
+                    .ok_or_else(|| {
+                        format!("{title:?}: runtime is one of grok, gemini, cursor, devin or pi")
+                    })?;
+                if entry.model.is_some() || entry.command.is_some() {
+                    return Err(format!(
+                        "{title:?}: a runtime endpoint takes no model or command; pass a model in args"
+                    ));
+                }
+                let executable = entry
+                    .executable
+                    .unwrap_or_else(|| PathBuf::from(runtime.program()));
+                if executable.components().count() > 1 && !executable.is_absolute() {
+                    return Err(format!("{title:?}: the executable is an absolute path"));
+                }
+                return Ok(Endpoint {
+                    title,
+                    cwd: entry.cwd,
+                    backend: Backend::Runtime {
+                        runtime,
+                        executable,
+                        args: entry.args.unwrap_or_default(),
+                    },
+                });
+            }
+            if entry.args.is_some() {
+                return Err(format!(
+                    "{title:?}: args belong to a runtime endpoint; a command takes its own"
+                ));
             }
             let backend = match (entry.model, entry.executable, entry.command) {
                 (Some(model), executable, None)
@@ -143,5 +217,52 @@ mod tests {
         }
         let _ = std::fs::remove_file(path);
         let _ = std::fs::remove_dir(dir);
+    }
+
+    #[test]
+    fn a_runtime_line_names_a_known_runtime_and_runs_its_headless_mode() {
+        let dir = std::env::temp_dir().join(format!("duplex-oc-runtime-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("opencode.json");
+        std::fs::write(
+            &path,
+            r#"{"sessions":[
+                {"title":"Grok proxy","cwd":"work","runtime":"grok"},
+                {"title":"Cursor proxy","cwd":"work","runtime":"cursor","executable":"/opt/cursor-agent","args":["--trust"]}
+            ]}"#,
+        )
+        .unwrap();
+        let endpoints = load(&path).unwrap();
+        assert_eq!(
+            endpoints[0].backend,
+            Backend::Runtime {
+                runtime: Runtime::Grok,
+                executable: "grok".into(),
+                args: vec![],
+            }
+        );
+        assert_eq!(endpoints[0].backend.provider(), "grok");
+        assert_eq!(
+            endpoints[1].backend,
+            Backend::Runtime {
+                runtime: Runtime::Cursor,
+                executable: "/opt/cursor-agent".into(),
+                args: vec!["--trust".into()],
+            }
+        );
+        assert_eq!(
+            headless_args(Runtime::Grok),
+            ["-p", "-", "--output-format", "json"]
+        );
+        for invalid in [
+            r#"{"sessions":[{"title":"P","cwd":"w","runtime":"agent"}]}"#,
+            r#"{"sessions":[{"title":"P","cwd":"w","runtime":"grok","model":"x/y"}]}"#,
+            r#"{"sessions":[{"title":"P","cwd":"w","runtime":"pi","executable":"bin/pi"}]}"#,
+            r#"{"sessions":[{"title":"P","cwd":"w","model":"x/y","args":["-v"]}]}"#,
+        ] {
+            std::fs::write(&path, invalid).unwrap();
+            assert!(load(&path).is_err(), "{invalid}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

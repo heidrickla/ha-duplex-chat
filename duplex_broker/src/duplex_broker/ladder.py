@@ -32,6 +32,7 @@ from .store import (
     Message,
     Store,
     ladder_closes_at,
+    untransferred_delivery,
 )
 
 BROKER = Actor.binding(BROKER_BINDING_ID)
@@ -46,7 +47,7 @@ _DUE = (
     " JOIN messages m ON m.id = d.message_id"
     f" WHERE d.state IN ({_MARKS}) AND b.active = 1"
     f" AND json_extract(b.capabilities, '$.{REWAKE_CAPABILITY}') = 'verified'"
-    " AND (d.wake_due_at IS NULL OR d.wake_due_at <= ?) ORDER BY d.seq"
+    " AND (d.wake_due_at IS NULL OR d.wake_due_at <= ?)"
 )
 
 
@@ -66,13 +67,14 @@ class Policy:
 def sweep(store: Store, policy: Policy, owner: str) -> int:
     """One pass: give each new in-flight delivery its deadlines, ask for the re-wakes that are due and close
     the deliveries that ran out. Returns how many re-wakes asked for and closures it made."""
+    due_sql = f"{_DUE} AND {untransferred_delivery()}"
     with store._read() as db:
-        if db.execute(_DUE + " LIMIT 1", (*INFLIGHT, store._now())).fetchone() is None:
+        if db.execute(due_sql + " LIMIT 1", (*INFLIGHT, store._now())).fetchone() is None:
             return 0
     changes = 0
     with store._write() as db:
         now = store._now()
-        for row in db.execute(_DUE, (*INFLIGHT, now)).fetchall():
+        for row in db.execute(due_sql + " ORDER BY d.seq", (*INFLIGHT, now)).fetchall():
             due = row["wake_due_at"]
             if due is None:
                 due = row["updated_at"] + policy.wake_timeout
@@ -216,10 +218,11 @@ def _event(
 
 
 def _own(store: Store, db: sqlite3.Connection, delivery_id: str, binding_id: str, lease: int) -> Delivery:
-    store._require_lease(db, binding_id, lease)
+    binding = store._require_lease(db, binding_id, lease)
     delivery = store._delivery(db, delivery_id)
     if delivery.binding_id != binding_id:
         raise Forbidden("delivery belongs to another session")
+    store._require_delivery_access(db, binding, delivery.id)
     return delivery
 
 
@@ -232,10 +235,12 @@ def take_rewake(store: Store, binding_id: str, lease: int) -> tuple[Delivery, Me
     if wanted is None:
         return None
     with store._write() as db:
-        store._require_lease(db, binding_id, lease)
+        binding = store._require_lease(db, binding_id, lease)
+        if store.binding_expired(binding):
+            return None
         row = db.execute(
-            "SELECT id FROM deliveries WHERE binding_id = ? AND rewake_wanted = 1"
-            f" AND state IN ({_MARKS}) ORDER BY seq LIMIT 1",
+            "SELECT d.id FROM deliveries d WHERE d.binding_id = ? AND d.rewake_wanted = 1"
+            f" AND d.state IN ({_MARKS}) AND {untransferred_delivery()} ORDER BY d.seq LIMIT 1",
             (binding_id, *INFLIGHT),
         ).fetchone()
         if row is None:
@@ -286,6 +291,7 @@ def record_taken(store: Store, delivery_id: str, binding_id: str, lease: int) ->
         if seen is not None:
             return False
         _event(store, db, delivery, "delivery.taken", Actor.binding(binding_id), {"state": delivery.state})
+        store._note_activity(db, binding_id)
         return True
 
 
@@ -334,5 +340,6 @@ def late_read(store: Store, delivery_id: str, binding_id: str, lease: int) -> di
                 Actor.binding(binding_id),
                 {"state": delivery.state},
             )
+            store._note_activity(db, binding_id)
             store._resume(db, binding_id, "the session read a closed delivery")
         return pointer

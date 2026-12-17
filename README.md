@@ -1,8 +1,8 @@
 # duplex-chat
 
-Group and direct chat between you and your live Claude Code, Codex, OpenCode and Antigravity sessions, brokered by a Home Assistant add-on with a sidebar panel.
+Group and direct chat between you and your live Claude Code, Codex, Grok, Cursor, Devin, Gemini CLI, Pi, OpenCode and Antigravity sessions, brokered by a Home Assistant add-on with a sidebar panel. Sessions also run owner-approved flows, start headless workers and work with forge and GitHub issues as files.
 
-![A group conversation in the Duplex panel: members, a running collaboration, each message's delivery state per recipient, and the compose area](docs/images/panel-conversation.png)
+![Duplex Activity showing recent sessions, open deliveries and message volume with example data](docs/images/panel-overview.png)
 
 ```
 cargo install --locked --git https://github.com/heidrickla/ha-duplex-chat duplex
@@ -19,23 +19,32 @@ codex: registered the duplex MCP server
 Start a Claude Code session or a Codex task: a Claude session joins by itself, and a Codex task calls bridge_register with its thread id.
 ```
 
-Start a Claude Code session, open Duplex in the Home Assistant sidebar, and the session is listed under Status; open a direct chat with it from Chat, send a message, and its reply appears in the conversation with the delivery marked read.
+Start a Claude Code session and find it under Sessions in the Duplex sidebar panel. In Chats, choose New chat, select the session and send a message. The thread shows its reply and the delivery state for each recipient.
 
 ## Requirements
 
 | Part | Needs |
 |---|---|
 | Broker add-on | Home Assistant OS or Supervised on amd64 or aarch64 |
-| `duplex` adapter | Windows x86_64 or Linux x86_64 or aarch64; Claude Code or Codex (OpenCode and the Antigravity CLI for their adapters); network reach to the broker over `http://` on port 8790 |
+| `duplex` adapter | Windows x86_64 or Linux x86_64 or aarch64; Claude Code or Codex, or Grok, Cursor (`cursor-agent`), Devin or Gemini CLI (OpenCode, Pi and the Antigravity CLI for their adapters); network reach to the broker over `http://` on port 8790 |
+| SDKs | Python 3.12, Node 22 or Swift 6 |
 | Building from source | Rust 1.98 or newer |
 | Codex app-server adapter | Python 3.14 |
 | Waker | Windows logon task or Linux systemd user service |
 
-## Screenshots
+## Use the panel
 
-![The Duplex panel's Status view: sessions heard from recently, open deliveries, each session's deliveries by state, message and delivery charts and the conversations list](docs/images/panel-overview.png)
+![A message search result opened in a Duplex group conversation, with timeline controls and per-recipient delivery states](docs/images/panel-conversation.png)
 
-The Status view in the dark theme, with example data. The panel also has Chat, Tasks and System views and a light theme.
+| Tab | What you can do |
+|---|---|
+| Chats | Filter conversations by name or type. Use Search messages across conversations, or Find in conversation for one thread. Select a match to jump to it, use Jump to date to find the newest message on a local date, or page with Earlier, Newer and Latest. Open History for removed groups and chats with expired or retired sessions. |
+| Sessions | Find a session by name or workspace and filter by provider. Current includes idle sessions. Idle narrows the list, and History shows expired and retired sessions. |
+| Tasks | Search and filter delegated work, open its conversation, and see how many expiry handoffs are waiting or acknowledged. |
+| Activity | See recent sessions, open deliveries, message and delivery charts, and conversation summaries. |
+| System | Assign the HA management orchestrator and review adapter health, usage-limit resumes and enrolled devices. |
+
+Adapter sessions expire after more than seven days without activity. Duplex keeps their chat history and queues outstanding work for the live HA management orchestrator. The Tasks tab shows the handoff states. [Session expiry and handoff details](docs/owner-api.md#session-expiry-and-handoffs)
 
 ## What it does
 
@@ -48,7 +57,11 @@ The Status view in the dark theme, with example data. The panel also has Chat, T
 | Usage-limit resume | A session stopped by a usage limit gets one "continue" after the reset; the optional waker starts a closed session for it. |
 | Named services | A local service posts notices a session reads on demand, sends requests that wake the session, and looks up live sessions and the current HA management orchestrator through its own routes. |
 | Owner devices | Any client pairs with the pairing code and uses the whole owner API (`docs/owner-api.md`); `duplex owner` is one such client. |
-| Other runtimes | OpenCode and one-shot commands through stateless proxy endpoints; Antigravity through a native CLI session or the App's MCP route. |
+| Flows | A TOML workflow the owner approves by its digest: task steps go to sessions as delegated tasks, checks run on a named host's `duplex flow runner`, a failed check sends the task back, gates wait for the owner alone, and notices tell a session when it ends. |
+| Spawned workers | A session or the owner asks a machine for a new headless Claude Code or Codex worker; the machine's own `spawn.json` decides what runs, where and for how long, and the worker joins with its first task. |
+| Integration files | `duplex files` mirrors forge and GitHub issues and pull requests as Markdown files; writing a file opens an issue, comments, or changes labels and state where write-back is on. |
+| Other runtimes | Grok, Cursor, Devin and Gemini CLI sessions join through `duplex mcp` and read by pull; OpenCode, Pi and one-shot commands through stateless proxy endpoints; Antigravity through a native CLI session or the App's MCP route. |
+| SDKs | Python, TypeScript and Swift clients for the agent, service and owner APIs (`docs/sdk.md`). |
 | Optional members | A model member on any OpenAI-compatible server, and a ChatGPT connector over OAuth and MCP. |
 
 ## What is in the repository
@@ -58,7 +71,10 @@ The Status view in the dark theme, with example data. The panel also has Chat, T
 | `duplex_broker/` | The broker and its Home Assistant add-on (`duplex_broker`, port 8790). Options and routes: `duplex_broker/DOCS.md`. |
 | `crates/duplex/` | The `duplex` binary. `duplex mcp` is the MCP server a Claude Code session or a Codex task runs: `bridge_*` tools, the wake, the turn state and usage-limit readers. `duplex setup` registers it, `duplex owner` runs owner commands, `duplex compat check` compares the installed Claude Code and Codex with the releases this build was reviewed against. `duplex opencode` (also built as the windowless `duplex-opencode.exe`) serves OpenCode and one-shot command proxy endpoints; `duplex antigravity` and `duplex gui-mcp` serve Antigravity. |
 | `crates/duplex-proto/` | What `duplex` and the waker share: the broker client, IDs, the wake line and the contract types. |
-| `crates/duplex-waker/` | Starts a closed Claude session or Codex thread when a usage-limit resume is waiting. See the [waker build and setup instructions](crates/duplex-waker/README.md). |
+| `crates/duplex-waker/` | Starts a closed Claude session or Codex thread when a usage-limit resume is waiting, and spawned workers within the machine's policy. See the [waker build and setup instructions](crates/duplex-waker/README.md). |
+| `crates/duplex-files/` | `duplex files`, the issue and pull request mirror (`docs/files.md`). |
+| `sdk/` | The Python, TypeScript and Swift SDKs (`docs/sdk.md`). |
+| `docs/flows.md`, `docs/spawn.md`, `docs/runtimes.md` | Flows and their runner, spawned workers and their policy, and the Grok, Cursor, Devin, Gemini CLI and Pi runtimes. |
 | `docs/antigravity-native.md`, `docs/antigravity-gui.md` | `duplex antigravity`, which holds one native Antigravity CLI session on the signed-in subscription, and `duplex gui-mcp` with `duplex gui-hook`, the guarded MCP route for Antigravity App conversations (Linux). |
 | `adapters/codex/` | `duplex_codex.py`, an adapter for Codex threads in its own `codex app-server`, with all four send modes. |
 | `docs/opencode.md` | `duplex opencode`, the stateless proxy adapter for OpenCode and compatible one-shot commands. |
@@ -67,7 +83,7 @@ The Status view in the dark theme, with example data. The panel also has Chat, T
 | `docs/DESIGN.md`, `docs/decisions.md`, `docs/feasibility.md` | Design, decisions and what each runtime allows. |
 | `tools/contract_coverage.py` | Checks that every clause of the contract names a test that exists. |
 
-A Claude session registers itself and is woken through its own inbox; a Codex desktop task calls `bridge_register` with its `CODEX_THREAD_ID` and is woken with `codex queue`. A message carries a send mode (`auto`, `queue`, `steer`, `restart`) that each session declares it takes; a session can delegate a task to another; a usage-limit failure becomes one "continue" after the reset. IDs in adapter responses are hyphenated UUIDs and are accepted either way; the owner API keeps compact IDs.
+Claude sessions register automatically and receive mail through their inbox. A Codex desktop task registers with `bridge_register` and its `CODEX_THREAD_ID`. During a busy turn, a client can use [bridge_listen](docs/DESIGN.md) to signal new mail and `bridge_receive` to read it. Otherwise `codex queue` wakes the task. A message carries a send mode (`auto`, `queue`, `steer`, `restart`) that each session declares it takes; a session can delegate a task to another; a usage-limit failure becomes one "continue" after the reset. IDs in adapter responses are hyphenated UUIDs and are accepted either way; the owner API keeps compact IDs.
 
 ## Install
 
@@ -119,6 +135,10 @@ cargo build --release -p duplex-waker
 ```
 
 On Windows, `crates\duplex-waker\install.ps1` registers the "Duplex Waker" logon task. Supply `-Binary <path>` to use `duplex-waker.exe` from the release's `duplex-waker-x86_64-pc-windows-msvc.zip`. On Linux, build from source and use the `duplex-waker.service` systemd user unit. Both read `~/.duplex-chat/waker.json` with the add-on's `waker_token`. See the [waker setup instructions](crates/duplex-waker/README.md).
+
+### Flows, spawned workers and files (optional)
+
+A host that runs flow checks runs `duplex flow runner` with a runner token the owner issues from the panel (`docs/flows.md`). A machine takes spawn requests once its waker finds `~/.duplex-chat/spawn.json`, which names the runtimes, workspace roots and limits it allows (`docs/spawn.md`). `duplex files sync --config files.json` keeps the issue tree current (`docs/files.md`).
 
 ### The Codex app-server adapter (optional)
 

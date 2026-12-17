@@ -152,3 +152,21 @@ impl Tools for MachineTools {
             .and_then(|record| record.model)
     }
 }
+
+/// The `duplex` executable a spawned worker's MCP server runs: beside this waker's own
+/// executable, else in `~/.local/bin`, else on PATH.
+pub fn duplex_executable(paths: &Paths) -> Option<PathBuf> {
+    #[cfg(windows)]
+    let name = "duplex.exe";
+    #[cfg(target_os = "linux")]
+    let name = "duplex";
+    let beside = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join(name)));
+    let installed = paths.profile.join(".local").join("bin").join(name);
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    [beside, Some(installed), find_on_path(name, &path)]
+        .into_iter()
+        .flatten()
+        .find(|p| executable(p))
+}

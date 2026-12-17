@@ -14,6 +14,9 @@ configuration:
   waker_token:
     name: Waker token
     description: The waker presents this to list the closed sessions that have a scheduled send waiting and to report each start. Empty turns the waker routes off.
+  spawn_requires_owner:
+    name: Spawns need my approval
+    description: On, a session's request for a new worker waits until you approve it in the panel. Off, a host's waker judges it against its own policy file at once. Your own requests never wait.
   device_token_grace:
     name: Rotated token grace (seconds)
     description: How long a chat client's previous token keeps working after it rotates.

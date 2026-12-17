@@ -81,6 +81,10 @@ pub const CODEX_PACKAGE: &str = "@openai%2fcodex";
 pub const CLAUDE_CHANGELOG: &str =
     "https://raw.githubusercontent.com/anthropics/claude-code/main/CHANGELOG.md";
 pub const CODEX_RELEASES: &str = "https://api.github.com/repos/openai/codex/releases?per_page=100";
+/// Grok's stable channel: the latest version as plain text, the source its own updater reads.
+pub const GROK_STABLE: &str = "https://x.ai/cli/stable";
+/// Grok's changelog, a web page that refuses an unattended read, so its notes are read by hand.
+pub const GROK_CHANGELOG: &str = "https://x.ai/cli";
 
 pub type Section = (String, Vec<String>);
 
@@ -189,29 +193,43 @@ fn notes(name: &str, base: &str, latest: &str, fetch: Fetch<'_>) -> Result<Vec<S
     Ok(between(&sections, base, latest))
 }
 
+/// The latest release of runtime `name`: from npm for Claude Code and Codex, from Grok's
+/// stable channel for Grok. The source's name rides along for the report.
+fn latest(name: &str, fetch: Fetch<'_>) -> (&'static str, Result<String, String>) {
+    if name == "grok" {
+        let found = fetch(GROK_STABLE).map(|body| body.trim().to_owned());
+        return ("Grok's stable channel", found);
+    }
+    let package = if name == "claude_code" {
+        CLAUDE_PACKAGE
+    } else {
+        CODEX_PACKAGE
+    };
+    let found = fetch(&NPM.replace("{package}", package))
+        .and_then(|body| serde_json::from_str::<Value>(&body).map_err(|e| e.to_string()))
+        .and_then(|doc| {
+            doc["version"]
+                .as_str()
+                .map(str::to_owned)
+                .ok_or_else(|| "no version in the answer".to_owned())
+        });
+    ("npm", found)
+}
+
 /// Compares the published releases with the ones the adapter was built against. Returns the
-/// exit status: 0 nothing due, 1 a review is due, 2 a source could not be read.
+/// exit status: 0 nothing due, 1 a review is due, 2 a source could not be read. Grok's notes
+/// are a page that refuses an unattended read, so a Grok review names the page to read.
 pub fn check(fetch: Fetch<'_>, manifest: &Value, out: &mut dyn FnMut(&str)) -> i32 {
     let mut status = 0;
-    for (name, package, terms) in [
-        ("claude_code", CLAUDE_PACKAGE, claude_terms()),
-        ("codex", CODEX_PACKAGE, codex_terms()),
-    ] {
+    for name in ["claude_code", "codex", "grok"] {
         let built = &manifest["built_against"][name];
         let base = built["version"].as_str().unwrap_or("");
-        let latest = fetch(&NPM.replace("{package}", package))
-            .and_then(|body| serde_json::from_str::<Value>(&body).map_err(|e| e.to_string()))
-            .and_then(|doc| {
-                doc["version"]
-                    .as_str()
-                    .map(str::to_owned)
-                    .ok_or_else(|| "no version in the answer".to_owned())
-            });
+        let (source, latest) = latest(name, fetch);
         let latest = match latest {
             Ok(latest) => latest,
             Err(err) => {
                 out(&format!(
-                    "{name}: UNREADABLE latest release from npm: {err}"
+                    "{name}: UNREADABLE latest release from {source}: {err}"
                 ));
                 status = 2;
                 continue;
@@ -219,7 +237,7 @@ pub fn check(fetch: Fetch<'_>, manifest: &Value, out: &mut dyn FnMut(&str)) -> i
         };
         if version_key(&latest).is_none() {
             out(&format!(
-                "{name}: UNREADABLE npm answered {latest:?}, not a version"
+                "{name}: UNREADABLE {source} answered {latest:?}, not a version"
             ));
             status = 2;
             continue;
@@ -235,6 +253,13 @@ pub fn check(fetch: Fetch<'_>, manifest: &Value, out: &mut dyn FnMut(&str)) -> i
             "{name}: REVIEW DUE: latest {latest}, built against {base} (reviewed {})",
             built["reviewed"].as_str().unwrap_or("")
         ));
+        if name == "grok" {
+            out(&format!(
+                "  release notes: read {GROK_CHANGELOG} by hand for entries on {}",
+                "MCP servers, sessions, events.jsonl and headless mode"
+            ));
+            continue;
+        }
         let sections = match notes(name, base, &latest, fetch) {
             Ok(sections) => sections,
             Err(err) => {
@@ -251,6 +276,11 @@ pub fn check(fetch: Fetch<'_>, manifest: &Value, out: &mut dyn FnMut(&str)) -> i
                 .collect::<Vec<_>>()
                 .join(", ")
         ));
+        let terms = if name == "claude_code" {
+            claude_terms()
+        } else {
+            codex_terms()
+        };
         let hits = matching(&sections, terms);
         if hits.is_empty() {
             out("  no entry mentions the messaging terms");
@@ -337,6 +367,7 @@ mod tests {
                 Ok(npm_claude.to_owned())
             }
             u if u.contains("codex") && u.contains("latest") => Ok(npm_codex.to_owned()),
+            GROK_STABLE => Ok("1.0.112\n".to_owned()),
             CLAUDE_CHANGELOG => Ok(changelog.to_owned()),
             CODEX_RELEASES => Ok(releases.to_owned()),
             _ => Err(format!("no such url {url}")),
@@ -397,5 +428,54 @@ mod tests {
             "notes that stop short of the latest release"
         );
         assert!(lines.iter().any(|l| l.contains("no entry for 2.1.334")));
+    }
+
+    #[test]
+    fn a_newer_grok_is_a_review_that_names_the_changelog_and_its_version_comes_from_the_stable_channel()
+     {
+        let manifest = manifest();
+        assert_eq!(manifest["built_against"]["grok"]["version"], "1.0.112");
+        let fetch = |stable: &'static str| {
+            move |url: &str| match url {
+                GROK_STABLE => Ok(stable.to_owned()),
+                u if u.contains("claude-code") => Ok(r#"{"version": "2.1.332"}"#.to_owned()),
+                u if u.contains("codex") => Ok(r#"{"version": "0.172.0"}"#.to_owned()),
+                _ => Err(format!("no such url {url}")),
+            }
+        };
+        let mut lines: Vec<String> = Vec::new();
+        assert_eq!(
+            check(&fetch("1.0.112\n"), &manifest, &mut |l| lines
+                .push(l.to_owned())),
+            0
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l == "grok: latest 1.0.112, built against 1.0.112: nothing to review")
+        );
+        lines.clear();
+        assert_eq!(
+            check(&fetch("1.0.113"), &manifest, &mut |l| lines
+                .push(l.to_owned())),
+            1
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.starts_with("grok: REVIEW DUE: latest 1.0.113"))
+        );
+        assert!(lines.iter().any(|l| l.contains(GROK_CHANGELOG)));
+        lines.clear();
+        assert_eq!(
+            check(&fetch("<html>"), &manifest, &mut |l| lines
+                .push(l.to_owned())),
+            2
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.starts_with("grok: UNREADABLE Grok's stable channel"))
+        );
     }
 }

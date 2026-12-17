@@ -1,5 +1,7 @@
-//! Read only completed assistant text from OpenCode's one-shot JSON stream.
+//! Read only completed assistant text from a one-shot run: OpenCode's JSON stream, Grok's and
+//! Gemini CLI's JSON answer, or the plain text the other runtimes print.
 
+use crate::identity::Runtime;
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -42,6 +44,28 @@ pub fn open_code_answer(output: &[u8]) -> Result<String, String> {
     answer_text(&answer)
 }
 
+/// The answer of one headless run of `runtime`: Grok's `--output-format json` object carries
+/// it in `text` (with `sessionId` and `stopReason`), Gemini CLI's in `response` (with `error`
+/// on a failure); Cursor, Devin and Pi print it alone.
+pub fn runtime_answer(runtime: Runtime, output: &[u8]) -> Result<String, String> {
+    let text = std::str::from_utf8(output).map_err(|_| "the runtime's output was not UTF-8")?;
+    let key = match runtime {
+        Runtime::Grok => "text",
+        Runtime::Gemini => "response",
+        Runtime::Cursor | Runtime::Devin | Runtime::Pi => return answer_text(text),
+    };
+    let label = runtime.label();
+    let doc: Value = serde_json::from_str(text.trim())
+        .map_err(|_| format!("{label} did not answer with one JSON object"))?;
+    if doc.get("error").is_some_and(|e| !e.is_null()) {
+        return Err(format!("{label} returned an error"));
+    }
+    let answer = doc[key]
+        .as_str()
+        .ok_or_else(|| format!("{label}'s answer has no {key}"))?;
+    answer_text(answer)
+}
+
 pub fn answer_text(answer: &str) -> Result<String, String> {
     let text = answer.trim();
     if text.is_empty() {
@@ -70,5 +94,19 @@ mod tests {
         assert!(open_code_answer(br#"{"type":"error","sessionID":"fresh"}"#).is_err());
         assert!(open_code_answer(b"").is_err());
         assert!(answer_text(&"x".repeat(MAX_ANSWER_BYTES + 1)).is_err());
+    }
+
+    #[test]
+    fn a_runtime_answer_is_its_json_answer_field_or_its_printed_text() {
+        let grok = br#"{"text":"ok","sessionId":"abc123","stopReason":"end_turn"}"#;
+        assert_eq!(runtime_answer(Runtime::Grok, grok).unwrap(), "ok");
+        let gemini = br#"{"response":"ok","stats":{"models":{}}}"#;
+        assert_eq!(runtime_answer(Runtime::Gemini, gemini).unwrap(), "ok");
+        let failed = br#"{"response":null,"error":{"type":"auth","message":"x"}}"#;
+        assert!(runtime_answer(Runtime::Gemini, failed).is_err());
+        assert!(runtime_answer(Runtime::Grok, b"not json").is_err());
+        assert!(runtime_answer(Runtime::Grok, br#"{"sessionId":"x"}"#).is_err());
+        assert_eq!(runtime_answer(Runtime::Pi, b"ok\n").unwrap(), "ok");
+        assert!(runtime_answer(Runtime::Devin, b"\n").is_err());
     }
 }

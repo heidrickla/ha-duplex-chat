@@ -1,10 +1,10 @@
 use duplex_adapter::adapter::Adapter;
 use duplex_adapter::compat;
 use duplex_adapter::config::{AdapterConfig, default_config_path};
-use duplex_adapter::identity::{self, Host, Participant, SessionIdentity};
+use duplex_adapter::identity::{self, Host, Participant, PullSession, Runtime, SessionIdentity};
 use duplex_adapter::log;
 use duplex_adapter::mcp::{self, tools::Server};
-use duplex_adapter::runtime;
+use duplex_adapter::runtime::{self, Verdict, probe};
 use duplex_proto::BrokerClient;
 use serde_json::json;
 use std::collections::HashMap;
@@ -25,7 +25,9 @@ Usage:
   duplex opencode       serve the proxy endpoints in ~/.duplex-chat/opencode.json
   duplex antigravity    hold one genuine native subscription session from ~/.duplex-chat/antigravity.json
   duplex antigravity quota  export native week/5h metadata as JSON without a model prompt
+  duplex flow runner --broker URL [--once]   run the checks of approved flows for this host
   duplex compat check   compare the Claude Code and Codex releases with the ones this build was reviewed against
+  duplex files ...      mirror forge and GitHub issues and pull requests as Markdown files (docs/files.md)
   duplex --version
 
 `duplex setup` and `duplex owner` with no arguments print their own usage.";
@@ -69,36 +71,93 @@ fn run_owner(args: &[String]) -> ExitCode {
     }
 }
 
-/// The host this server runs in, for `bridge_status` and `bridge_register`.
-fn host_json(host: Host, session: Option<&SessionIdentity>) -> serde_json::Value {
-    match session {
-        Some(s) => {
-            json!({"host": host.name(), "id_prefix": s.session_id.chars().take(8).collect::<String>()})
+/// The host this server runs in, for `bridge_status` and `bridge_register`, with the start of
+/// the session id the runtime named (`id`), where it named one.
+fn host_json(host: Host, id: Option<&str>) -> serde_json::Value {
+    match id {
+        Some(id) => {
+            json!({"host": host.name(), "id_prefix": id.chars().take(8).collect::<String>()})
         }
         None => json!({"host": host.name()}),
     }
 }
 
+/// A Grok session as Grok named it to this server: `GROK_SESSION_ID` (Grok 1.0.112, measured),
+/// when the host is Grok and the id passes `grok.mcp.session_env`.
+fn grok_session(host: Host, env: &HashMap<String, String>) -> Option<PullSession> {
+    if host != Host::Pull(Runtime::Grok) {
+        return None;
+    }
+    let id = env.get("GROK_SESSION_ID")?.trim();
+    if probe::grok_session_env(Some(id)) != Verdict::Pass {
+        return None;
+    }
+    let cwd = std::env::current_dir().map_or_else(|_| ".".to_owned(), |d| d.display().to_string());
+    Some(PullSession {
+        runtime: Runtime::Grok,
+        session_id: id.to_owned(),
+        title_text: String::new(),
+        cwd,
+        from_env: true,
+        runtime_home: identity::grok_home(env, &identity::default_home()),
+    })
+}
+
 fn run_mcp() -> ExitCode {
     let env: HashMap<String, String> = std::env::vars().collect();
     let parent = identity::parent_process();
-    let host = Host::detect(&env, parent.as_ref().map(|(_, name)| name.as_str()));
+    let parent_argv = parent
+        .as_ref()
+        .map_or_else(Vec::new, |(pid, _)| identity::process_argv(*pid));
+    let host = Host::detect_parent(
+        &env,
+        parent.as_ref().map(|(_, name)| name.as_str()),
+        &parent_argv,
+    );
     let session = SessionIdentity::from_env(&env).filter(|_| host == Host::Claude);
-    let server = Arc::new(Server::new(host_json(host, session.as_ref())));
+    let grok = grok_session(host, &env);
+    let id = session
+        .as_ref()
+        .map(|s| s.session_id.as_str())
+        .or(grok.as_ref().map(|g| g.session_id.as_str()));
+    let server = Arc::new(Server::new(host_json(host, id)));
     let path = default_config_path();
     if session.is_none()
+        && grok.is_none()
         && let Ok(Some(config)) = AdapterConfig::load(&path)
     {
         std::thread::spawn(move || {
             let client = BrokerClient::new(&config.broker_url, Duration::from_secs(15));
-            let version = || {
-                parent.as_ref().map_or_else(
+            let version = || match host {
+                Host::Pull(runtime) => identity::program_version(
+                    &[runtime.program().to_owned()],
+                    runtime.version_env(),
+                ),
+                _ => parent.as_ref().map_or_else(
                     || identity::UNKNOWN.to_owned(),
                     |(pid, _)| identity::claude_version_of(&identity::default_home(), *pid),
-                )
+                ),
             };
             runtime::tell_unbound(&client, &config.enrollment_token, host, &env, &version);
         });
+    }
+    if let Some(grok) = grok {
+        match AdapterConfig::load(&path) {
+            Ok(Some(config)) => {
+                let adapter = Arc::new(Adapter::new(config, Participant::Pull(grok)));
+                // Registered now, so the session can be messaged before it first reads.
+                if let Err(err) = adapter.answer_call() {
+                    log::warn(format!("the Grok session did not register: {err}"));
+                }
+                adapter.spawn_watch();
+                server.set(adapter);
+            }
+            Ok(None) => log::info(format!(
+                "{} is missing: duplex-chat is not active in this session",
+                path.display()
+            )),
+            Err(why) => log::warn(why),
+        }
     }
     if let Some(identity) = session {
         match AdapterConfig::load(&path) {
@@ -258,6 +317,14 @@ fn main() -> ExitCode {
             }
         },
         ["compat", "check"] => run_compat(),
+        ["flow", "runner", ..] => match duplex_adapter::flow::run(&args[2..]) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(why) => {
+                eprintln!("{why}");
+                ExitCode::FAILURE
+            }
+        },
+        ["files", ..] => ExitCode::from(duplex_files::main(&args[1..])),
         ["setup", ..] => run_setup(&args[1..]),
         ["owner", ..] => run_owner(&args[1..]),
         _ => {

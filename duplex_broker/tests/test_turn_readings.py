@@ -153,6 +153,8 @@ def test_the_store_applies_a_reading_only_under_the_lease_it_was_sent_from(store
             db, binding.id, "busy", None, lease=binding.lease_generation, seq=5
         )
     assert applied is True
-    assert replace(store.get_binding(binding.id), turn_state_at=None) == replace(
-        binding, turn_state="busy", turn_seq=5
+    kept = store.get_binding(binding.id)
+    assert kept.last_activity_at == kept.turn_state_at
+    assert replace(kept, turn_state_at=None) == replace(
+        binding, turn_state="busy", turn_seq=5, last_activity_at=kept.last_activity_at
     )

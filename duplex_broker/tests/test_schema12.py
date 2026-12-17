@@ -50,7 +50,7 @@ def test_a_schema_11_database_upgrades_in_place(tmp_path: Path, monkeypatch: pyt
     )
     raw.close()
 
-    store = Store(path)
+    store = Store(path, now=lambda: 1.0)
     kept = store.get_binding("b1")
     assert (kept.turn_state, kept.turn_waiting_for, kept.turn_state_at) == ("unknown", None, None)
     assert kept.send_modes == ("auto",)
@@ -68,7 +68,6 @@ def test_a_schema_11_database_upgrades_in_place(tmp_path: Path, monkeypatch: pyt
 
     check = sqlite3.connect(path)
     assert check.execute("SELECT version FROM schema_version").fetchone()[0] == store_module.SCHEMA_VERSION
-    assert store_module.SCHEMA_VERSION == 24
     assert check.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
     assert check.execute("PRAGMA foreign_key_check").fetchall() == []
     # nosemgrep: formatted-sql-query -- table names are fixed literals

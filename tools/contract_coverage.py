@@ -4,7 +4,9 @@ docs/adapter-contract.md, section "Clause coverage", holds three tables: the imp
 with the implementers each binds, and the coverage rows `| clause | implementer | test |`. Every clause
 has a row for every implementer. A bound implementer's rows name tests as `<path>::<function>`, the path
 from the repository root; an implementer the clause does not bind has a row `n/a: <reason>`. Each named
-function must be defined in its file: `def test_...` for Python, a `#[test]` `fn` for Rust.
+function must be defined in its file: `def test_...` for Python, a `#[test]` `fn` for Rust. A feature's own
+`##` section after "Clause coverage" may hold `### Clauses` and `### Coverage` tables of its own, which
+add to the main ones.
 
 A test that may not run proves nothing on its own: a Python test with a pytest `xfail`, `skip` or `skipif`
 mark (on the function, through a name it is decorated with, on its class, or in a `pytestmark` that
@@ -64,22 +66,23 @@ def _cells(line: str) -> list[str]:
 
 
 def _tables(text: str) -> dict[str, list[list[str]]]:
-    """The body rows of each table under a `###` heading of the coverage section, by heading."""
+    """The body rows of each table under a `###` heading of the coverage section, by heading, with the
+    rows of the same-named tables in the feature sections (`##`) that follow it."""
     start = text.find(SECTION)
     if start < 0:
         return {}
-    tables: dict[str, list[list[str]]] = {}
-    heading = ""
+    tables: dict[str, list[list[list[str]]]] = {}
+    table: list[list[str]] | None = None
     for line in text[start + len(SECTION) :].splitlines():
         if line.startswith("## "):
-            break
-        if line.startswith("### "):
-            heading = line[4:].strip()
-            tables[heading] = []
-        elif line.lstrip().startswith("|") and heading:
-            tables[heading].append(_cells(line))
+            table = None
+        elif line.startswith("### "):
+            table = []
+            tables.setdefault(line[4:].strip(), []).append(table)
+        elif line.lstrip().startswith("|") and table is not None:
+            table.append(_cells(line))
     # The first row of each table is its header and the second its rule.
-    return {name: rows[2:] for name, rows in tables.items()}
+    return {name: [row for table in parts for row in table[2:]] for name, parts in tables.items()}
 
 
 def parse(text: str) -> Contract:

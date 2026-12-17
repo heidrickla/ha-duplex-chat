@@ -26,12 +26,13 @@ from typing import Any, Literal, cast, get_args
 
 from .ids import match_sessions, reply_id, stored_id, title_problem, uses_name
 from .providers import ADAPTER_PROVIDERS as ADAPTER_PROVIDERS
-from .providers import PROVIDER_SQL
+from .providers import PROVIDER_SQL, PULL_PROVIDERS
 from .providers import Provider as Provider
 
 Kind = Literal["group", "direct", "notices"]
 Mode = Literal["user_directed", "consult", "collaborate"]
-BindingState = Literal["live", "idle", "retired"]
+BindingState = Literal["live", "idle", "expired", "retired"]
+DiscoveryState = Literal["live", "idle", "expired"]
 ActorKind = Literal["user", "binding", "service"]  # user: the owner; service: a named service
 DeliveryState = Literal[
     "queued", "dispatching", "accepted", "consumed", "responded", "cancelled", "failed", "uncertain"
@@ -46,7 +47,7 @@ SEND_MODES = ("auto", "queue", "steer", "restart")
 TURN_STATES = ("busy", "idle", "waiting", "unknown")
 # Notices a session acts on only with the task tools: a target that did not declare `tasks` is sent none.
 TASK_NOTICE_KINDS = frozenset(
-    f"task_{k}" for k in ("assigned", "nudge", "result", "question", "answer", "cancelled")
+    f"task_{k}" for k in ("assigned", "nudge", "result", "question", "answer", "cancelled", "rework")
 )
 # A session in one of these is inside a turn: a queue-mode message waits for it to end.
 HOLDS_QUEUE = ("busy", "waiting")
@@ -83,8 +84,19 @@ UNANSWERED_READ = f"(d.state = 'consumed' AND {IS_REQUEST})"
 # Each in-flight state of a binding's deliveries, and whether any delivery in it is a request.
 INFLIGHT_STATES_BY_BINDING = (
     f"SELECT d.state, MAX({IS_REQUEST}) AS request FROM deliveries d JOIN messages m ON m.id = d.message_id"
-    f" WHERE d.binding_id = ? AND d.state IN ({', '.join('?' * len(INFLIGHT))}) GROUP BY d.state"
+    f" WHERE d.binding_id = ? AND d.state IN ({', '.join('?' * len(INFLIGHT))})"
 )
+
+
+def untransferred_delivery() -> str:
+    return (
+        "NOT EXISTS (SELECT 1 FROM session_handoffs h WHERE h.item_id = d.id"
+        " AND h.kind IN ('delivery', 'task_delivery'))"
+        if SCHEMA_VERSION >= 25
+        else "1"
+    )
+
+
 TRANSITIONS: dict[DeliveryState, frozenset[DeliveryState]] = {
     "queued": frozenset({"dispatching", "cancelled"}),
     "dispatching": frozenset({"accepted", "failed", "uncertain"}),
@@ -117,7 +129,8 @@ BROKER_TITLE = "Duplex broker"
 ORCHESTRATOR_ROLE = "ha-management-orchestrator"
 ORCHESTRATOR_PROVIDERS = frozenset({"claude", "codex"})
 
-SCHEMA_VERSION = 24
+SCHEMA_VERSION = 29
+SESSION_EXPIRY_SECONDS = 7 * 86400
 SCHEMA = """
 CREATE TABLE session_bindings (
   id TEXT PRIMARY KEY,
@@ -559,6 +572,7 @@ ALTER TABLE session_bindings ADD COLUMN turn_request_began_at REAL
 # Schema 22 enrolls native Antigravity sessions through the shared provider registry. The
 # existing constraint-widening migration preserves every binding, conversation and delivery.
 SCHEMA_V22 = ""
+V22_PROVIDERS = "('claude', 'codex', 'opencode', 'antigravity', 'mock', 'model', 'broker', 'chatgpt')"
 # Schema 23: who each session's adapter says it is (ha-management docs/identity-checkout.md), from its
 # Estate-Client and Estate-Orch headers. Recorded for attribution and never checked; NULL is an adapter that
 # declares nothing, which every binding from before reads as.
@@ -572,6 +586,150 @@ CREATE TABLE session_roles (
   binding_id TEXT NOT NULL REFERENCES session_bindings (id)
 )
 """
+SCHEMA_V25 = """
+ALTER TABLE session_bindings ADD COLUMN last_activity_at REAL;
+CREATE INDEX aged_bindings_by_activity ON session_bindings (COALESCE(last_activity_at, created_at))
+  WHERE active = 1;
+CREATE INDEX armed_sends_by_binding ON scheduled_sends (binding_id) WHERE state = 'armed';
+CREATE INDEX messages_by_time ON messages (created_at);
+CREATE INDEX accepted_by_message ON events (message_id) WHERE type = 'message.accepted';
+CREATE INDEX unread_task_results ON tasks (requester_id)
+  WHERE status IN ('result_available', 'failed') AND delivered_at IS NULL;
+CREATE TABLE session_handoffs (
+  id TEXT PRIMARY KEY,
+  kind TEXT NOT NULL CHECK (kind IN
+    ('requester', 'assignee', 'delivery', 'task_delivery', 'resume')),
+  item_id TEXT NOT NULL,
+  source_id TEXT NOT NULL REFERENCES session_bindings (id),
+  target_id TEXT REFERENCES session_bindings (id),
+  offer_id TEXT UNIQUE REFERENCES messages (id),
+  offers INTEGER NOT NULL DEFAULT 0,
+  created_at REAL NOT NULL,
+  acknowledged_at REAL,
+  CHECK (offer_id IS NULL OR target_id IS NOT NULL),
+  CHECK (acknowledged_at IS NULL OR offer_id IS NOT NULL),
+  UNIQUE (kind, item_id)
+);
+CREATE INDEX handoffs_by_target ON session_handoffs (target_id, created_at);
+CREATE INDEX waiting_handoffs ON session_handoffs (created_at, id)
+  WHERE offer_id IS NULL AND kind != 'task_delivery';
+WITH activity (binding_id, at) AS (
+  SELECT actor_id, MAX(created_at) FROM messages WHERE actor_kind = 'binding' GROUP BY actor_id
+  UNION ALL
+  SELECT actor_id, MAX(created_at) FROM events
+    WHERE actor_kind = 'binding' AND (type IN ('delivery.taken', 'delivery.read_late')
+      OR (type = 'delivery.changed' AND json_extract(payload, '$.state') IN ('consumed', 'responded')
+        AND json_extract(payload, '$.binding_id') = actor_id)) GROUP BY actor_id
+  UNION ALL
+  SELECT actor_id, MAX(created_at) FROM task_events WHERE actor_kind = 'binding' GROUP BY actor_id
+  UNION ALL
+  -- v24 recorded the change time, not the time of each poll. Recover an ended turn
+  -- without treating the first idle sample (or its later heartbeat) as a new turn.
+  SELECT id, turn_state_at FROM session_bindings
+    WHERE turn_state IN ('busy', 'waiting') OR (turn_state = 'idle' AND turn_seq > 1)
+  UNION ALL
+  SELECT sender_id, MAX(reported_at) FROM sender_notices
+    WHERE sender_kind = 'binding' AND kind = 'read' GROUP BY sender_id
+), latest AS (
+  SELECT binding_id, MAX(at) AS at FROM activity GROUP BY binding_id
+)
+UPDATE session_bindings AS b SET last_activity_at = MAX(b.created_at, latest.at)
+  FROM latest WHERE b.id = latest.binding_id AND latest.at IS NOT NULL
+"""
+# Allow a busy orchestrator to receive existing task offers. Leave claimed offers and ordinary mail alone.
+SCHEMA_V26 = f"""
+UPDATE messages SET mode = 'auto'
+  WHERE actor_kind = 'binding' AND actor_id = '{BROKER_BINDING_ID}' AND mode = 'queue'
+    AND id IN (
+      SELECT h.offer_id FROM session_handoffs h
+        JOIN deliveries d ON d.message_id = h.offer_id AND d.binding_id = h.target_id
+        WHERE h.kind IN ('requester', 'assignee') AND h.acknowledged_at IS NULL AND d.state = 'queued'
+    )
+"""
+# Schema 27: flows (flows.py). A definition is kept per name and digest, and the digest the owner approved is
+# kept apart from the canonical text it covers, so a changed text no longer matches its approval. A run's
+# steps and its check runs are rows; its transitions are events in its own conversation. Runner tokens are
+# kept as hashes, one host each. A device decides gates and approvals only once the owner allows it.
+SCHEMA_V27 = """
+CREATE TABLE flow_definitions (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  digest TEXT NOT NULL,
+  source TEXT NOT NULL,
+  canonical TEXT NOT NULL,
+  state TEXT NOT NULL CHECK (state IN ('proposed', 'approved', 'rejected', 'retired', 'revoked')),
+  approved_digest TEXT,
+  proposed_by_kind TEXT NOT NULL,
+  proposed_by_id TEXT NOT NULL,
+  decided_by TEXT,
+  decided_at REAL,
+  note TEXT,
+  next_run_at REAL,
+  created_at REAL NOT NULL,
+  UNIQUE (name, digest)
+);
+CREATE INDEX flow_definitions_by_name ON flow_definitions (name, state);
+CREATE TABLE flow_runs (
+  id TEXT PRIMARY KEY,
+  definition_id TEXT NOT NULL REFERENCES flow_definitions (id),
+  conversation_id TEXT NOT NULL REFERENCES conversations (id),
+  inputs TEXT NOT NULL,
+  started_by_kind TEXT NOT NULL,
+  started_by_id TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('running', 'done', 'failed', 'cancelled')),
+  reason TEXT,
+  created_at REAL NOT NULL,
+  updated_at REAL NOT NULL,
+  ended_at REAL
+);
+CREATE INDEX flow_runs_by_status ON flow_runs (status, created_at);
+CREATE TABLE flow_steps (
+  run_id TEXT NOT NULL REFERENCES flow_runs (id),
+  step_id TEXT NOT NULL,
+  kind TEXT NOT NULL CHECK (kind IN ('task', 'check', 'gate', 'notify')),
+  position INTEGER NOT NULL,
+  state TEXT NOT NULL CHECK (state IN
+    ('pending', 'running', 'checking', 'waiting', 'passed', 'failed', 'cancelled')),
+  attempt INTEGER NOT NULL DEFAULT 0,
+  task_id TEXT REFERENCES tasks (id),
+  decision TEXT CHECK (decision IN ('approve', 'reject')),
+  decided_by TEXT,
+  note TEXT,
+  detail TEXT,
+  updated_at REAL NOT NULL,
+  PRIMARY KEY (run_id, step_id)
+);
+CREATE UNIQUE INDEX flow_steps_by_task ON flow_steps (task_id) WHERE task_id IS NOT NULL;
+CREATE TABLE flow_runners (
+  id TEXT PRIMARY KEY,
+  host TEXT NOT NULL,
+  token_sha TEXT NOT NULL UNIQUE,
+  revoked INTEGER NOT NULL DEFAULT 0 CHECK (revoked IN (0, 1)),
+  created_at REAL NOT NULL,
+  last_seen_at REAL
+);
+CREATE TABLE flow_checks (
+  id TEXT PRIMARY KEY,
+  run_id TEXT NOT NULL REFERENCES flow_runs (id),
+  step_id TEXT NOT NULL,
+  attempt INTEGER NOT NULL,
+  host TEXT NOT NULL,
+  state TEXT NOT NULL CHECK (state IN ('queued', 'running', 'passed', 'failed', 'refused', 'cancelled')),
+  runner_id TEXT REFERENCES flow_runners (id),
+  exit_code INTEGER,
+  output TEXT,
+  timeout REAL NOT NULL,
+  created_at REAL NOT NULL,
+  claimed_at REAL,
+  finished_at REAL,
+  UNIQUE (run_id, step_id, attempt)
+);
+CREATE INDEX flow_checks_queued ON flow_checks (host, created_at) WHERE state = 'queued';
+ALTER TABLE devices ADD COLUMN decides_gates INTEGER NOT NULL DEFAULT 0 CHECK (decides_gates IN (0, 1))
+"""
+# Schema 29 enrolls native Grok, Gemini CLI, Cursor, Pi and Devin sessions through the shared provider
+# registry. The constraint-widening migration (WIDEN) preserves every binding, conversation and delivery.
+SCHEMA_V29 = ""
 # A delivery `d` some path ended because it took the delivery for a request: the deadline sweep (failed or
 # uncertain), the delivery window's end of a read, unanswered one, or a retire's end of one (both failed).
 # Other ends, such as REREGISTERED, are any delivery's. Its arguments: REQUEST_EXPIRED, READ_UNANSWERED,
@@ -588,7 +746,8 @@ WIDEN = {
     7: (V6_PROVIDERS, V7_PROVIDERS),
     13: (V7_PROVIDERS, V13_PROVIDERS),
     14: (V13_PROVIDERS, V14_PROVIDERS),
-    22: (V14_PROVIDERS, PROVIDER_SQL),
+    22: (V14_PROVIDERS, V22_PROVIDERS),
+    29: (V22_PROVIDERS, PROVIDER_SQL),
 }
 # CHECK constraints a step widens in place, as (table, before, after): SQLite cannot alter a CHECK, and a
 # rebuild would rewrite every foreign key that names the table.
@@ -644,7 +803,55 @@ MIGRATIONS = {
     22: SCHEMA_V22,
     23: SCHEMA_V23,
     24: SCHEMA_V24,
+    25: SCHEMA_V25,
+    26: SCHEMA_V26,
+    27: SCHEMA_V27,
+    29: SCHEMA_V29,
 }
+# Schema 28: spawned workers (spawns.py), a session or the owner asking a host's waker to start a new headless
+# session, and the hosts whose wakers take such requests. Schema 27 is the flows feature's, on its own branch:
+# until it merges, step 27 is empty here, and once it does its own entry stands and this default does nothing.
+SCHEMA_V28 = """
+CREATE TABLE spawns (
+  id TEXT PRIMARY KEY,
+  requester_kind TEXT NOT NULL CHECK (requester_kind IN ('user', 'binding')),
+  requester_id TEXT NOT NULL,
+  host TEXT NOT NULL,
+  runtime TEXT NOT NULL CHECK (runtime IN ('claude', 'codex')),
+  workspace TEXT NOT NULL,
+  model TEXT,
+  title TEXT NOT NULL,
+  task TEXT NOT NULL,
+  done_when TEXT NOT NULL,
+  state TEXT NOT NULL CHECK (state IN ('awaiting_approval', 'requested', 'claimed', 'starting', 'registered',
+    'released', 'failed', 'expired')),
+  reason TEXT,
+  token_sha TEXT UNIQUE,
+  native_id TEXT,
+  binding_id TEXT REFERENCES session_bindings (id),
+  task_id TEXT REFERENCES tasks (id),
+  conversation_id TEXT REFERENCES conversations (id),
+  pid INTEGER,
+  release_requested_at REAL,
+  release_reason TEXT,
+  created_at REAL NOT NULL,
+  updated_at REAL NOT NULL,
+  expires_at REAL,
+  claimed_at REAL,
+  started_at REAL,
+  registered_at REAL,
+  ended_at REAL
+);
+CREATE INDEX spawns_by_host ON spawns (host, state, created_at);
+CREATE INDEX spawns_by_requester ON spawns (requester_kind, requester_id, created_at);
+CREATE TABLE spawn_hosts (
+  host TEXT PRIMARY KEY,
+  seen_at REAL NOT NULL,
+  policy TEXT NOT NULL
+)
+"""
+MIGRATIONS.setdefault(27, "")
+MIGRATIONS[28] = SCHEMA_V28
 # Steps that rewrite existing rows after their schema change: the Store method to run.
 REWRITES = {
     10: "_add_envelopes",
@@ -852,8 +1059,9 @@ class Actor:
 
 @dataclass(frozen=True)
 class Declared:
-    """Who a caller says it is: the client (claude, codex, opencode, antigravity, host:<unit>) and the
-    orchestrator session it runs under. Recorded for attribution, never checked, so nothing is gated on it."""
+    """Who a caller says it is: the client (claude, codex, opencode, antigravity, grok, gemini, cursor, pi,
+    devin, host:<unit>) and the orchestrator session it runs under. Recorded for attribution, never
+    checked, so nothing is gated on it."""
 
     client: str
     orch: str | None = None
@@ -879,6 +1087,7 @@ class Binding:
     active: bool
     heartbeat_at: float | None
     created_at: float
+    last_activity_at: float
     expiries: int = 0  # deliveries closed unread in a row since the session last read
     held_at: float | None = None  # nothing is handed out while set
     adapter: dict[str, Any] | None = None  # what its adapter reported at registration
@@ -890,7 +1099,8 @@ class Binding:
 
     @property
     def last_contact(self) -> float:
-        return max(self.created_at, self.heartbeat_at if self.heartbeat_at is not None else self.created_at)
+        heartbeat = self.created_at if self.heartbeat_at is None else self.heartbeat_at
+        return max(self.last_activity_at, heartbeat)
 
     @property
     def takes_tasks(self) -> bool:
@@ -964,6 +1174,8 @@ class Member:
     idle: bool = False
     send_modes: tuple[str, ...] = ()
     declared: Declared | None = None
+    expired: bool = False
+    last_activity_at: float | None = None
 
 
 @dataclass(frozen=True)
@@ -1108,7 +1320,7 @@ def version_key(version: str) -> tuple[int, ...]:
 
 
 # Each runtime's key in what an adapter reports at registration (`adapter.runtime`).
-RUNTIME_KEYS = {"claude": "claude_code", "codex": "codex"}
+RUNTIME_KEYS = {"claude": "claude_code", "codex": "codex", "grok": "grok"}
 
 
 def runtime_of(binding: Binding) -> tuple[str, str] | None:
@@ -1564,8 +1776,11 @@ class Store:
             # Admission treats auto as always takeable; this is what makes that true.
             raise Invalid("send_modes must be a list that includes auto")
         delivery = capabilities.get("delivery", "wake")
-        if delivery not in ("wake", "on_demand") or (delivery == "on_demand" and provider != "antigravity"):
-            raise Invalid("delivery must be wake, or on_demand for Antigravity")
+        if delivery not in ("wake", "on_demand") or (
+            delivery == "on_demand" and provider not in PULL_PROVIDERS
+        ):
+            pull = ", ".join(sorted(PULL_PROVIDERS))
+            raise Invalid(f"delivery must be wake, or on_demand for a pull runtime ({pull})")
         if delivery == "on_demand" and capabilities.get(REWAKE_CAPABILITY) == "verified":
             raise Invalid("an on_demand binding cannot declare a re-wake route")
         token = secrets.token_urlsafe(32)
@@ -1605,6 +1820,7 @@ class Store:
                     ),
                 )
                 binding_id = cast(str, row["id"])
+                self._note_activity(db, binding_id)
                 self._name_direct_conversations(db, binding_id, title)
                 # What the old lease had in flight: to a session that declared a re-wake route it was handed
                 # over as a fixed wake line and not read (a read is its own step), so it waits for the new
@@ -1614,7 +1830,11 @@ class Store:
                     (binding_id, *INFLIGHT),
                 ).fetchall()
                 unread = previous is not None and previous.capabilities.get(REWAKE_CAPABILITY) == "verified"
+                from . import handoffs
+
                 for delivery in stale:
+                    if handoffs.delivery_in_custody(db, delivery["id"]):
+                        continue
                     handed = self._delivery(db, delivery["id"])
                     if unread and not is_request(db, handed.message_id):
                         self.requeue_unanswered(db, handed.id, REQUEUED_UNREAD)
@@ -1687,15 +1907,15 @@ class Store:
         )
 
     def retitle_binding(self, binding: Binding, title: str) -> tuple[Binding, list[str]]:
-        """Rename a session under its current lease, as its runtime now names it. Only the title changes,
-        with the direct conversations named after it: the lease, token, turn reading and deliveries stay,
-        and messages already sent keep the envelopes they were written with. A title another active session
-        also has is taken, as a registration takes it. Returns the binding and the ids of the other active
-        sessions whose title is the same without case."""
+        """Rename a session under its current lease and rename its direct conversations. Returns the
+        binding and any other addressable sessions with the same title without case."""
         if binding.provider not in (*ADAPTER_PROVIDERS, "mock"):
             raise Invalid(f"the {binding.provider} member's title is set by the add-on's options")
         with self._write() as db:
             self._check_title(db, binding.provider, title)
+            changed = db.execute(
+                "SELECT 1 FROM session_bindings WHERE id = ? AND title IS NOT ?", (binding.id, title)
+            ).fetchone()
             renamed = db.execute(
                 "UPDATE session_bindings SET title = ?"
                 " WHERE id = ? AND active = 1 AND lease_generation = ? AND token_sha NOT LIKE ?",
@@ -1703,13 +1923,15 @@ class Store:
             ).rowcount
             if not renamed:
                 raise Forbidden("unknown or superseded adapter token")
+            if changed is not None:
+                self._note_activity(db, binding.id)
             self._name_direct_conversations(db, binding.id, title)
             # The title is no active session's id, so this is the same title without case.
-            others = [b for b in self._active_bindings(db) if b.id != binding.id]
+            others = [b for b in self._active_bindings(db, state="available") if b.id != binding.id]
             shared = [b.id for b in match_sessions(others, title, fold=True)]
             return self._binding(db, binding.id), shared
 
-    def _isolated(self, db: sqlite3.Connection, step: Callable[[], None], what: str) -> None:
+    def _isolated(self, db: sqlite3.Connection, step: Callable[[], None], what: str) -> bool:
         """Run a step inside the current transaction behind a savepoint: it commits with the transaction, and
         if it fails only its own writes and events are undone, the failure is logged and the rest stands."""
         pending = len(self._pending)
@@ -1720,7 +1942,10 @@ class Store:
             db.execute("ROLLBACK TO isolated")
             del self._pending[pending:]
             log.exception("%s failed; the rest of its transaction stands", what)
+            db.execute("RELEASE isolated")
+            return False
         db.execute("RELEASE isolated")
+        return True
 
     def _enqueue(
         self,
@@ -1736,6 +1961,11 @@ class Store:
         queue, or checked again where it already waits. Each is admitted against what the target declares
         now. A new delivery that fails raises; an existing one ends `failed` with the reason and whatever
         produced it (a task, a scheduled send) records that. Returns whether it is queued."""
+        if delivery_id is not None:
+            from . import handoffs
+
+            if handoffs.delivery_in_custody(db, delivery_id):
+                return False
         message = self._message(db, message_id)
         conversation = self._conversation(db, message.conversation_id)
         if conversation.kind == "notices":
@@ -1905,6 +2135,8 @@ class Store:
     def binding_state(self, db: sqlite3.Connection, binding: Binding, now: float) -> BindingState:
         if not binding.active:
             return "retired"
+        if self._expired(binding, now):
+            return "expired"
         if now - binding.last_contact < self._binding_idle_seconds:
             return "live"
         # A subscription can receive messages between authenticated connector calls.
@@ -1912,8 +2144,20 @@ class Store:
             return "live"
         return "idle"
 
+    @staticmethod
+    def _expired(binding: Binding, now: float) -> bool:
+        # The model and connector are broker-wide endpoints with their own availability rules.
+        return (
+            binding.active
+            and binding.provider in (*ADAPTER_PROVIDERS, "mock")
+            and now - binding.last_activity_at > SESSION_EXPIRY_SECONDS
+        )
+
+    def binding_expired(self, binding: Binding) -> bool:
+        return self._expired(binding, self._now())
+
     def list_bindings(
-        self, *, state: Literal["live", "idle"] | None = None, older_than_days: int | None = None
+        self, *, state: DiscoveryState | None = None, older_than_days: int | None = None
     ) -> list[Binding]:
         """Registered bindings, with an optional discovery or cleanup view."""
         with self._read() as db:
@@ -1976,17 +2220,22 @@ class Store:
         self,
         db: sqlite3.Connection,
         *,
-        state: Literal["live", "idle"] | None = None,
+        state: DiscoveryState | Literal["available"] | None = None,
         older_than_days: int | None = None,
     ) -> list[Binding]:
         rows = db.execute("SELECT * FROM session_bindings WHERE active = 1 ORDER BY created_at, id")
         bindings = [self._binding_row(row) for row in rows]
         now = self._now()
+        wanted = ("live", "idle") if state == "available" else (state,)
         return [
             binding
             for binding in bindings
-            if (state is None or self.binding_state(db, binding, now) == state)
-            and (older_than_days is None or now - binding.last_contact > older_than_days * 86400)
+            if (state is None or self.binding_state(db, binding, now) in wanted)
+            and (
+                older_than_days is None
+                or now - (binding.last_activity_at if state == "expired" else binding.last_contact)
+                > older_than_days * 86400
+            )
         ]
 
     def highest_adapter_version(self) -> str:
@@ -2005,6 +2254,30 @@ class Store:
     def heartbeat(self, binding_id: str) -> None:
         with self._write() as db:
             db.execute("UPDATE session_bindings SET heartbeat_at = ? WHERE id = ?", (self._now(), binding_id))
+
+    def _note_activity(self, db: sqlite3.Connection, binding_id: str, *, at: float | None = None) -> None:
+        if SCHEMA_VERSION < 25:
+            return
+        now = self._now() if at is None else at
+        stale = db.execute(
+            "SELECT * FROM session_bindings WHERE id = ? AND active = 1"
+            " AND COALESCE(last_activity_at, created_at) < ?",
+            (binding_id, now - SESSION_EXPIRY_SECONDS),
+        ).fetchone()
+        if stale is not None:
+            from . import handoffs
+
+            handoffs.capture_expired(self, db, self._binding_row(stale), now)
+        db.execute(
+            "UPDATE session_bindings SET last_activity_at = MAX(COALESCE(last_activity_at, created_at), ?)"
+            " WHERE id = ? AND active = 1",
+            (now, binding_id),
+        )
+
+    def note_binding_activity(self, binding: Binding) -> None:
+        with self._write() as db:
+            self._require_lease(db, binding.id, binding.lease_generation)
+            self._note_activity(db, binding.id)
 
     def note_declared(self, binding: Binding, declared: Declared | None) -> Binding:
         """Record what a call declares when it differs from what the binding holds. A call that declares
@@ -2198,10 +2471,11 @@ class Store:
         or at its last one is refused, and so is one the wake ladder still closes first, since its session
         has not read it. Returns the deadline that holds now (`_request_deadline`)."""
         with self._write() as db:
-            self._require_lease(db, binding_id, lease_generation)
+            binding = self._require_lease(db, binding_id, lease_generation)
             delivery = self._delivery(db, delivery_id)
             if delivery.binding_id != binding_id:
                 raise Forbidden("delivery belongs to another session")
+            self._require_delivery_access(db, binding, delivery.id)
             if not is_request(db, delivery.message_id):
                 raise Invalid("only a service's request has an answer deadline")
             answer_by = cast(
@@ -2262,17 +2536,21 @@ class Store:
         return request_deadline(row["answer_by"], ladder)
 
     def close_gone_deliveries(self) -> int:
-        """End every open delivery past the delivery window. A queued or in-flight one ends when its session
-        has been gone that long too: no contact from the session, and no change to the delivery; a queued one
-        ends `failed`, one in flight `uncertain`. Each end has its reason, so the sender hears of it and a
-        task assignment settles. Measuring from the delivery too gives a new message to a long-idle session
-        the whole window to be claimed. A service request the session read and never answered ends at its
-        deadline (`expire_requests`), which an extension moves, not by how long ago it was read. Returns
-        how many it closed."""
+        """Close stale deliveries to endpoints outside the session expiry policy.
+
+        Both the last contact and the last delivery change must be past the window.
+        Queued deliveries fail and in-flight ones become uncertain. The sender receives
+        the reason. A service request already read keeps its own deadline.
+        """
         window = self._delivery_gone_seconds
         marks = ", ".join("?" * (1 + len(INFLIGHT)))
-        joined = "FROM deliveries d"
-        past = f"WHERE d.state IN ({marks}) AND d.updated_at <= ?"
+        joined = "FROM deliveries d JOIN session_bindings b ON b.id = d.binding_id"
+        past = f"WHERE d.state IN ({marks}) AND d.updated_at <= ? AND {untransferred_delivery()}"
+        # A short disconnect must not settle an assignment before the session can
+        # return or its work can be transferred. Service and wake deadlines still apply.
+        if SCHEMA_VERSION >= 25:
+            native = ", ".join(f"'{p}'" for p in (*ADAPTER_PROVIDERS, "mock"))
+            past += f" AND NOT (b.active = 1 AND b.provider IN ({native}))"
         with self._read() as db:
             cutoff = self._now() - window
             if (
@@ -2287,8 +2565,7 @@ class Store:
             now = self._now()
             rows = db.execute(
                 "SELECT d.id AS gone_delivery, d.state AS gone_state, d.message_id AS gone_message,"
-                f" b.* {joined}"
-                f" JOIN session_bindings b ON b.id = d.binding_id {past} ORDER BY d.seq",
+                f" b.* {joined} {past} ORDER BY d.seq",
                 ("queued", *INFLIGHT, now - window),
             ).fetchall()
             for row in rows:
@@ -2308,19 +2585,23 @@ class Store:
                 closed += 1
         return closed
 
-    def _retire_binding(self, db: sqlite3.Connection, actor: Actor, binding_id: str) -> None:
+    def _retire_binding(
+        self, db: sqlite3.Connection, actor: Actor, binding_id: str, reason: str = OWNER_RETIRED
+    ) -> None:
         """Every open delivery to a retired session ends: queued is cancelled, in flight uncertain, and a
-        request it read and never answered failed, since no answer can come now."""
+        request it read and never answered failed, since no answer can come now. `reason` says why each
+        ended; a spawned worker that stopped gives its own."""
         rows = db.execute(
             "SELECT d.id, d.state FROM deliveries d JOIN messages m ON m.id = d.message_id"
             " WHERE d.binding_id = ?"
-            f" AND (d.state IN ('queued', 'dispatching', 'accepted') OR {UNANSWERED_READ})",
+            f" AND (d.state IN ('queued', 'dispatching', 'accepted') OR {UNANSWERED_READ})"
+            f" AND {untransferred_delivery()}",
             (binding_id,),
         ).fetchall()
         ends: dict[str, DeliveryState] = {"queued": "cancelled", "consumed": "failed"}
         for row in rows:
             to_state = ends.get(row["state"], "uncertain")
-            self._set_state(db, row["id"], to_state, None, actor, reason=OWNER_RETIRED)
+            self._set_state(db, row["id"], to_state, None, actor, reason=reason)
         db.execute("UPDATE session_bindings SET active = 0 WHERE id = ?", (binding_id,))
 
     def get_binding(self, binding_id: str) -> Binding:
@@ -2335,6 +2616,8 @@ class Store:
 
     @staticmethod
     def _binding_row(row: sqlite3.Row) -> Binding:
+        # Earlier migrations read bindings before the activity column exists.
+        activity = row["last_activity_at"] if "last_activity_at" in row.keys() else None  # noqa: SIM118
         return Binding(
             id=row["id"],
             provider=row["provider"],
@@ -2347,6 +2630,7 @@ class Store:
             active=bool(row["active"]),
             heartbeat_at=row["heartbeat_at"],
             created_at=row["created_at"],
+            last_activity_at=row["created_at"] if activity is None else activity,
             expiries=row["expiries"],
             held_at=row["held_at"],
             adapter=json.loads(row["adapter"]) if row["adapter"] else None,
@@ -2407,13 +2691,16 @@ class Store:
                 return before, False
             db.execute("UPDATE session_bindings SET turn_seq = ? WHERE id = ?", (seq, binding_id))
         kept = waiting_for if state == "waiting" else None
+        holding, held = state in HOLDS_QUEUE, before.turn_state in HOLDS_QUEUE
         if (state, kept) != (before.turn_state, before.turn_waiting_for):
+            at = self._now()
             db.execute(
                 "UPDATE session_bindings SET turn_state = ?, turn_waiting_for = ?, turn_state_at = ?"
                 " WHERE id = ?",
-                (state, kept, self._now(), binding_id),
+                (state, kept, at, binding_id),
             )
-        holding, held = state in HOLDS_QUEUE, before.turn_state in HOLDS_QUEUE
+            if seq is not None and (holding or (held and state == "idle")):
+                self._note_activity(db, binding_id, at=at)
         if holding:
             db.execute(
                 "UPDATE session_bindings SET turn_request_began_at = COALESCE(turn_request_began_at, ?)"
@@ -2576,6 +2863,8 @@ class Store:
     def status(self, since: float) -> dict[str, Any]:
         """Counts and timings for the owner's status page, with no message text: every binding ever
         registered, every conversation, and the messages and deliveries posted since `since`."""
+        from . import handoffs
+
         open_states = ("queued", *INFLIGHT)
         marks = ", ".join("?" * len(open_states))
         with self._read() as db:
@@ -2595,30 +2884,36 @@ class Store:
             ):
                 by_state.setdefault(row["binding_id"], {})[row["state"]] = row["n"]
             now = self._now()
-            sessions = [
-                {
-                    "id": row["id"],
-                    "provider": row["provider"],
-                    "claude_frontend": (
-                        row["claude_frontend"] if row["claude_frontend"] in ("desktop", "cli") else None
-                    ),
-                    "title": row["title"],
-                    "workspace": row["workspace"],
-                    "active": bool(row["active"]),
-                    "idle": self.binding_state(db, self._binding_row(row), now) == "idle",
-                    "heartbeat_at": row["heartbeat_at"],
-                    "created_at": row["created_at"],
-                    "expiries": row["expiries"],
-                    "held_at": row["held_at"],
-                    "messages": sent.get(row["id"], (0, None))[0],
-                    "last_message_at": sent.get(row["id"], (0, None))[1],
-                    "deliveries": by_state.get(row["id"], {}),
-                }
-                for row in db.execute(
-                    "SELECT *, CASE WHEN provider = 'claude' THEN json_extract(adapter, '$.claude_frontend') "
-                    "END AS claude_frontend FROM session_bindings ORDER BY created_at, id"
+            session_handoffs = handoffs.counts(db)
+            sessions = []
+            for row in db.execute(
+                "SELECT *, CASE WHEN provider = 'claude' THEN json_extract(adapter, '$.claude_frontend') "
+                "END AS claude_frontend FROM session_bindings ORDER BY created_at, id"
+            ):
+                binding = self._binding_row(row)
+                state = self.binding_state(db, binding, now)
+                sessions.append(
+                    {
+                        "id": row["id"],
+                        "provider": row["provider"],
+                        "claude_frontend": (
+                            row["claude_frontend"] if row["claude_frontend"] in ("desktop", "cli") else None
+                        ),
+                        "title": row["title"],
+                        "workspace": row["workspace"],
+                        "active": bool(row["active"]),
+                        "idle": state == "idle",
+                        "expired": state == "expired",
+                        "last_activity_at": binding.last_activity_at,
+                        "heartbeat_at": row["heartbeat_at"],
+                        "created_at": row["created_at"],
+                        "expiries": row["expiries"],
+                        "held_at": row["held_at"],
+                        "messages": sent.get(row["id"], (0, None))[0],
+                        "last_message_at": sent.get(row["id"], (0, None))[1],
+                        "deliveries": by_state.get(row["id"], {}),
+                    }
                 )
-            ]
             members: dict[str, list[str]] = {}
             for row in db.execute("SELECT conversation_id, member_kind, member_id FROM conversation_members"):
                 kind = (
@@ -2632,6 +2927,7 @@ class Store:
                     "id": row["id"],
                     "kind": row["kind"],
                     "title": row["title"],
+                    "dm_binding_id": row["dm_binding_id"],
                     "mode": row["mode"],
                     "paused": bool(row["paused"]),
                     "archived": bool(row["archived"]),
@@ -2647,7 +2943,8 @@ class Store:
                     " (SELECT MAX(created_at) FROM messages m WHERE m.conversation_id = c.id)"
                     "  AS last_message_at,"
                     " (SELECT COUNT(*) FROM deliveries d JOIN messages m ON m.id = d.message_id"
-                    f"  WHERE m.conversation_id = c.id AND d.state IN ({marks})) AS open"
+                    f"  WHERE m.conversation_id = c.id AND d.state IN ({marks})"
+                    f" AND {untransferred_delivery()}) AS open"
                     " FROM conversations c ORDER BY c.created_at, c.id",
                     open_states,
                 )
@@ -2707,7 +3004,7 @@ class Store:
                     "SELECT d.id, d.state, d.updated_at, d.binding_id, d.rewakes, d.wakes_sent,"
                     " d.wake_due_at, m.created_at AS posted_at,"
                     " m.conversation_id FROM deliveries d JOIN messages m ON m.id = d.message_id"
-                    f" WHERE d.state IN ({marks}) ORDER BY d.updated_at",
+                    f" WHERE d.state IN ({marks}) AND {untransferred_delivery()} ORDER BY d.updated_at",
                     open_states,
                 )
             ]
@@ -2723,6 +3020,7 @@ class Store:
             ]
         return {
             "sessions": sessions,
+            "session_handoffs": session_handoffs,
             "conversations": conversations,
             "messages": messages,
             "deliveries": deliveries,
@@ -2897,7 +3195,9 @@ class Store:
 
     def _addressed(self, db: sqlite3.Connection, sender: str, to: str) -> Binding:
         """The one active session a request names, by id in either form or by title as typed."""
-        sessions = [b for b in self._active_bindings(db) if b.provider in ADAPTER_PROVIDERS]
+        sessions = [
+            b for b in self._active_bindings(db, state="available") if b.provider in ADAPTER_PROVIDERS
+        ]
         found = match_sessions(sessions, to)
         listed = f"GET /api/service/{sender}/sessions lists the sessions"
         if not found:
@@ -2937,7 +3237,8 @@ class Store:
             for row in db.execute(
                 "SELECT m.id FROM messages m JOIN deliveries d ON d.message_id = m.id"
                 f" WHERE m.conversation_id = ? AND {IS_REQUEST} AND d.binding_id = ?"
-                f" AND d.state IN ({marks}) AND (d.answer_by IS NULL OR d.answer_by > ?) ORDER BY d.seq",
+                f" AND d.state IN ({marks}) AND (d.answer_by IS NULL OR d.answer_by > ?)"
+                f" AND {untransferred_delivery()} ORDER BY d.seq",
                 (conversation_id, binding_id, *ANSWERABLE, self._now()),
             ).fetchall()
         ]
@@ -2952,6 +3253,8 @@ class Store:
             raise Stopped(
                 f"{self.owner_name} stopped {conversation.owner}'s requests here; nothing is answered"
             )
+        if self.binding_expired(self._binding(db, actor.id)):
+            raise Conflict("the session's open requests are being handed off")
         open_ids = self._open_requests(db, conversation.id, actor.id)
         if parent_id is not None:
             if parent_id in open_ids:
@@ -3163,11 +3466,12 @@ class Store:
                 (row["id"], sender, start, limit + 1),
             ).fetchall()
             page, more = found[:limit], len(found) > limit
-            if page:
+            if page and page[-1]["seq"] > row["read_seq"]:
                 db.execute(
                     "UPDATE conversations SET read_seq = MAX(read_seq, ?) WHERE id = ?",
                     (page[-1]["seq"], row["id"]),
                 )
+                self._note_activity(db, binding_id)
             read_to = db.execute("SELECT read_seq FROM conversations WHERE id = ?", (row["id"],)).fetchone()[
                 0
             ]
@@ -3197,8 +3501,10 @@ class Store:
                 raise Forbidden("only the owner adds members")
             if conversation.archived:
                 raise Forbidden(REMOVED)
-            if not self._binding(db, binding_id).active:
+            binding = self._binding(db, binding_id)
+            if not binding.active:
                 raise Invalid(f"binding {binding_id} is not active")
+            self._require_available_recipient(binding, self._now())
             db.execute(
                 "INSERT OR IGNORE INTO conversation_members VALUES (?, 'binding', ?, 'session')",
                 (conversation_id, binding_id),
@@ -3295,18 +3601,19 @@ class Store:
     ) -> None:
         """Tell each active member session the owner removed the group, so none of them is left
         waiting on a reply that cannot come. The notice is delivered and wakes like any message."""
-        targets = tuple(
-            row["member_id"]
+        at = self._now()
+        bindings = (
+            self._binding_row(row)
             for row in db.execute(
-                "SELECT m.member_id FROM conversation_members m JOIN session_bindings b ON b.id = m.member_id"
+                "SELECT b.* FROM conversation_members m JOIN session_bindings b ON b.id = m.member_id"
                 " WHERE m.conversation_id = ? AND m.member_kind = 'binding' AND b.active = 1"
                 " AND b.id != ? ORDER BY m.member_id",
                 (conversation.id, BROKER_BINDING_ID),
             )
         )
+        targets = tuple(binding.id for binding in bindings if not self._expired(binding, at))
         if not targets:
             return
-        at = self._now()
         running = before is not None and before.active and at < before.expires_at
         text = f"{conversation.owner} archived {conversation.title} at {utc_iso(at)}."
         if running and before is not None:
@@ -3373,18 +3680,23 @@ class Store:
                     members.append(Member(actor.kind, actor.id, actor.id, None, True))
                     continue
                 binding = self._binding(db, actor.id)
+                state = self.binding_state(db, binding, now)
+                expired = state == "expired"
                 members.append(
                     Member(
                         actor.kind,
                         actor.id,
                         binding.title,
                         binding.provider,
-                        binding.active,
-                        binding.adapter,
-                        adapter_behind(binding, highest),
-                        self.binding_state(db, binding, now) == "idle",
-                        binding.send_modes,
-                        binding.declared,
+                        # Existing clients use active for name resolution.
+                        active=binding.active and not expired,
+                        adapter=binding.adapter,
+                        adapter_behind=adapter_behind(binding, highest),
+                        idle=state == "idle",
+                        send_modes=binding.send_modes,
+                        declared=binding.declared,
+                        expired=expired,
+                        last_activity_at=binding.last_activity_at,
                     )
                 )
             return members
@@ -3498,6 +3810,9 @@ class Store:
             message = self._message_row(existing)
             deliveries = self._deliveries_for(db, message.id)
             return PostResult(message, deliveries, False, _owner_only(conversation, actor, deliveries))
+        now = self._now()
+        for binding_id in targets:
+            self._require_available_recipient(self._binding(db, binding_id), now)
         answering = self._take_answer(db, conversation, actor, parent_id) if answers else None
         if actor.kind == "binding" and self._binding(db, actor.id).proxy_only:
             if parent_id is None or targets:
@@ -3517,6 +3832,10 @@ class Store:
             self._check_reaches_someone(db, conversation, actor)
         if actor.kind == "binding" and targets:
             self._check_peer_message(db, conversation, actor, targets, parent, root_id, depth, text)
+        if actor.kind == "binding" and parent_id is not None and not targets and not answers:
+            from . import handoffs
+
+            handoffs.answer(self, db, actor, parent_id, text)
         result = self._insert_message(
             db,
             actor,
@@ -3565,7 +3884,13 @@ class Store:
             for m in self._members(db, conversation.id)
             if m.kind == "binding" and m.id not in (actor.id, BROKER_BINDING_ID)
         ]
-        here = ", ".join(f"{b.title} ({reply_id(b.id)})" for b in others if b.active) or "none"
+        now = self._now()
+        here = (
+            ", ".join(
+                f"{b.title} ({reply_id(b.id)})" for b in others if b.active and not self._expired(b, now)
+            )
+            or "none"
+        )
         if conversation.owner != self.owner:
             raise NoRecipient(
                 f"{conversation.owner} reads nothing in its notices, so this message would reach nobody."
@@ -3637,6 +3962,8 @@ class Store:
         if notice is not None:
             payload["notice"] = notice
         self._append(db, conversation_id, "message.accepted", actor, message_id, payload)
+        if actor.kind == "binding" and actor.id != BROKER_BINDING_ID:
+            self._note_activity(db, actor.id, at=now)
         for binding_id in targets:
             self._enqueue(db, message_id, binding_id)
         message = self._message(db, message_id)
@@ -4015,6 +4342,10 @@ class Store:
             stopped_reason=row["stopped_reason"],
         )
 
+    def _require_available_recipient(self, binding: Binding, now: float) -> None:
+        if self._expired(binding, now):
+            raise NoRecipient(f"{binding.title!r} has aged out. Its adapter can resume the session.")
+
     def _resolve_recipients(
         self,
         db: sqlite3.Connection,
@@ -4206,12 +4537,19 @@ class Store:
             # out and what waited behind it is the head now.
             now = self._now()
             self._expire_requests(db, now, binding_id)
-            if binding.held_at is not None or runtime_hold(db, binding) is not None:
+            if (
+                self._expired(binding, now)
+                or binding.held_at is not None
+                or runtime_hold(db, binding) is not None
+            ):
                 return None
             row = self._next_queued(db, binding_id)
             if row is None:
                 return None
-            rows = db.execute(INFLIGHT_STATES_BY_BINDING, (binding_id, *INFLIGHT)).fetchall()
+            rows = db.execute(
+                f"{INFLIGHT_STATES_BY_BINDING} AND {untransferred_delivery()} GROUP BY d.state",
+                (binding_id, *INFLIGHT),
+            ).fetchall()
             in_flight = {r["state"] for r in rows}
             if not may_claim(
                 row["mode"],
@@ -4247,7 +4585,8 @@ class Store:
             db.execute(
                 f"SELECT d.id, d.message_id, m.mode, m.conversation_id, {IS_REQUEST} AS request"
                 " FROM deliveries d JOIN messages m ON m.id = d.message_id"
-                " WHERE d.binding_id = ? AND d.state = 'queued' ORDER BY d.seq LIMIT 1",
+                " WHERE d.binding_id = ? AND d.state = 'queued'"
+                f" AND {untransferred_delivery()} ORDER BY d.seq LIMIT 1",
                 (binding_id,),
             ).fetchone(),
         )
@@ -4274,7 +4613,8 @@ class Store:
                 raise Forbidden("only the owner stops a conversation")
             rows = db.execute(
                 "SELECT d.id FROM deliveries d JOIN messages m ON m.id = d.message_id"
-                " WHERE m.conversation_id = ? AND d.state = 'queued' ORDER BY d.seq",
+                " WHERE m.conversation_id = ? AND d.state = 'queued'"
+                f" AND {untransferred_delivery()} ORDER BY d.seq",
                 (conversation_id,),
             ).fetchall()
             return [
@@ -4319,6 +4659,10 @@ class Store:
                     if payload["to_message_id"] == copy.id:
                         disposition = payload["disposition"]
                 return RedirectResult(source, copy, self._deliveries_for(db, copy.id)[0], disposition, False)
+            from . import handoffs
+
+            if handoffs.delivery_in_custody(db, source.id):
+                raise Conflict("this delivery is in the expiry handoff")
             if source.state != expected_state:
                 raise Conflict(f"delivery {delivery_id} is {source.state}, not {expected_state}")
             target = self._binding(db, to_binding_id)
@@ -4376,6 +4720,12 @@ class Store:
             )
         return binding
 
+    def _require_delivery_access(self, db: sqlite3.Connection, binding: Binding, delivery_id: str) -> None:
+        from . import handoffs
+
+        if self.binding_expired(binding) or handoffs.delivery_in_custody(db, delivery_id):
+            raise Conflict("this delivery is in the expiry handoff")
+
     def _transition(
         self,
         db: sqlite3.Connection,
@@ -4390,6 +4740,7 @@ class Store:
         current = self._delivery(db, delivery_id)
         if current.binding_id != binding_id:
             raise Forbidden("delivery belongs to another session")
+        self._require_delivery_access(db, binding, delivery_id)
         if current.lease_generation != lease_generation:
             raise Conflict("delivery was issued under another lease generation")
         if to_state == "responded" and binding.proxy_only:
@@ -4435,6 +4786,7 @@ class Store:
         before = self._delivery(db, delivery_id).state
         attempt_bump = 1 if to_state == "dispatching" else 0
         in_flight = to_state in INFLIGHT
+        at = self._now()
         db.execute(
             "UPDATE deliveries SET state = ?, attempt = attempt + ?,"
             " native_turn_id = COALESCE(?, native_turn_id),"
@@ -4448,7 +4800,7 @@ class Store:
                 attempt_bump,
                 native_turn_id,
                 lease_generation,
-                self._now(),
+                at,
                 reason,
                 in_flight,
                 in_flight,
@@ -4467,6 +4819,11 @@ class Store:
         if reason:
             payload["reason"] = reason
         self._append(db, message.conversation_id, "delivery.changed", actor, message.id, payload)
+        if to_state in READ_STATES and actor == Actor.binding(delivery.binding_id):
+            from . import handoffs
+
+            handoffs.acknowledge(db, delivery.binding_id, message.id, at)
+            self._note_activity(db, delivery.binding_id, at=at)
         if to_state in READ_STATES and before not in READ_STATES:
             self._record_read(db, delivery, message)
         elif to_state in FAILED_STATES and actor != message.actor:
@@ -4559,6 +4916,8 @@ class Store:
                 "UPDATE sender_notices SET reported_at = ? WHERE id = ?",
                 [(self._now(), row["id"]) for row in rows],
             )
+            if rows:
+                self._note_activity(db, binding_id)
         return [
             Receipt(
                 message_id=row["message_id"],
@@ -4590,10 +4949,13 @@ class Store:
         if bad or not states:
             raise Invalid(f"state must be a list of: {', '.join(DELIVERY_STATES)}")
         with self._read() as db:
+            if self.binding_expired(self._binding(db, binding_id)):
+                return []
             rows = db.execute(
                 "SELECT d.id, d.state, d.native_turn_id, d.message_id, m.conversation_id FROM deliveries d"
                 " JOIN messages m ON m.id = d.message_id"
-                f" WHERE d.binding_id = ? AND d.state IN ({', '.join('?' * len(states))}) ORDER BY d.seq",
+                f" WHERE d.binding_id = ? AND d.state IN ({', '.join('?' * len(states))})"
+                f" AND {untransferred_delivery()} ORDER BY d.seq",
                 (binding_id, *states),
             ).fetchall()
         return [dict(r) for r in rows]

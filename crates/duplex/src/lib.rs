@@ -6,6 +6,7 @@ pub mod cap;
 mod casefold;
 pub mod compat;
 pub mod config;
+pub mod flow;
 #[cfg(target_os = "linux")]
 pub mod gui;
 pub mod identity;

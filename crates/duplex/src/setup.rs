@@ -1,10 +1,13 @@
 //! `duplex setup`: takes a machine from nothing to a registered adapter. It writes
-//! `~/.duplex-chat/adapter.json` and registers `duplex mcp` as an MCP server with Claude Code
-//! and Codex, whichever are installed.
+//! `~/.duplex-chat/adapter.json` and registers `duplex mcp` as an MCP server with each runtime
+//! that is installed: through its own `mcp add` for Claude Code, Codex and Grok, and in its
+//! documented MCP config file for Gemini CLI, Cursor and Devin (docs/runtimes.md). Pi has no
+//! MCP client, so it is only reported.
 
-use crate::identity::default_codex_argv;
+use crate::identity::{default_codex_argv, default_home};
 use duplex_proto::BrokerClient;
-use serde_json::json;
+use serde_json::{Map, Value, json};
+use std::collections::HashMap;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -12,7 +15,8 @@ use std::time::Duration;
 
 pub const USAGE: &str = "\
 duplex setup --broker <url> [--enrollment-token <token>] [--poll-seconds <n>] [--no-claude] [--no-codex]
-             [--no-check] [--config <adapter.json>]
+             [--no-grok] [--no-gemini] [--no-cursor] [--no-pi] [--no-devin] [--no-check]
+             [--config <adapter.json>]
 
 The enrollment token is the broker's `enrollment_token` option. Prefer the DUPLEX_ENROLLMENT_TOKEN
 environment variable to the flag: a flag shows in the process list.";
@@ -24,8 +28,43 @@ pub struct Options {
     pub poll_seconds: Option<f64>,
     pub claude: bool,
     pub codex: bool,
+    pub grok: bool,
+    pub gemini: bool,
+    pub cursor: bool,
+    pub pi: bool,
+    pub devin: bool,
     pub check: bool,
     pub config: PathBuf,
+    pub files: McpFiles,
+}
+
+/// The MCP config files setup writes for the runtimes that have no `mcp add` it uses: each
+/// runtime's user-scope file, where its own documentation puts it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct McpFiles {
+    /// `~/.gemini/settings.json`, under `GEMINI_CLI_HOME` when it is set.
+    pub gemini: PathBuf,
+    /// `~/.cursor/mcp.json`.
+    pub cursor: PathBuf,
+    /// `$XDG_CONFIG_HOME/devin/mcp_config.json`, else `~/.config/devin/mcp_config.json`.
+    pub devin: PathBuf,
+}
+
+impl McpFiles {
+    pub fn from_env(env: &HashMap<String, String>, home: &Path) -> Self {
+        let set = |key: &str| env.get(key).filter(|v| !v.is_empty()).map(PathBuf::from);
+        Self {
+            gemini: set("GEMINI_CLI_HOME")
+                .unwrap_or_else(|| home.to_path_buf())
+                .join(".gemini")
+                .join("settings.json"),
+            cursor: home.join(".cursor").join("mcp.json"),
+            devin: set("XDG_CONFIG_HOME")
+                .unwrap_or_else(|| home.join(".config"))
+                .join("devin")
+                .join("mcp_config.json"),
+        }
+    }
 }
 
 /// Reads the arguments; `env_token` is `DUPLEX_ENROLLMENT_TOKEN`.
@@ -40,8 +79,14 @@ pub fn parse(
         poll_seconds: None,
         claude: true,
         codex: true,
+        grok: true,
+        gemini: true,
+        cursor: true,
+        pi: true,
+        devin: true,
         check: true,
         config: default_config,
+        files: McpFiles::from_env(&std::env::vars().collect(), &default_home()),
     };
     let mut rest = args.iter();
     while let Some(flag) = rest.next() {
@@ -63,6 +108,11 @@ pub fn parse(
             "--config" => options.config = PathBuf::from(value()?),
             "--no-claude" => options.claude = false,
             "--no-codex" => options.codex = false,
+            "--no-grok" => options.grok = false,
+            "--no-gemini" => options.gemini = false,
+            "--no-cursor" => options.cursor = false,
+            "--no-pi" => options.pi = false,
+            "--no-devin" => options.devin = false,
             "--no-check" => options.check = false,
             other => return Err(format!("unknown option {other}")),
         }
@@ -192,6 +242,87 @@ fn register(
     }
 }
 
+/// The `duplex` entry in a runtime's MCP config file: `{"command", "args"}`, with Devin's
+/// `transport` as its own `mcp add` writes it.
+pub fn mcp_entry(runtime: &str, exe: &Path) -> Value {
+    let mut entry = json!({"command": exe.display().to_string(), "args": ["mcp"]});
+    if runtime == "devin" {
+        entry["transport"] = json!("stdio");
+    }
+    entry
+}
+
+/// Puts `entry` as `mcpServers.duplex` in the JSON file at `path`, replacing only an earlier
+/// `duplex` entry: every other key and server stays as it was, in its order. A file that is
+/// not a JSON object (one with comments, say) is left alone and named, for a hand edit. The
+/// file is replaced whole through a temporary file beside it, keeping its permissions.
+pub fn merge_mcp_entry(path: &Path, entry: &Value) -> Result<(), String> {
+    let mut doc: Map<String, Value> = match std::fs::read_to_string(path) {
+        Ok(text) if text.trim().is_empty() => Map::new(),
+        Ok(text) => match serde_json::from_str::<Value>(&text) {
+            Ok(Value::Object(doc)) => doc,
+            _ => {
+                return Err(format!(
+                    "{} is not a plain JSON object; add mcpServers.duplex = {entry} by hand",
+                    path.display()
+                ));
+            }
+        },
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Map::new(),
+        Err(e) => return Err(format!("cannot read {}: {}", path.display(), e.kind())),
+    };
+    let servers = doc
+        .entry("mcpServers")
+        .or_insert_with(|| Value::Object(Map::new()));
+    let Value::Object(servers) = servers else {
+        return Err(format!(
+            "{}: mcpServers is not an object; add the duplex entry by hand",
+            path.display()
+        ));
+    };
+    servers.insert("duplex".to_owned(), entry.clone());
+    let text = serde_json::to_string_pretty(&Value::Object(doc)).map_err(|e| e.to_string())? + "\n";
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)
+            .map_err(|e| format!("cannot create {}: {}", dir.display(), e.kind()))?;
+    }
+    let fresh = path.with_extension("duplex-setup.tmp");
+    let written = std::fs::write(&fresh, text).and_then(|()| {
+        if let Ok(meta) = std::fs::metadata(path) {
+            std::fs::set_permissions(&fresh, meta.permissions())?;
+        }
+        std::fs::rename(&fresh, path)
+    });
+    written.map_err(|e| {
+        let _ = std::fs::remove_file(&fresh);
+        format!("cannot write {}: {}", path.display(), e.kind())
+    })
+}
+
+/// Registers `duplex mcp` in the MCP config file of runtime `name`, run as `program`, when it
+/// is installed.
+fn register_file(
+    runner: &dyn Runner,
+    out: &mut dyn Write,
+    name: &str,
+    program: &str,
+    path: &Path,
+    exe: &Path,
+    note: &str,
+) -> Result<(), String> {
+    if runner.find(program).is_none() {
+        let _ = writeln!(out, "{name}: not found on PATH; skipped");
+        return Ok(());
+    }
+    merge_mcp_entry(path, &mcp_entry(name, exe))?;
+    let _ = writeln!(
+        out,
+        "{name}: registered the duplex MCP server in {}{note}",
+        path.display()
+    );
+    Ok(())
+}
+
 /// Runs setup. `exe` is the `duplex` binary the clients will start.
 pub fn run(
     options: &Options,
@@ -229,9 +360,50 @@ pub fn run(
             exe,
         )?;
     }
+    if options.grok {
+        register(
+            runner,
+            out,
+            "grok",
+            &["mcp", "remove", "--scope", "user", "duplex"],
+            &["mcp", "add", "--scope", "user", "duplex"],
+            exe,
+        )?;
+    }
+    if options.gemini {
+        register_file(
+            runner,
+            out,
+            "gemini",
+            "gemini",
+            &options.files.gemini,
+            exe,
+            "",
+        )?;
+    }
+    if options.cursor {
+        register_file(
+            runner,
+            out,
+            "cursor",
+            "cursor-agent",
+            &options.files.cursor,
+            exe,
+            "; Cursor loads it once approved: run `cursor-agent mcp enable duplex` in the project, or start with --approve-mcps",
+        )?;
+    }
+    if options.devin {
+        register_file(runner, out, "devin", "devin", &options.files.devin, exe, "")?;
+    }
+    if options.pi && runner.find("pi").is_some() {
+        let _ = writeln!(
+            out,
+            "pi: has no MCP client, so there is nothing to register; a Pi session joins only as a proxy endpoint (duplex opencode)"
+        );
+    }
     let _ = writeln!(
         out,
-        "Start a Claude Code session or a Codex task: a Claude session joins by itself, and a Codex task calls bridge_register with its thread id."
+        "Start a session: Claude Code and Grok sessions join by themselves, a Codex task calls bridge_register with its thread id, and a Gemini, Cursor or Devin session calls bridge_register and reads its messages with bridge_receive."
     );
     Ok(())
 }
@@ -272,12 +444,14 @@ mod tests {
     }
 
     fn options(dir: &Path) -> Options {
-        parse(
+        let mut options = parse(
             &args("--broker http://b:8790/ --enrollment-token tok-123 --no-check"),
             None,
             dir.join("adapter.json"),
         )
-        .unwrap()
+        .unwrap();
+        options.files = McpFiles::from_env(&HashMap::new(), &dir.join("home"));
+        options
     }
 
     fn scratch(name: &str) -> PathBuf {
@@ -303,10 +477,23 @@ mod tests {
                 poll_seconds: Some(5.0),
                 claude: true,
                 codex: false,
+                grok: true,
+                gemini: true,
+                cursor: true,
+                pi: true,
+                devin: true,
                 check: true,
-                config
+                config,
+                files: McpFiles::from_env(&std::env::vars().collect(), &default_home()),
             }
         );
+        let none = parse(
+            &args("--broker http://b --no-grok --no-gemini --no-cursor --no-pi --no-devin"),
+            Some("t".into()),
+            PathBuf::new(),
+        )
+        .unwrap();
+        assert!(!(none.grok || none.gemini || none.cursor || none.pi || none.devin));
         assert!(
             parse(&args("--broker nope"), Some("t".into()), PathBuf::new())
                 .unwrap_err()
@@ -425,13 +612,23 @@ mod tests {
         .unwrap_err();
         assert_eq!(err, "claude could not add the MCP server: boom");
         let skipped = parse(
-            &args("--broker http://b --enrollment-token t --no-check --no-claude --no-codex"),
+            &args(
+                "--broker http://b --enrollment-token t --no-check --no-claude --no-codex --no-grok --no-gemini --no-cursor --no-pi --no-devin",
+            ),
             None,
             dir.join("c.json"),
         )
         .unwrap();
         let none = Fake {
-            installed: vec!["claude", "codex"],
+            installed: vec![
+                "claude",
+                "codex",
+                "grok",
+                "gemini",
+                "cursor-agent",
+                "devin",
+                "pi",
+            ],
             calls: RefCell::new(Vec::new()),
             fail_add: false,
         };
@@ -454,5 +651,155 @@ mod tests {
         let err = run(&opts, &fake, Path::new("/x"), &mut Vec::new()).unwrap_err();
         assert!(err.contains("did not answer /health"), "{err}");
         assert!(!dir.join("adapter.json").exists());
+    }
+
+    fn fixture(name: &str) -> String {
+        std::fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/setup")
+                .join(name),
+        )
+        .unwrap()
+    }
+
+    fn read(path: &Path) -> Value {
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn each_new_runtime_gets_the_server_its_own_way_and_every_user_entry_survives() {
+        let dir = scratch("runtimes");
+        let opts = options(&dir);
+        let files = opts.files.clone();
+        for (path, name) in [
+            (&files.gemini, "gemini-settings.json"),
+            (&files.cursor, "cursor-mcp.json"),
+            (&files.devin, "devin-mcp_config.json"),
+        ] {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, fixture(name)).unwrap();
+        }
+        let before: Vec<Value> = [&files.gemini, &files.cursor, &files.devin]
+            .into_iter()
+            .map(|p| read(p))
+            .collect();
+        let fake = Fake {
+            installed: vec!["grok", "gemini", "cursor-agent", "devin", "pi"],
+            calls: RefCell::new(Vec::new()),
+            fail_add: false,
+        };
+        let mut out = Vec::new();
+        run(&opts, &fake, Path::new("/opt/duplex"), &mut out).unwrap();
+        let said = String::from_utf8(out).unwrap();
+        for name in ["grok", "gemini", "cursor", "devin"] {
+            assert!(said.contains(&format!("{name}: registered")), "{said}");
+        }
+        assert!(said.contains("cursor-agent mcp enable duplex"), "{said}");
+        assert!(said.contains("pi: has no MCP client"), "{said}");
+        assert!(
+            said.contains("claude: not found on PATH; skipped"),
+            "{said}"
+        );
+        // Grok through its own command line, in the user scope only.
+        let lines: Vec<String> = fake
+            .calls
+            .borrow()
+            .iter()
+            .map(|(p, a)| format!("{p} {}", a.join(" ")))
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                "grok mcp remove --scope user duplex",
+                "grok mcp add --scope user duplex -- /opt/duplex mcp",
+            ]
+        );
+        // The files: only mcpServers.duplex changed, every other key and server is as it was,
+        // in its order.
+        for (path, was) in [&files.gemini, &files.cursor, &files.devin]
+            .into_iter()
+            .zip(before)
+        {
+            let now = read(path);
+            let mut expected = was.clone();
+            let runtime = if path == &files.devin {
+                "devin"
+            } else {
+                "gemini"
+            };
+            expected["mcpServers"]["duplex"] = mcp_entry(runtime, Path::new("/opt/duplex"));
+            assert_eq!(now, expected, "{}", path.display());
+            let keys = |v: &Value| -> Vec<String> {
+                v["mcpServers"]
+                    .as_object()
+                    .unwrap()
+                    .keys()
+                    .cloned()
+                    .collect()
+            };
+            let mut old_keys = keys(&was);
+            if !old_keys.iter().any(|k| k == "duplex") {
+                old_keys.push("duplex".to_owned());
+            }
+            assert_eq!(keys(&now), old_keys, "order kept: {}", path.display());
+        }
+        assert_eq!(
+            read(&files.devin)["mcpServers"]["duplex"],
+            json!({"command": "/opt/duplex", "args": ["mcp"], "transport": "stdio"})
+        );
+        assert_eq!(
+            read(&files.gemini)["mcpServers"]["duplex"],
+            json!({"command": "/opt/duplex", "args": ["mcp"]}),
+            "an earlier duplex entry is replaced"
+        );
+        // Run twice: the same files.
+        let again: Vec<String> = [&files.gemini, &files.cursor, &files.devin]
+            .into_iter()
+            .map(|p| std::fs::read_to_string(p).unwrap())
+            .collect();
+        run(&opts, &fake, Path::new("/opt/duplex"), &mut Vec::new()).unwrap();
+        let twice: Vec<String> = [&files.gemini, &files.cursor, &files.devin]
+            .into_iter()
+            .map(|p| std::fs::read_to_string(p).unwrap())
+            .collect();
+        assert_eq!(again, twice);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_config_file_that_is_missing_is_made_and_one_that_is_not_plain_json_is_left_alone() {
+        let dir = scratch("files");
+        let fresh = dir.join("new/.cursor/mcp.json");
+        merge_mcp_entry(&fresh, &mcp_entry("cursor", Path::new("/d"))).unwrap();
+        assert_eq!(
+            read(&fresh),
+            json!({"mcpServers": {"duplex": {"command": "/d", "args": ["mcp"]}}})
+        );
+        let commented = dir.join("settings.json");
+        let text = "// my settings\n{\"mcpServers\": {}}\n";
+        std::fs::write(&commented, text).unwrap();
+        let err = merge_mcp_entry(&commented, &mcp_entry("gemini", Path::new("/d"))).unwrap_err();
+        assert!(err.contains("by hand"), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(&commented).unwrap(),
+            text,
+            "untouched"
+        );
+        let odd = dir.join("odd.json");
+        std::fs::write(&odd, r#"{"mcpServers": []}"#).unwrap();
+        assert!(merge_mcp_entry(&odd, &json!({})).is_err());
+        assert_eq!(
+            std::fs::read_to_string(&odd).unwrap(),
+            r#"{"mcpServers": []}"#
+        );
+        let env = HashMap::from([
+            ("GEMINI_CLI_HOME".to_owned(), "/g".to_owned()),
+            ("XDG_CONFIG_HOME".to_owned(), "/x".to_owned()),
+        ]);
+        let files = McpFiles::from_env(&env, Path::new("/h"));
+        assert_eq!(files.gemini, Path::new("/g/.gemini/settings.json"));
+        assert_eq!(files.cursor, Path::new("/h/.cursor/mcp.json"));
+        assert_eq!(files.devin, Path::new("/x/devin/mcp_config.json"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

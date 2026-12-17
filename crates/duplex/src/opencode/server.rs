@@ -1,7 +1,9 @@
 //! One process owns a single input and output. The broker reply never uses process diagnostics.
 
+use super::config::headless_args;
 use super::config::{Backend, Endpoint};
-use super::replies::{MAX_ANSWER_BYTES, open_code_answer};
+use super::replies::{MAX_ANSWER_BYTES, open_code_answer, runtime_answer};
+use crate::identity::Runtime;
 use process_wrap::tokio::{CommandWrap, KillOnDrop};
 use std::io;
 use std::path::Path;
@@ -32,7 +34,9 @@ async fn run(
     supervisor: &Path,
 ) -> Result<String, String> {
     let executable = match &endpoint.backend {
-        Backend::OpenCode { executable, .. } | Backend::Command { executable, .. } => executable,
+        Backend::OpenCode { executable, .. }
+        | Backend::Command { executable, .. }
+        | Backend::Runtime { executable, .. } => executable,
     };
     let mut command = if cfg!(target_os = "linux") {
         let mut command = Command::new(supervisor);
@@ -58,6 +62,15 @@ async fn run(
         }
         Backend::Command { args, .. } => {
             command.args(args);
+        }
+        Backend::Runtime { runtime, args, .. } => {
+            command.args(headless_args(*runtime)).args(args);
+            command.envs(runtime.version_env().iter().copied());
+            for name in runtime.passed_env() {
+                if let Some(value) = std::env::var_os(name) {
+                    command.env(name, value);
+                }
+            }
         }
     }
 
@@ -86,8 +99,12 @@ async fn run(
     let mut stdin = child.stdin().take().expect("piped stdin");
     let stdout = child.stdout().take().expect("piped stdout");
     let limit = match endpoint.backend {
-        Backend::OpenCode { .. } => EVENT_STREAM_LIMIT,
-        Backend::Command { .. } => MAX_ANSWER_BYTES as u64,
+        Backend::OpenCode { .. }
+        | Backend::Runtime {
+            runtime: Runtime::Grok | Runtime::Gemini,
+            ..
+        } => EVENT_STREAM_LIMIT,
+        Backend::Command { .. } | Backend::Runtime { .. } => MAX_ANSWER_BYTES as u64,
     };
     let mut output = Vec::new();
     let exchange = async {
@@ -138,5 +155,6 @@ async fn run(
         Backend::Command { .. } => super::replies::answer_text(
             std::str::from_utf8(&output).map_err(|_| "the proxy answer was not UTF-8")?,
         ),
+        Backend::Runtime { runtime, .. } => runtime_answer(runtime, &output),
     }
 }

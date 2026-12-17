@@ -5,6 +5,7 @@ pub mod claude_desktop;
 pub mod client;
 pub mod contract;
 pub mod ids;
+pub mod spawn;
 pub mod wake;
 pub mod waker;
 

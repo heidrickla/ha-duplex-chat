@@ -8,6 +8,7 @@
 //! for a missing or half-written file, and only a line written after the adapter started
 //! can report a limit.
 
+pub mod grok;
 pub mod reset;
 pub mod sources;
 pub mod tail;

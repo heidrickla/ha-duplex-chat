@@ -30,7 +30,7 @@ START = 1_000_000.0
 ENROLL = "enroll-me"
 CODE = "pair-me"
 WAKER = "waker-secret"
-KEYS = {"claude": "claude_code", "codex": "codex"}
+KEYS = {"claude": "claude_code", "codex": "codex", "grok": "grok"}
 ORCHESTRATORS = {"claude": "ha-management", "codex": "codex-management"}
 FLAGS = "codex.queue.flags"
 
@@ -240,7 +240,7 @@ def test_schema15_migrates_a_14_database(tmp_path: Path, monkeypatch: pytest.Mon
         # nosemgrep: formatted-sql-query -- table names are fixed literals
         before = {t: db.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0] for t in tables}
     upgraded = Store(path, owner="owner")
-    assert upgraded.schema == store_module.SCHEMA_VERSION == 24
+    assert upgraded.schema == store_module.SCHEMA_VERSION
     upgraded.close()
     with closing(sqlite3.connect(path)) as db, db:
         # nosemgrep: formatted-sql-query -- table names are fixed literals
@@ -890,6 +890,27 @@ def test_an_unbound_report_with_a_bad_version_is_refused(
     assert held(store, on_version)
 
 
+def test_a_grok_server_with_no_session_id_reports_its_unbound_breach(
+    store: Store, client: TestClient
+) -> None:
+    enroll = {"authorization": f"Bearer {ENROLL}"}
+    report = {
+        "provider": "grok",
+        "runtime_version": "1.0.112",
+        "adapter_version": "0.17.2",
+        "clause": "grok.mcp.session_env",
+        "verdict": "breach",
+        "evidence": {"observed": "Grok gave its MCP server no GROK_SESSION_ID"},
+    }
+    first = client.post("/api/adapter/unbound", headers=enroll, json=report).json()
+    assert first["counted"] is True
+    assert (first["breach"]["runtime"], first["breach"]["clause"]) == ("grok", "grok.mcp.session_env")
+    # A clause of another runtime, or a provider with no clauses, is refused.
+    for field, bad in (("clause", "codex.queue.stderr"), ("provider", "gemini")):
+        refused = client.post("/api/adapter/unbound", headers=enroll, json={**report, field: bad})
+        assert refused.status_code == 422, (field, bad, refused.text)
+
+
 def test_evidence_with_a_huge_exit_is_bounded(store: Store, client: TestClient) -> None:
     _, auth = register(client)
     huge = {
@@ -1094,3 +1115,35 @@ def test_a_sighting_dominates_a_breach_only_when_certain_of_its_check_and_not_be
     fixed = dataclasses.replace(breach, state="fixed", fixed_in="0.13.3")
     assert runtime.dominates(sighting("adapter", "0.13.3"), fixed)
     assert not runtime.dominates(sighting("adapter", "0.13.2"), fixed)
+
+
+def test_a_grok_breach_through_the_api_flags_a_live_claude_session_orchestrator_first(
+    store: Store, client: TestClient
+) -> None:
+    elsewhere, elsewhere_auth = register(client, "claude", "2.1.340")
+    codex, codex_auth = register(client, "codex")
+    grok, grok_auth = register(client, "grok", "0.2.0")
+    for auth in (elsewhere_auth, codex_auth):
+        client.post("/api/adapter/claim", headers=auth)  # a claim makes it live
+    answer = runs(client, grok_auth, "breach", clause="grok.events.turn_events", evidence={"observed": "x"})
+    assert answer["breach"]["runtime"] == "grok" and answer["breach"]["clause"] == "grok.events.turn_events"
+    (breach,) = rows(store)
+    assert (breach.runtime, breach.runtime_version, breach.reporters) == ("grok", "0.2.0", [grok])
+    assert breach.flags[0]["binding"] in (elsewhere, codex)  # a live claude or codex session, never the owner
+    assert runtime.CLAUSES["grok"] == {"grok.mcp.session_env", "grok.events.turn_events"}
+    # A grok session reports its own clauses only.
+    r = client.post("/api/adapter/runtime", headers=grok_auth, json={"clause": FLAGS, "verdict": "breach"})
+    assert r.status_code == 422
+
+
+def test_a_grok_breach_goes_to_the_configured_orchestrator_first(store: Store, clock: Clock) -> None:
+    seen = Seen()
+    rt = Runtime(store, seen.streaming, seen.polled, ORCHESTRATORS)
+    grok = bind(store, "grok", "0.2.0")
+    newest = bind(store, "claude", "2.1.340", workspace="D:/work/other")
+    codex_orchestrator = bind(store, "codex", workspace="D:/work/codex-management")
+    seen.polls[newest.id] = clock.t
+    seen.polls[codex_orchestrator.id] = clock.t - 30
+    rt.report(grok, "grok.mcp.session_env", "breach", {"observed": "no env"})
+    (breach,) = rows(store)
+    assert [f["binding"] for f in breach.flags] == [codex_orchestrator.id]

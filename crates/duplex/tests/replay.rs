@@ -1,11 +1,14 @@
-//! The session readers driven by lines shaped like those Claude Code and Codex write.
+//! The session readers driven by lines shaped like those Claude Code, Codex and Grok write.
 //!
 //! Each folder under `tests/fixtures/replay/<runtime>-<version>/<name>/` has a manifest. The
 //! lines are synthetic (the keys the readers use, with example ids); a new release is added
 //! by copying that shape from a real file by hand.
 
 use duplex_adapter::compat::{manifest, version_key};
+use duplex_adapter::identity::{Host, Runtime};
+use duplex_adapter::runtime::probe::grok_session_env;
 use duplex_adapter::runtime::{Clause, Observation, Verdict, classify};
+use duplex_adapter::watch::grok::GrokSource;
 use duplex_adapter::watch::reset::epoch;
 use duplex_adapter::watch::sources::{
     ClaudeSource, CodexSource, claude_answered, claude_limit, claude_turn_mark,
@@ -13,6 +16,7 @@ use duplex_adapter::watch::sources::{
 use duplex_adapter::watch::{Event, Source, Turn, TurnState, claude_turn};
 use jiff::tz::TimeZone;
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -530,10 +534,10 @@ fn every_clause_names_a_check_and_a_replay_fixture() {
         let name = clause.name();
         assert!(!clause.check().is_empty(), "{name}");
         let folder = clause.fixture();
-        let prefix = if clause.runtime() == "codex" {
-            "codex-"
-        } else {
-            "claude-"
+        let prefix = match clause.runtime() {
+            "codex" => "codex-",
+            "grok" => "grok-",
+            _ => "claude-",
         };
         assert!(folder.starts_with(prefix), "{name}: {folder}");
         assert!(
@@ -546,7 +550,7 @@ fn every_clause_names_a_check_and_a_replay_fixture() {
             "{name} names no verified_on version: {verified}"
         );
     }
-    for runtime in ["claude_code", "codex"] {
+    for runtime in ["claude_code", "codex", "grok"] {
         for name in manifest["built_against"][runtime]["clauses"]
             .as_object()
             .unwrap()
@@ -686,4 +690,87 @@ fn a_codex_turn_event_after_a_passing_history_is_still_a_run_check_pass() {
         source.contract(),
         [(Clause::CodexRolloutTurnEvents, Verdict::Pass)]
     );
+}
+
+#[test]
+fn a_grok_event_log_replays_as_one_turn_marked_from_start_to_end() {
+    let home = Scratch::new("grok-turn-events");
+    let id = "01a2830f-b0ec-7521-88cb-41174994a38a";
+    let folder = home.0.join("sessions/%2Fwork%2Fprobe").join(id);
+    std::fs::create_dir_all(&folder).unwrap();
+    let fixture = replay().join(format!(
+        "{}/events.jsonl",
+        Clause::GrokEventsTurnEvents.fixture()
+    ));
+    let lines = std::fs::read_to_string(&fixture).unwrap();
+    let all: Vec<&str> = lines.lines().collect();
+    let ended = all
+        .iter()
+        .position(|l| l.contains("\"turn_ended\""))
+        .unwrap();
+    // The log up to the model's first round: busy, and its contract holds.
+    std::fs::write(folder.join("events.jsonl"), all[..ended].join("\n") + "\n").unwrap();
+    let mut source = GrokSource::new(&home.0, id, 0.0);
+    assert_eq!(
+        source.start_contract(),
+        [(Clause::GrokEventsTurnEvents, Verdict::Pass)]
+    );
+    assert_eq!(source.sample().0, Turn::of(TurnState::Busy));
+    std::fs::write(folder.join("events.jsonl"), lines.clone()).unwrap();
+    assert_eq!(source.sample().0, Turn::of(TurnState::Idle));
+
+    // The same log with its turn starts taken out breaches the clause.
+    let unmarked: Vec<&str> = all
+        .iter()
+        .copied()
+        .filter(|l| !l.contains("\"turn_started\""))
+        .collect();
+    std::fs::write(folder.join("events.jsonl"), unmarked.join("\n") + "\n").unwrap();
+    let mut source = GrokSource::new(&home.0, id, 0.0);
+    let found = source.start_contract();
+    assert!(
+        matches!(
+            found.as_slice(),
+            [(Clause::GrokEventsTurnEvents, Verdict::Breach(_))]
+        ),
+        "{found:?}"
+    );
+}
+
+#[test]
+fn a_grok_mcp_server_knows_its_host_and_session_by_its_parent_and_grok_session_id() {
+    let fixture: Value = serde_json::from_str(
+        &std::fs::read_to_string(
+            replay().join(format!("{}/env.json", Clause::GrokMcpSessionEnv.fixture())),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let env: HashMap<String, String> = fixture["env"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .map(|(k, v)| (k.clone(), v.as_str().unwrap().to_owned()))
+        .collect();
+    let argv: Vec<String> = fixture["parent"]["argv"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a.as_str().unwrap().to_owned())
+        .collect();
+    let comm = fixture["parent"]["comm"].as_str();
+    // A grok parent wins over the CLAUDECODE=1 it passed on from the Claude session it ran in.
+    assert_eq!(
+        Host::detect_parent(&env, comm, &argv),
+        Host::Pull(Runtime::Grok)
+    );
+    assert_eq!(
+        grok_session_env(env.get("GROK_SESSION_ID").map(String::as_str)),
+        Verdict::Pass
+    );
+    assert!(matches!(grok_session_env(None), Verdict::Breach(_)));
+    assert!(matches!(
+        grok_session_env(Some("../escape")),
+        Verdict::Breach(_)
+    ));
 }

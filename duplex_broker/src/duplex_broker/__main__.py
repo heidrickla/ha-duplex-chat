@@ -117,6 +117,7 @@ def settings_from_env() -> Settings:
         pairing_code=os.environ.get("DUPLEX_PAIRING_CODE", ""),
         enrollment_token=os.environ.get("DUPLEX_ENROLLMENT_TOKEN", ""),
         waker_token=os.environ.get("DUPLEX_WAKER_TOKEN", ""),
+        spawn_requires_owner=os.environ.get("DUPLEX_SPAWN_REQUIRES_OWNER", "false") == "true",
         trusted_proxies=frozenset(p.strip() for p in proxies.split(",") if p.strip()),
         device_token_grace=float(os.environ.get("DUPLEX_DEVICE_TOKEN_GRACE") or 300),
         wake_timeout=float(os.environ.get("DUPLEX_WAKE_TIMEOUT") or 300),

@@ -1,0 +1,18 @@
+{
+  "mcpServers": {
+    "u3": {
+      "command": "/bin/true",
+      "args": ["y"],
+      "transport": "stdio"
+    },
+    "off": {
+      "command": "/bin/true",
+      "args": ["mcp", "--flag"],
+      "env": {
+        "FOO": "bar"
+      },
+      "transport": "stdio",
+      "disabled": true
+    }
+  }
+}

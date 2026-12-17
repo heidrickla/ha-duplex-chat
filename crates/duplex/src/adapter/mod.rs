@@ -6,6 +6,7 @@
 //! arrives as tool data, not as a prompt.
 
 mod chat;
+mod flows;
 pub mod lock;
 mod serve;
 
@@ -46,6 +47,8 @@ pub const STREAM_FALLBACK: Duration = Duration::from_secs(60);
 pub const STREAM_RETRY: Duration = Duration::from_secs(600);
 /// How often the session's turn state and transcript are read.
 pub const WATCH_SECONDS: f64 = 2.0;
+const LISTENER_TTL: Duration = Duration::from_secs(15);
+const READ_GRACE: Duration = Duration::from_secs(25);
 /// How soon a failed turn-state report is tried again (a broker without the route: after
 /// `TURN_UNSUPPORTED`).
 pub const TURN_RETRY: Duration = Duration::from_secs(15);
@@ -140,9 +143,8 @@ pub(crate) struct Pending {
 }
 
 /// The wake line in a Codex thread's queue: sent, then taken by a turn, then gone when that turn
-/// ends. A session's read does not touch it: the line is in the queue until a turn takes it, and
-/// it is the thread's turn, not the read, that ends it. Whether the session still needs waking
-/// is a question about its unread deliveries, asked apart from this.
+/// ends. A live client can retire an exact queued fallback after a confirmed
+/// read. The watcher observes that through the read-only queue view.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Notice {
     pub sent_at: f64,
@@ -207,6 +209,10 @@ pub(crate) struct State {
     /// The wake line in the thread's queue or in the turn that took it, if the session is woken
     /// by notices.
     pub notice: Option<Notice>,
+    /// Heartbeat, fixed deadline for an unread live signal and change counter.
+    listen_until: Option<Instant>,
+    read_by: Option<Instant>,
+    mail_sequence: u64,
     /// Lines sent for the session since it last read.
     pub lines_sent: u32,
     /// A line that failed to send is not tried again by a sample before this, on the clock.
@@ -222,6 +228,15 @@ pub(crate) struct State {
     /// What the broker said of this session's request to be released, after a registration it
     /// refused for want of the current token (`POST /api/adapter/recover`); None once registered.
     pub recovery: Option<Value>,
+}
+
+impl State {
+    fn live(&self, now: Instant) -> bool {
+        self.listen_until.is_some_and(|at| now < at)
+            && self
+                .turn_read
+                .is_some_and(|t| t.state == crate::watch::TurnState::Busy)
+    }
 }
 
 /// A wake that did not wake: why, and whether the broker took the delivery back.
@@ -354,6 +369,53 @@ impl Adapter {
     pub fn is_registered(&self) -> bool {
         let st = self.st();
         st.binding.is_some() && !st.retired
+    }
+
+    /// A short-lived, process-local listener for this Codex task. A poll
+    /// never takes over a session, calls the broker, or reads messages.
+    pub fn listen(&self, thread: &str, binding: &str) -> Result<Value, AdapterError> {
+        let held = self
+            .session_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut st = self.st();
+        if !held.serves()
+            || !self.identity.one_notice()
+            || self.identity.native_id() != thread
+            || st.retired
+            || st.binding.as_ref().is_none_or(|b| b.id != binding)
+        {
+            return Err(AdapterError::Invalid(
+                "the active Codex thread and binding must match".into(),
+            ));
+        }
+        let turn = st.turn_read.map(|turn| turn.state.as_str());
+        st.listen_until = (turn == Some("busy")).then(|| (self.monotonic)() + LISTENER_TTL);
+        Ok(json!({
+            "binding_id": binding, "turn": turn, "stream": st.stream,
+            "pending": st.pending.len() + st.entries_held.len(),
+            "sequence": st.mail_sequence,
+            "notice": st.notice.map(|n| if n.taken_at.is_some() {"taken"} else {"queued"}),
+        }))
+    }
+
+    /// Only a live reader of an automatic message gets this grace period.
+    /// Polls cannot postpone the fallback for a delivery already signalled.
+    fn signal_listener(&self, st: &mut State) -> bool {
+        if !self.identity.one_notice() {
+            return false;
+        }
+        let automatic = st
+            .pending
+            .iter()
+            .all(|p| p.message.get("mode").is_none_or(|mode| mode == "auto"));
+        st.mail_sequence = st.mail_sequence.wrapping_add(1);
+        let now = (self.monotonic)();
+        if automatic && st.notice.is_none() && st.live(now) {
+            st.read_by.get_or_insert(now + READ_GRACE);
+            return true;
+        }
+        false
     }
 
     pub fn status(&self) -> Value {
@@ -838,6 +900,8 @@ impl Adapter {
             st.owner_name = name.to_owned();
         }
         st.pending.clear();
+        st.listen_until = None;
+        st.read_by = None;
         st.consumed.clear();
         st.reported.clear();
         // A notice a turn took is gone from the thread's queue; one still queued is not.
@@ -853,7 +917,13 @@ impl Adapter {
     /// reading lock, so the numbers run in the order the readings were taken.
     pub(crate) fn numbered(&self, seq: &mut u64, turn: Turn) -> TurnBody {
         *seq += 1;
-        self.st().turn_read = Some(turn);
+        {
+            let mut st = self.st();
+            st.turn_read = Some(turn);
+            if turn.state != crate::watch::TurnState::Busy {
+                st.listen_until = None;
+            }
+        }
         TurnBody::new(turn.state.as_str(), turn.waiting_for, *seq)
     }
 
@@ -876,8 +946,13 @@ impl Adapter {
         Claim::parse(&claimed).map_err(AdapterError::Invalid)
     }
 
-    /// Claims at most one delivery and wakes the session for it; true if one came.
+    /// Claims at most one delivery and wakes the session for it; true if one came. A session that
+    /// reads on demand is never claimed for here: its own read claims (`receive_on_demand`), and
+    /// it has no wake to hand a claim to.
     pub fn poll_once(&self) -> Result<bool, AdapterError> {
+        if self.identity.on_demand() {
+            return Ok(false);
+        }
         let claimed = match self.claim()? {
             Claim::Nothing => return Ok(false),
             Claim::Rewake(due) => {
@@ -900,13 +975,26 @@ impl Adapter {
             claimed.message["id"].as_str().unwrap_or(""),
             claimed.conversation["kind"].as_str().unwrap_or("direct"),
         );
-        self.st().pending.push(Pending {
-            delivery_id: delivery_id.clone(),
-            message: claimed.message,
-            conversation: claimed.conversation,
-            accepted: false,
-        });
-        if let Err(failure) = self.wake_session(&text, &delivery_id) {
+        {
+            let mut st = self.st();
+            st.pending.push(Pending {
+                delivery_id: delivery_id.clone(),
+                message: claimed.message,
+                conversation: claimed.conversation,
+                accepted: false,
+            });
+            if self.signal_listener(&mut st) {
+                // Still dispatching. Only a read or a successful fallback can accept it.
+                return Ok(true);
+            }
+        }
+        self.deliver_wake(&text, &delivery_id)
+    }
+
+    /// The caller holds the handover lock. Report acceptance only after the
+    /// runtime takes the wake, whether immediate or a live reader's fallback.
+    fn deliver_wake(&self, text: &str, delivery_id: &str) -> Result<bool, AdapterError> {
+        if let Err(failure) = self.wake_session(text, delivery_id) {
             self.st().pending.retain(|p| p.delivery_id != delivery_id);
             let reason = format!("wake failed: {}", failure.reason);
             self.st().last_error = reason.clone();
@@ -917,14 +1005,14 @@ impl Adapter {
                 return Ok(false);
             }
             self.state(
-                &delivery_id,
+                delivery_id,
                 DeliveryState::Failed,
                 Some(&reason.chars().take(300).collect::<String>()),
             )?;
             return Ok(true);
         }
         if let Some(reason) = self.identity.wake_confirms() {
-            self.state(&delivery_id, DeliveryState::Accepted, Some(reason))?;
+            self.state(delivery_id, DeliveryState::Accepted, Some(reason))?;
             if let Some(p) = self
                 .st()
                 .pending

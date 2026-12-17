@@ -257,3 +257,138 @@ fn proxy_worker_runs_one_isolated_call_for_each_group_and_service_delivery() {
             .all(|run| run[1].as_str().unwrap().lines().count() <= 2)
     );
 }
+
+/// A fake of each agent runtime's headless mode: it checks the arguments the proxy passes,
+/// reads the prompt on stdin and answers as the runtime does.
+const RUNTIME: &str = r#"
+import json, os, sys
+from pathlib import Path
+
+runtime = Path(sys.argv[0]).name.removeprefix("fake-")
+expected = {
+    "grok": ["-p", "-", "--output-format", "json"],
+    "gemini": ["--output-format", "json"],
+    "cursor": ["--print", "--output-format", "text"],
+    "devin": ["--print", "--prompt-file", "/dev/stdin", "--process-model", "in-process"],
+    "pi": ["--print", "--no-session"],
+}[runtime] + ["--extra"]
+assert sys.argv[1:] == expected, sys.argv
+assert (os.environ.get("GROK_DISABLE_AUTOUPDATER") == "1") == (runtime == "grok")
+text = open("/dev/stdin").read() if runtime == "devin" else sys.stdin.read()
+answer = f"{runtime} {text}"
+if runtime == "grok":
+    print(json.dumps({"text": answer, "sessionId": "s-1", "stopReason": "end_turn"}))
+elif runtime == "gemini":
+    print(json.dumps({"response": answer, "stats": {}}))
+else:
+    print(answer)
+"#;
+
+#[test]
+#[ignore = "needs the real broker: DUPLEX_BROKER_PYTHON"]
+fn a_runtime_endpoint_runs_its_headless_mode_once_per_delivery_and_registers_as_its_runtime() {
+    use duplex_adapter::identity::Runtime;
+    let scratch = real_broker::Scratch::new("runtime-proxy");
+    let served = real_broker::serve(&scratch.0);
+    let url = &served.url;
+    let python = std::env::var("DUPLEX_BROKER_PYTHON").unwrap();
+    let broker = BrokerClient::new(url, Duration::from_secs(4));
+    let mut workers: Vec<(Runtime, Worker)> = Runtime::ALL
+        .into_iter()
+        .map(|runtime| {
+            let executable = scratch.0.join(format!("fake-{}", runtime.name()));
+            std::fs::write(&executable, format!("#!{python}\n{RUNTIME}")).unwrap();
+            std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let worker = Worker::new(
+                Endpoint {
+                    title: format!("{} proxy", runtime.label()),
+                    cwd: scratch.0.clone(),
+                    backend: Backend::Runtime {
+                        runtime,
+                        executable,
+                        args: vec!["--extra".into()],
+                    },
+                },
+                None,
+                broker.clone(),
+                real_broker::ENROLL.into(),
+                Some(scratch.0.join("bindings")),
+                Duration::from_secs(20),
+                env!("CARGO_BIN_EXE_duplex").into(),
+            );
+            (runtime, worker)
+        })
+        .collect();
+    for (_, worker) in &mut workers {
+        assert!(!worker.step().unwrap());
+    }
+    let owner = real_broker::call(
+        "POST",
+        &format!("{url}/api/device/enroll"),
+        "",
+        Some(json!({"pairing_code": real_broker::PAIRING, "device_name": "fixture"})),
+    );
+    let owner = owner["token"].as_str().unwrap();
+    let sessions = real_broker::call("GET", &format!("{url}/api/sessions"), owner, None);
+    let ids: Vec<String> = workers
+        .iter()
+        .map(|(runtime, _)| {
+            let found = sessions
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|b| b["title"] == format!("{} proxy", runtime.label()))
+                .unwrap();
+            assert_eq!(found["provider"], runtime.name());
+            assert_eq!(found["capabilities"]["proxy_only"], true);
+            found["id"].as_str().unwrap().to_owned()
+        })
+        .collect();
+    let group = real_broker::call(
+        "POST",
+        &format!("{url}/api/conversations"),
+        owner,
+        Some(json!({"title": "Runtime group"})),
+    );
+    let group_id = group["id"].as_str().unwrap();
+    for id in &ids {
+        real_broker::call(
+            "POST",
+            &format!("{url}/api/conversations/{group_id}/members"),
+            owner,
+            Some(json!({"binding_id": id})),
+        );
+    }
+    let post = real_broker::call(
+        "POST",
+        &format!("{url}/api/conversations/{group_id}/messages"),
+        owner,
+        Some(json!({"client_message_id": "nonce", "text": "nonce-7f3a", "recipients": ids})),
+    );
+    for (_, worker) in &mut workers {
+        assert!(worker.step().unwrap());
+        assert!(!worker.step().unwrap());
+    }
+    let events = real_broker::call(
+        "GET",
+        &format!("{url}/api/conversations/{group_id}/events"),
+        owner,
+        None,
+    );
+    let mut replies: Vec<String> = events
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| {
+            e["type"] == "message.accepted" && e["payload"]["parent_id"] == post["message"]["id"]
+        })
+        .map(|e| e["payload"]["text"].as_str().unwrap().to_owned())
+        .collect();
+    replies.sort();
+    let mut expected: Vec<String> = Runtime::ALL
+        .iter()
+        .map(|r| format!("{} nonce-7f3a", r.name()))
+        .collect();
+    expected.sort();
+    assert_eq!(replies, expected);
+}

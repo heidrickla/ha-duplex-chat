@@ -58,8 +58,11 @@ from .store import (
 from .waker import LIVE_SECONDS
 
 BROKER = Actor.binding(BROKER_BINDING_ID)
-NAMES = {"claude": "Claude Code", "codex": "Codex"}
-OTHER = {"claude": "codex", "codex": "claude"}
+NAMES = {"claude": "Claude Code", "codex": "Codex", "grok": "Grok"}
+# The providers whose live sessions a runtime's breach is flagged to: a Claude Code breach to Codex and the
+# other way, and a breach of any other runtime (Grok) to either orchestrator provider.
+OTHER = {"claude": ("codex",), "codex": ("claude",)}
+FLAG_TO = ("claude", "codex")
 # The clauses each runtime's adapter checks and reports; the broker owns WAKE_TO_READ.
 CLAUSES = {
     "claude": frozenset(
@@ -79,6 +82,7 @@ CLAUSES = {
             "codex.rollout.rate_limits",
         }
     ),
+    "grok": frozenset({"grok.mcp.session_env", "grok.events.turn_events"}),
 }
 WAKE_TO_READ = "delivery.wake_to_read"
 RECORD_STATUS = "claude.record.status"
@@ -866,19 +870,23 @@ class Runtime:
     def _recipient(self, db: sqlite3.Connection, breach: Breach) -> Binding | None:
         """A live session of the other provider, its orchestrator first, newest claim first. Live means a
         stream or a recent claim, held by nothing, and no live wake-to-read breach on its own version."""
-        other = OTHER.get(breach.runtime)
+        others = OTHER.get(breach.runtime, FLAG_TO)
         unwakeable = {(b.runtime, b.runtime_version) for b in _all_live(db) if b.clause == WAKE_TO_READ}
         candidates = [
             b
             for b in self.store._active_bindings(db)
-            if b.provider == other
+            if b.provider in others
             and b.held_at is None
             and runtime_hold(db, b) is None
             and self._live(b)
             and runtime_of(b) not in unwakeable
         ]
-        orchestrator = self.orchestrators.get(other or "")
-        preferred = [b for b in candidates if orchestrator and orchestrator in _components(b.workspace)]
+        preferred = [
+            b
+            for b in candidates
+            if (orchestrator := self.orchestrators.get(b.provider))
+            and orchestrator in _components(b.workspace)
+        ]
         ranked = sorted(preferred or candidates, key=lambda b: self._last_claim(b) or 0.0, reverse=True)
         return ranked[0] if ranked else None
 

@@ -3,6 +3,7 @@
 
 use crate::config::{profile_dir, roaming_app_data};
 use crate::runtime::{Exit, WakeOutcome};
+use crate::watch::grok::GrokSource;
 use crate::watch::sources::{ClaudeSource, CodexSource};
 use crate::watch::{Event, Source, Turn};
 use jiff::tz::TimeZone;
@@ -342,12 +343,179 @@ impl CodexTask {
     }
 }
 
+/// What a runtime's `--version` prints for the program `argv` runs, or "unknown": the first
+/// word that starts with a digit and holds two dots. `env` is added to the allowlisted
+/// environment (Grok's updater switch, say).
+pub fn program_version(argv: &[String], env: &[(&str, &str)]) -> String {
+    let mut program = argv.to_vec();
+    program.push("--version".to_owned());
+    let mut run = command(&program);
+    run.envs(env.iter().copied());
+    let Ok((status, out, _)) = run_for(run, Duration::from_secs(10)) else {
+        return UNKNOWN.to_owned();
+    };
+    let out = String::from_utf8_lossy(&out);
+    let found = out.split_whitespace().find(|word| {
+        word.chars().next().is_some_and(|c| c.is_ascii_digit()) && word.matches('.').count() >= 2
+    });
+    match (status.success(), found) {
+        (true, Some(version)) => version.to_owned(),
+        _ => UNKNOWN.to_owned(),
+    }
+}
+
+/// A runtime whose sessions join by pull: the session reads its mail when its own model calls
+/// `bridge_receive`, since none of them offers a route to put a line into a live session that
+/// another process owns (docs/feasibility.md). Pi has no MCP client, so it joins only as a proxy
+/// endpoint (`duplex opencode`); it is here for its name and its program.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Runtime {
+    Grok,
+    Gemini,
+    Cursor,
+    Devin,
+    Pi,
+}
+
+impl Runtime {
+    pub const ALL: [Self; 5] = [
+        Self::Grok,
+        Self::Gemini,
+        Self::Cursor,
+        Self::Devin,
+        Self::Pi,
+    ];
+
+    /// The broker's provider name, the `Estate-Client` value and the `runtime` key.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Grok => "grok",
+            Self::Gemini => "gemini",
+            Self::Cursor => "cursor",
+            Self::Devin => "devin",
+            Self::Pi => "pi",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Grok => "Grok",
+            Self::Gemini => "Gemini",
+            Self::Cursor => "Cursor",
+            Self::Devin => "Devin",
+            Self::Pi => "Pi",
+        }
+    }
+
+    /// The command line's name. Cursor's CLI is `cursor-agent`: its installer also takes
+    /// `agent`, which another tool (Grok) may own on the same machine, so `agent` is never
+    /// taken as Cursor.
+    pub fn program(self) -> &'static str {
+        match self {
+            Self::Grok => "grok",
+            Self::Gemini => "gemini",
+            Self::Cursor => "cursor-agent",
+            Self::Devin => "devin",
+            Self::Pi => "pi",
+        }
+    }
+
+    pub fn endpoint_ref(self) -> &'static str {
+        match self {
+            Self::Grok => "grok-mcp-pull",
+            Self::Gemini => "gemini-mcp-pull",
+            Self::Cursor => "cursor-mcp-pull",
+            Self::Devin => "devin-mcp-pull",
+            Self::Pi => "pi-mcp-pull",
+        }
+    }
+
+    /// The variable the runtime gives its MCP servers that names the session, where it gives
+    /// one: Grok 1.0.112 gives `GROK_SESSION_ID` (measured). Gemini 0.74.0 and Cursor
+    /// 2026.12.15 give none (measured); Devin is unmeasured.
+    pub fn session_var(self) -> Option<&'static str> {
+        matches!(self, Self::Grok).then_some("GROK_SESSION_ID")
+    }
+
+    /// Variables a one-shot run of the runtime (`duplex opencode`) keeps from the adapter's own
+    /// environment, beyond `CHILD_ENV`: where the runtime keeps its sign-in and its documented
+    /// key variables. Cursor 2026.12.15 reads its sign-in from the desktop keyring, which it
+    /// reaches only with `DISPLAY` and `DBUS_SESSION_BUS_ADDRESS` (measured: without either it
+    /// reports itself not logged in).
+    pub fn passed_env(self) -> &'static [&'static str] {
+        match self {
+            Self::Grok => &["GROK_HOME", "XAI_API_KEY"],
+            Self::Gemini => &[
+                "GEMINI_CLI_HOME",
+                "GEMINI_API_KEY",
+                "GOOGLE_API_KEY",
+                "GOOGLE_CLOUD_PROJECT",
+            ],
+            Self::Cursor => &["DISPLAY", "DBUS_SESSION_BUS_ADDRESS", "CURSOR_API_KEY"],
+            Self::Devin => &["XDG_CONFIG_HOME", "XDG_DATA_HOME"],
+            Self::Pi => &["PI_CODING_AGENT_DIR"],
+        }
+    }
+
+    /// Variables the version probe sets: Grok updates itself on a run unless told not to.
+    pub fn version_env(self) -> &'static [(&'static str, &'static str)] {
+        match self {
+            Self::Grok => &[("GROK_DISABLE_AUTOUPDATER", "1")],
+            _ => &[],
+        }
+    }
+}
+
+/// Grok's home: `GROK_HOME`, else `~/.grok`.
+pub fn grok_home(env: &HashMap<String, String>, home: &Path) -> PathBuf {
+    env.get("GROK_HOME")
+        .filter(|v| !v.is_empty())
+        .map_or_else(|| home.join(".grok"), PathBuf::from)
+}
+
+/// A session of a pull runtime. `from_env` is whether its id came from the runtime's own
+/// variable (`Runtime::session_var`); otherwise the session gave it to `bridge_register`, or,
+/// with none given, it is this server's process identity (`process_session_id`).
+#[derive(Clone)]
+pub struct PullSession {
+    pub runtime: Runtime,
+    pub session_id: String,
+    pub title_text: String,
+    pub cwd: String,
+    pub from_env: bool,
+    /// Where Grok keeps its sessions (`grok_home`); unused by the other runtimes.
+    pub runtime_home: PathBuf,
+}
+
+impl PullSession {
+    fn argv(&self) -> Vec<String> {
+        vec![self.runtime.program().to_owned()]
+    }
+}
+
+/// A session id for a runtime that names none to its MCP server: the runtime's process (this
+/// server's parent) and when it started, so it is stable for that process's life and a
+/// restarted runtime is a new session.
+pub fn process_session_id(runtime: Runtime) -> String {
+    let parent = parent_process().map_or(0, |(pid, _)| pid);
+    let started = std::fs::read_to_string(format!("/proc/{parent}/stat"))
+        .ok()
+        .and_then(|stat| {
+            // Field 22, counted after the command name's closing parenthesis.
+            let rest = stat.rsplit_once(')')?.1.to_owned();
+            rest.split_whitespace().nth(19).map(str::to_owned)
+        })
+        .unwrap_or_else(|| "0".to_owned());
+    format!("{}-proc-{parent}-{started}", runtime.name())
+}
+
 /// Who an adapter serves.
 #[derive(Clone)]
 pub enum Participant {
     Claude(SessionIdentity),
     Codex(CodexTask),
     Gui(GuiConversation),
+    Pull(PullSession),
 }
 
 /// An App conversation named by a guarded PreToolUse invocation. A GUI MCP process may
@@ -358,9 +526,10 @@ pub struct GuiConversation {
     pub workspace: String,
 }
 
-struct GuiSource;
+/// The reader of a session whose runtime writes nothing the adapter reads.
+struct NoSource;
 
-impl Source for GuiSource {
+impl Source for NoSource {
     fn sample(&mut self) -> (Turn, Vec<Event>) {
         (Turn::UNKNOWN, Vec::new())
     }
@@ -376,6 +545,7 @@ impl Participant {
             Self::Claude(_) => "claude",
             Self::Codex(_) => "codex",
             Self::Gui(_) => "antigravity",
+            Self::Pull(s) => s.runtime.name(),
         }
     }
 
@@ -384,6 +554,7 @@ impl Participant {
             Self::Claude(_) => "claude-inbox",
             Self::Codex(_) => "codex-queue",
             Self::Gui(_) => "antigravity-gui-mcp",
+            Self::Pull(s) => s.runtime.endpoint_ref(),
         }
     }
 
@@ -391,12 +562,13 @@ impl Participant {
     /// so auto, queue (held by the broker until the turn ends) and steer write it. An MCP
     /// server has no route to interrupt its session, so never restart. `codex queue --resume`
     /// starts an idle thread and otherwise runs after the current turn; only the desktop
-    /// app's own app-server can steer or interrupt its turns.
+    /// app's own app-server can steer or interrupt its turns. A session that reads on demand
+    /// takes what it reads in its own turn, so it declares auto alone.
     pub fn send_modes(&self) -> &'static [&'static str] {
         match self {
             Self::Claude(_) => &["auto", "queue", "steer"],
             Self::Codex(_) => &["auto", "queue"],
-            Self::Gui(_) => &["auto"],
+            Self::Gui(_) | Self::Pull(_) => &["auto"],
         }
     }
 
@@ -415,8 +587,10 @@ impl Participant {
         matches!(self, Self::Codex(_))
     }
 
+    /// Whether the session reads only when its own tool asks (`delivery: on_demand`): nothing
+    /// wakes it, and the broker hands a delivery out only to a pull claim.
     pub fn on_demand(&self) -> bool {
-        matches!(self, Self::Gui(_))
+        matches!(self, Self::Gui(_) | Self::Pull(_))
     }
 
     /// The client this session declares to the broker (`Estate-Client`), from the estate's name
@@ -431,6 +605,7 @@ impl Participant {
             Self::Claude(s) => &s.session_id,
             Self::Codex(t) => &t.thread_id,
             Self::Gui(g) => &g.id,
+            Self::Pull(s) => &s.session_id,
         }
     }
 
@@ -442,8 +617,7 @@ impl Participant {
     pub fn current_title(&self, home: &Path) -> Option<String> {
         match self {
             Self::Claude(s) => title_form(s.registry(home).get("name").and_then(Value::as_str)?),
-            Self::Codex(_) => None,
-            Self::Gui(_) => None,
+            Self::Codex(_) | Self::Gui(_) | Self::Pull(_) => None,
         }
     }
 
@@ -472,6 +646,7 @@ impl Participant {
             }
             Self::Codex(t) => t.title_text.clone(),
             Self::Gui(g) => format!("Antigravity GUI {}", &g.id[..8]),
+            Self::Pull(s) => pull_title(s),
         };
         title_form(&given).unwrap_or_else(|| self.provider().to_owned())
     }
@@ -481,6 +656,7 @@ impl Participant {
             Self::Claude(s) => s.cwd(home),
             Self::Codex(t) => t.cwd.clone(),
             Self::Gui(g) => g.workspace.clone(),
+            Self::Pull(s) => s.cwd.clone(),
         }
     }
 
@@ -500,6 +676,10 @@ impl Participant {
             }
             Self::Codex(t) => HashMap::from([("codex".to_owned(), codex_version(&t.codex_argv))]),
             Self::Gui(_) => HashMap::from([("antigravity".to_owned(), UNKNOWN.to_owned())]),
+            Self::Pull(s) => HashMap::from([(
+                s.runtime.name().to_owned(),
+                program_version(&s.argv(), s.runtime.version_env()),
+            )]),
         }
     }
 
@@ -512,6 +692,10 @@ impl Participant {
             Self::Gui(_) => Err(io::Error::other(
                 "GUI conversations have no unattended wake route",
             )),
+            Self::Pull(s) => Err(io::Error::other(format!(
+                "a {} session reads by pull: it has no wake route",
+                s.runtime.label()
+            ))),
         }
     }
 
@@ -531,9 +715,32 @@ impl Participant {
                 ))
             }
             Self::Codex(t) => Box::new(CodexSource::new(&t.thread_id, home, started_at, local)),
-            Self::Gui(_) => Box::new(GuiSource),
+            Self::Gui(_) => Box::new(NoSource),
+            Self::Pull(s) if s.runtime == Runtime::Grok => {
+                Box::new(GrokSource::new(&s.runtime_home, &s.session_id, started_at))
+            }
+            Self::Pull(_) => Box::new(NoSource),
         }
     }
+}
+
+/// A pull session's title: the one it gave, else its runtime, folder and the start of its id.
+fn pull_title(s: &PullSession) -> String {
+    if let Some(given) = title_form(&s.title_text) {
+        return given;
+    }
+    let base = Path::new(&s.cwd)
+        .file_name()
+        .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+    let short: String = s
+        .session_id
+        .rsplit('-')
+        .next()
+        .unwrap_or("")
+        .chars()
+        .take(6)
+        .collect();
+    format!("{} {base} {short}", s.runtime.label())
 }
 
 /// The home folder the adapter reads sessions under.
@@ -561,18 +768,63 @@ pub fn missing_inbox_vars(env: &HashMap<String, String>) -> Vec<&'static str> {
 /// `CLAUDECODE=1` in its children; Codex gives them no variable of its own (measured on
 /// 26.1111), so a Codex host is a parent process named `codex`. Neither is inferred from the
 /// other's absence. A Codex parent wins: Codex started from a Claude session inherits its mark.
+///
+/// The pull runtimes are known by their parent process too, since each passes its own
+/// environment on to its MCP servers and a runtime started from a Claude session hands them
+/// `CLAUDECODE=1` (Grok 1.0.112, measured): Grok is a parent named `grok`; Gemini CLI and
+/// Cursor run under node (the process is named `MainThread`), so Gemini is a parent whose
+/// command line names its `gemini` script with `GEMINI_CLI=1` set, and Cursor one whose command
+/// line runs from Cursor's `cursor-agent` install, whatever name launched it; Devin is a parent
+/// named `devin`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Host {
     Claude,
     Codex,
+    Pull(Runtime),
     Unknown,
 }
 
 impl Host {
     pub fn detect(env: &HashMap<String, String>, parent_name: Option<&str>) -> Self {
-        let stem = parent_name.and_then(|n| Path::new(n).file_stem());
-        if stem.is_some_and(|s| s.eq_ignore_ascii_case("codex")) {
+        Self::detect_parent(env, parent_name, &[])
+    }
+
+    /// As `detect`, with the parent's command line (`parent_argv`), which tells a node parent
+    /// apart.
+    pub fn detect_parent(
+        env: &HashMap<String, String>,
+        parent_name: Option<&str>,
+        parent_argv: &[String],
+    ) -> Self {
+        let stem = parent_name
+            .and_then(|n| Path::new(n).file_stem())
+            .map(|s| s.to_string_lossy().to_ascii_lowercase());
+        let named = |name: &str| stem.as_deref() == Some(name);
+        if named("codex") {
             return Self::Codex;
+        }
+        if named("grok") || stem.as_deref().is_some_and(|s| s.starts_with("grok-")) {
+            return Self::Pull(Runtime::Grok);
+        }
+        let file_names: Vec<String> = parent_argv
+            .iter()
+            .filter_map(|a| Path::new(a).file_name())
+            .map(|n| n.to_string_lossy().to_ascii_lowercase())
+            .collect();
+        if parent_argv.iter().any(|a| {
+            a.replace('\\', "/")
+                .split('/')
+                .any(|part| part.eq_ignore_ascii_case("cursor-agent"))
+        }) {
+            return Self::Pull(Runtime::Cursor);
+        }
+        if env.get("GEMINI_CLI").is_some_and(|v| v == "1")
+            && file_names.iter().any(|n| n == "gemini" || n == "gemini.js")
+        {
+            return Self::Pull(Runtime::Gemini);
+        }
+        if named("devin") {
+            return Self::Pull(Runtime::Devin);
         }
         if env.get("CLAUDECODE").is_some_and(|v| v == "1") {
             return Self::Claude;
@@ -584,9 +836,23 @@ impl Host {
         match self {
             Self::Claude => "claude",
             Self::Codex => "codex",
+            Self::Pull(runtime) => runtime.name(),
             Self::Unknown => "unknown",
         }
     }
+}
+
+/// The command line of process `pid`, argument by argument; empty where it cannot be read
+/// (Windows, or a process gone).
+pub fn process_argv(pid: u32) -> Vec<String> {
+    std::fs::read(format!("/proc/{pid}/cmdline"))
+        .map(|raw| {
+            raw.split(|&b| b == 0)
+                .filter(|a| !a.is_empty())
+                .map(|a| String::from_utf8_lossy(a).into_owned())
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// This process's parent: its id and executable file name.
@@ -996,5 +1262,85 @@ mod tests {
             (claude.endpoint_ref(), codex.endpoint_ref()),
             ("claude-inbox", "codex-queue")
         );
+    }
+
+    fn argv(words: &[&str]) -> Vec<String> {
+        words.iter().map(|w| (*w).to_owned()).collect()
+    }
+
+    #[test]
+    fn each_pull_runtime_is_known_by_its_parent_ahead_of_a_claude_mark_it_inherited() {
+        let claude = env(&[("CLAUDECODE", "1")]);
+        assert_eq!(
+            Host::detect_parent(&claude, Some("grok"), &argv(&["grok", "-p", "x"])),
+            Host::Pull(Runtime::Grok)
+        );
+        assert_eq!(
+            Host::detect_parent(&claude, Some("devin"), &argv(&["devin"])),
+            Host::Pull(Runtime::Devin)
+        );
+        // Cursor's launcher runs its own node under the name it was called by; its install
+        // folder is what names it, so Grok's `agent` link is never taken for Cursor.
+        let cursor = argv(&[
+            "/home/u/.local/bin/agent",
+            "--use-system-ca",
+            "/home/u/.local/share/cursor-agent/versions/2026.12.15-99da7c2/index.js",
+        ]);
+        assert_eq!(
+            Host::detect_parent(&claude, Some("MainThread"), &cursor),
+            Host::Pull(Runtime::Cursor)
+        );
+        assert_eq!(
+            Host::detect_parent(&claude, Some("agent"), &argv(&["/home/u/.local/bin/agent"])),
+            Host::Claude
+        );
+        // Gemini runs as node with its script on the command line and GEMINI_CLI=1 set.
+        let gemini = argv(&[
+            "/usr/bin/node",
+            "--max-old-space-size=4096",
+            "/home/u/.local/bin/gemini",
+        ]);
+        let marked = env(&[("CLAUDECODE", "1"), ("GEMINI_CLI", "1")]);
+        assert_eq!(
+            Host::detect_parent(&marked, Some("MainThread"), &gemini),
+            Host::Pull(Runtime::Gemini)
+        );
+        assert_eq!(
+            Host::detect_parent(&claude, Some("MainThread"), &gemini),
+            Host::Claude,
+            "a gemini script without Gemini's own mark is not taken for it"
+        );
+        assert_eq!(
+            Host::detect_parent(&env(&[]), Some("pi"), &argv(&["pi"])),
+            Host::Unknown
+        );
+        assert_eq!(Host::Pull(Runtime::Gemini).name(), "gemini");
+    }
+
+    #[test]
+    fn a_pull_session_reads_on_demand_and_has_no_wake() {
+        let session = Participant::Pull(PullSession {
+            runtime: Runtime::Cursor,
+            session_id: "cursor-proc-41-9001".to_owned(),
+            title_text: String::new(),
+            cwd: "/work/app".to_owned(),
+            from_env: false,
+            runtime_home: PathBuf::from("/nonexistent"),
+        });
+        assert_eq!(session.provider(), "cursor");
+        assert_eq!(session.endpoint_ref(), "cursor-mcp-pull");
+        assert_eq!(session.send_modes(), ["auto"]);
+        assert!(session.on_demand());
+        assert!(!session.one_notice());
+        assert_eq!(session.title(Path::new("/nonexistent")), "Cursor app 9001");
+        assert!(session.wake("line").is_err());
+        let titled = Participant::Pull(PullSession {
+            title_text: "Review bot".to_owned(),
+            ..match session {
+                Participant::Pull(s) => s,
+                _ => unreachable!(),
+            }
+        });
+        assert_eq!(titled.title(Path::new("/nonexistent")), "Review bot");
     }
 }

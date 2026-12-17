@@ -7,7 +7,9 @@ use duplex_adapter::adapter::Adapter;
 use duplex_adapter::config::AdapterConfig;
 #[cfg(target_os = "linux")]
 use duplex_adapter::identity::GuiConversation;
-use duplex_adapter::identity::{CodexTask, Host, Participant, SessionIdentity};
+use duplex_adapter::identity::{
+    CodexTask, Host, Participant, PullSession, Runtime, SessionIdentity,
+};
 use duplex_adapter::runtime::{Clause, Evidence, Exit, Verdict, tell_unbound};
 use duplex_adapter::watch::{Event, Source, Turn, TurnState};
 use duplex_proto::wake::{NOTICE_LINE, wake_line};
@@ -375,6 +377,55 @@ fn gui_registration_claims_only_during_receive_and_never_wakes() {
 }
 
 #[test]
+fn a_pull_session_registers_as_its_runtime_and_is_never_claimed_for_or_woken_by_the_poll() {
+    for runtime in [
+        Runtime::Grok,
+        Runtime::Gemini,
+        Runtime::Cursor,
+        Runtime::Devin,
+    ] {
+        let broker = Broker::start();
+        let config = AdapterConfig {
+            broker_url: broker.url.clone(),
+            enrollment_token: "enroll".into(),
+            poll_seconds: 0.1,
+            token_dir: None,
+        };
+        let adapter = Adapter::with_parts(
+            config,
+            Participant::Pull(PullSession {
+                runtime,
+                session_id: "3d282896-7751-42a7-905c-d391c95af9d3".into(),
+                title_text: String::new(),
+                cwd: "/work/site".into(),
+                from_env: runtime == Runtime::Grok,
+                runtime_home: std::env::temp_dir(),
+            }),
+            std::env::temp_dir(),
+            Box::new(Turns::of(&[Turn::UNKNOWN])),
+            Box::new(|_| panic!("a pull session has no wake")),
+        );
+        adapter.register().unwrap();
+        let registered = broker.bodies(REGISTER);
+        assert_eq!(registered[0]["provider"], runtime.name());
+        assert_eq!(
+            registered[0]["native_id"],
+            "3d282896-7751-42a7-905c-d391c95af9d3"
+        );
+        assert_eq!(registered[0]["capabilities"]["delivery"], "on_demand");
+        assert_eq!(registered[0]["capabilities"]["send_modes"], json!(["auto"]));
+        assert!(registered[0]["capabilities"].get("rewake").is_none());
+        broker.will_claim(delivery("auto"));
+        assert!(!adapter.poll_once().unwrap(), "{}", runtime.name());
+        assert!(broker.bodies(CLAIM).is_empty(), "{}", runtime.name());
+        let received = adapter.receive_on_demand(None, None).unwrap();
+        assert_eq!(received.len(), 1);
+        assert_eq!(broker.bodies(CLAIM)[0]["pull"], true);
+        assert_eq!(broker.bodies(STATE).last().unwrap()["state"], "consumed");
+    }
+}
+
+#[test]
 fn every_claim_carries_the_turn_read_just_before_it_numbered_in_order_and_from_one_after_a_registration()
  {
     let broker = Broker::start();
@@ -729,6 +780,7 @@ fn a_claude_host_without_its_inbox_reports_an_unbound_breach() {
 fn each_session_declares_its_client_and_its_own_id_on_every_call() {
     let broker = Broker::start();
     let (claude, _) = adapter(&broker, &Turns::of(&[Turn::of(TurnState::Idle)]));
+    assert!(claude.listen("s-1", "b1").is_err());
     claude.poll_once().unwrap();
     let claude_says = ["estate-client: claude", "estate-orch: s-1"];
     assert_eq!(broker.declared(REGISTER), [claude_says]);
@@ -1158,6 +1210,7 @@ fn state_of(n: u32) -> String {
 
 /// What a Codex thread's rollout and queue show, as a test sets them.
 struct View {
+    busy: bool,
     events: Vec<Event>,
     idle_since: Option<f64>,
     queued: Option<bool>,
@@ -1170,6 +1223,7 @@ struct Thread(Arc<Mutex<View>>);
 impl Default for Thread {
     fn default() -> Self {
         Self(Arc::new(Mutex::new(View {
+            busy: false,
             events: Vec::new(),
             idle_since: None,
             queued: Some(true),
@@ -1200,11 +1254,15 @@ impl Thread {
 impl Source for Thread {
     fn sample(&mut self) -> (Turn, Vec<Event>) {
         let events = std::mem::take(&mut self.0.lock().unwrap().events);
-        (Turn::of(TurnState::Idle), events)
+        (self.peek_turn(), events)
     }
 
     fn peek_turn(&mut self) -> Turn {
-        Turn::of(TurnState::Idle)
+        Turn::of(if self.0.lock().unwrap().busy {
+            TurnState::Busy
+        } else {
+            TurnState::Idle
+        })
     }
 
     fn idle_since(&mut self) -> Option<f64> {
@@ -1287,6 +1345,223 @@ fn failing_notice_adapter(broker: &Broker, thread: &Thread) -> (Adapter, Woken, 
 fn tick(adapter: &Adapter, now: &Now, seconds: f64) {
     *now.lock().unwrap() += seconds;
     adapter.watch_once();
+}
+
+/// Exercise the in-turn listener through the MCP table, including argument validation.
+fn listen(adapter: &Arc<Adapter>, binding: &str) -> Result<Value, String> {
+    use duplex_adapter::mcp::tools::{Server, tools};
+    let server = Server::new(json!({"host":"codex"}));
+    server.set(Arc::clone(adapter));
+    let tool = tools()
+        .into_iter()
+        .find(|t| t.name == "bridge_listen")
+        .expect("Codex listener");
+    let args = tool.table.normalized(
+        json!({"thread_id":"01a23a0e-51e4-7573-b88b-dc73b595de77",
+        "binding_id":binding})
+        .as_object()
+        .unwrap(),
+    )?;
+    (tool.handler)(&server, &args).map_err(|e| format!("{e:?}"))
+}
+
+fn live_thread() -> Thread {
+    let thread = Thread::default();
+    thread.0.lock().unwrap().busy = true;
+    thread
+}
+
+fn live_adapter(broker: &Broker, thread: &Thread) -> (Arc<Adapter>, Woken, Clocks) {
+    let (mut adapter, woken, wall) = notice_adapter(broker, thread);
+    if let Participant::Codex(task) = &mut adapter.identity {
+        task.thread_id = "01a23a0e-51e4-7573-b88b-dc73b595de77".into();
+    }
+    let monotonic = Arc::new(Mutex::new(std::time::Instant::now()));
+    let clock = Arc::clone(&monotonic);
+    adapter.monotonic = Box::new(move || *clock.lock().unwrap());
+    adapter.watch_once();
+    (Arc::new(adapter), woken, Clocks { wall, monotonic })
+}
+
+#[test]
+fn live_mail_is_consumed_in_the_busy_turn_without_a_queue_turn() {
+    let broker = Broker::start();
+    let thread = live_thread();
+    let (adapter, woken, clock) = live_adapter(&broker, &thread);
+    let empty = listen(&adapter, "b1").unwrap();
+    assert_eq!(empty["pending"], 0);
+    assert_eq!(empty["sequence"], 0);
+    for n in 1..=2 {
+        broker.will_claim(delivery_n(n));
+        adapter.poll_once().unwrap();
+        let signal = listen(&adapter, "b1").unwrap();
+        assert_eq!(signal["pending"], 1);
+        assert_eq!(signal["sequence"], n);
+        assert!(!signal.to_string().contains("text "));
+        assert!(
+            broker.bodies(&state_of(n)).is_empty(),
+            "a pulse must never accept or consume mail"
+        );
+        assert!(woken.lock().unwrap().is_empty());
+        assert_eq!(
+            adapter.receive(None, None).unwrap()[0]["text"],
+            format!("text {n}")
+        );
+        let states = broker.bodies(&state_of(n));
+        assert_eq!(states[0]["state"], "accepted");
+        assert_eq!(states[1]["state"], "consumed");
+        clock.step(&adapter, 1.0);
+    }
+    clock.step(&adapter, 60.0);
+    assert!(woken.lock().unwrap().is_empty());
+    assert!(
+        broker.bodies("/api/adapter/binding").is_empty(),
+        "ticks stay local"
+    );
+}
+
+#[test]
+fn mail_arriving_during_a_read_or_overflowing_it_stays_live_until_read() {
+    for how in ["during", "overflow", "explicit", "stopped"] {
+        let broker = Broker::start();
+        let thread = live_thread();
+        let (adapter, woken, clock) = live_adapter(&broker, &thread);
+        listen(&adapter, "b1").unwrap();
+        broker.will_claim(delivery_n(1));
+        adapter.poll_once().unwrap();
+        let first = listen(&adapter, "b1").unwrap();
+        let mut next = delivery_n(2);
+        if how == "explicit" {
+            next["message"]["mode"] = json!("queue");
+        }
+        broker.will_claim(next);
+        let during = |_: &mut Value| {
+            if how == "during" {
+                adapter.poll_once().unwrap();
+            }
+        };
+        let one = |entries: &[Value]| entries.len() <= 1;
+        assert_eq!(adapter.receive(Some(&one), Some(&during)).unwrap().len(), 1);
+        let rest = listen(&adapter, "b1").unwrap();
+        assert_eq!(rest["pending"], 1);
+        if how != "explicit" {
+            assert!(woken.lock().unwrap().is_empty(), "{how}");
+            assert!(broker.bodies(&state_of(2)).is_empty(), "{how}");
+            assert_ne!(rest["sequence"], first["sequence"]);
+        }
+        if how == "stopped" {
+            clock.step(&adapter, 15.0);
+        }
+        let fallback = matches!(how, "explicit" | "stopped");
+        assert_eq!(woken.lock().unwrap().len(), usize::from(fallback), "{how}");
+        if fallback {
+            assert_eq!(broker.bodies(&state_of(2))[0]["state"], "accepted");
+        }
+        assert_eq!(adapter.receive(None, None).unwrap()[0]["text"], "text 2");
+        assert_eq!(broker.bodies(&state_of(2))[1]["state"], "consumed");
+    }
+}
+
+#[test]
+fn a_lost_listener_or_an_unread_signal_always_reaches_the_queue_once() {
+    for keep_listening in [false, true] {
+        let broker = Broker::start();
+        let thread = live_thread();
+        let (adapter, woken, clock) = live_adapter(&broker, &thread);
+        listen(&adapter, "b1").unwrap();
+        broker.will_claim(delivery_n(1));
+        adapter.poll_once().unwrap();
+        assert!(woken.lock().unwrap().is_empty());
+        let deadline = if keep_listening { 25 } else { 15 };
+        for passed in 1..=30 {
+            if keep_listening && passed % 6 == 0 {
+                listen(&adapter, "b1").unwrap();
+            }
+            clock.step(&adapter, 1.0);
+            assert_eq!(woken.lock().unwrap().len(), usize::from(passed >= deadline));
+        }
+        assert_eq!(*woken.lock().unwrap(), [NOTICE_LINE]);
+        let states = broker.bodies(&state_of(1));
+        assert_eq!(states.len(), 1);
+        assert_eq!(states[0]["state"], "accepted");
+        assert_eq!(states[0]["reason"], "queued");
+        assert_eq!(adapter.receive(None, None).unwrap().len(), 1);
+        thread.queue_holds(Some(false));
+        clock.step(&adapter, 1.0);
+        assert!(adapter.status()["notice"].is_null());
+        assert_eq!(adapter.status()["last_error"], "");
+        clock.step(&adapter, 45.0);
+        assert_eq!(woken.lock().unwrap().len(), 1);
+    }
+}
+
+#[test]
+fn live_delivery_respects_idle_queued_stale_and_wrong_bindings() {
+    for scenario in [
+        "idle",
+        "queue",
+        "stale",
+        "wrong",
+        "thread",
+        "renewed",
+        "stopped",
+        "no listener",
+    ] {
+        let broker = Broker::start();
+        let thread = live_thread();
+        let (adapter, woken, clock) = live_adapter(&broker, &thread);
+        match scenario {
+            "wrong" => assert!(listen(&adapter, "wrong").is_err()),
+            "thread" => assert!(adapter.listen("another-thread", "b1").is_err()),
+            "renewed" => {
+                listen(&adapter, "b1").unwrap();
+                adapter.register().unwrap();
+                adapter.watch_once();
+            }
+            "no listener" => (),
+            _ => {
+                listen(&adapter, "b1").unwrap();
+            }
+        }
+        if scenario == "idle" {
+            thread.0.lock().unwrap().busy = false;
+            clock.step(&adapter, 1.0);
+        } else if scenario == "stale" {
+            clock.step(&adapter, 60.0);
+        }
+        let mut delivery = delivery_n(1);
+        if scenario == "queue" {
+            delivery["message"]["mode"] = json!("queue");
+        }
+        broker.will_claim(delivery);
+        adapter.poll_once().unwrap();
+        if scenario == "stopped" {
+            assert!(woken.lock().unwrap().is_empty());
+            thread.0.lock().unwrap().busy = false;
+            clock.step(&adapter, 1.0);
+        }
+        assert_eq!(*woken.lock().unwrap(), [NOTICE_LINE], "{scenario}");
+    }
+}
+
+#[test]
+fn a_failed_fallback_does_not_report_a_read_or_an_accepted_wake() {
+    let broker = Broker::start();
+    let thread = live_thread();
+    let (adapter, woken, _, failure) = failing_notice_adapter(&broker, &thread);
+    adapter.watch_once();
+    adapter.listen("t-9", "b1").unwrap();
+    broker.will_claim(delivery_n(1));
+    adapter.poll_once().unwrap();
+    assert!(broker.bodies(&state_of(1)).is_empty());
+    thread.0.lock().unwrap().busy = false;
+    failure.set(true);
+    adapter.watch_once();
+    assert!(woken.lock().unwrap().is_empty());
+    let states = broker.bodies(&state_of(1));
+    assert_eq!(states.len(), 1);
+    assert_eq!(states[0]["state"], "failed");
+    assert_eq!(adapter.waiting(), 0);
 }
 
 fn drains(broker: &Broker) -> Vec<Value> {
@@ -1530,9 +1805,9 @@ fn a_line_that_failed_to_send_is_tried_again_by_a_sample_and_not_in_between() {
     // Samples inside the wait leave the queue command alone.
     tick(&adapter, &now, 10.0);
     assert_eq!(down.tries(), tries, "not again at once");
-    // The queue works again: the next sample past the wait sends the line.
+    // The queue works again. Retry at the exact 30 second boundary.
     down.set(false);
-    tick(&adapter, &now, 25.0);
+    tick(&adapter, &now, 20.0);
     assert_eq!(woken.lock().unwrap().len(), 2);
     assert_eq!(adapter.status()["notice"], "queued");
 }

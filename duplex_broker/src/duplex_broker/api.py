@@ -32,7 +32,7 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from pydantic import BaseModel, ConfigDict, Field
 
-from . import __version__, resume, runtime, tasks, waker
+from . import __version__, flows, flows_api, handoffs, resume, runtime, search, spawns, tasks, waker
 from .assist import DEFAULT_URL as ASSIST_URL
 from .assist import AssistClient
 from .connector import Connector, Resolve, Send, Unauthorized, admit, foreign_origin
@@ -56,6 +56,7 @@ from .store import (
     Declared,
     DeliveryState,
     Device,
+    DiscoveryState,
     Event,
     Forbidden,
     Invalid,
@@ -125,6 +126,7 @@ class Settings:
     services: dict[str, str] = field(default_factory=dict)  # name -> bearer token of a named service
     waker_token: str = ""  # the waker's bearer token; empty turns its routes off (404)
     waker_grace: float = waker.LIVE_SECONDS  # seconds after a start in which every binding counts as live
+    spawn_requires_owner: bool = False  # a session's spawn request waits for the owner's approval
     trusted_proxies: frozenset[str] = frozenset({"172.30.32.2"})
     subscriber_queue: int = 1000
     stream_ping: float = 25.0  # seconds between pings on an idle adapter stream
@@ -189,9 +191,9 @@ def _same(a: str, b: str) -> bool:
     return hmac.compare_digest(a.encode(), b.encode())
 
 
-def _public_binding(binding: Binding, highest: str) -> dict[str, Any]:
+def _public_binding(binding: Binding, highest: str, *, expired: bool = False) -> dict[str, Any]:
     """A binding with whether its adapter is older than the newest live adapter."""
-    return {**asdict(binding), "adapter_behind": adapter_behind(binding, highest)}
+    return {**asdict(binding), "adapter_behind": adapter_behind(binding, highest), "expired": expired}
 
 
 # A declared value as a header carries it (the estate-id rule): trimmed, at most 128 characters, anything
@@ -431,7 +433,7 @@ class UnboundIn(BaseModel):
     """A probe breach from an adapter that cannot bind, so has no adapter token. Its versions and clause
     are checked by `Runtime.unbound`."""
 
-    provider: Literal["claude", "codex"]
+    provider: Literal["claude", "codex", "grok"]
     runtime_version: str = Field(max_length=100)
     adapter_version: str = Field(max_length=100)
     clause: str = Field(min_length=1, max_length=60)
@@ -447,6 +449,37 @@ class WakerStartIn(BaseModel):
     report_id: str = Field(min_length=3, max_length=120)  # `<request id>:<n>`, the same on every retry
     ok: bool
     route: str = Field(min_length=1, max_length=80)
+    detail: str = Field(default="", max_length=300)
+
+
+class SpawnIn(BaseModel):
+    host: str = Field(min_length=1, max_length=63)
+    runtime: Literal["claude", "codex"]
+    workspace: str = Field(min_length=1, max_length=1000)
+    task: str = Field(min_length=1, max_length=spawns.MAX_TASK)
+    done_when: str | None = Field(default=None, max_length=spawns.MAX_DONE_WHEN)
+    model: str | None = Field(default=None, max_length=80)
+    title: str | None = Field(default=None, max_length=200)
+
+
+class WakerHostIn(BaseModel):
+    host: str = Field(min_length=1, max_length=63)
+
+
+class WakerPollIn(WakerHostIn):
+    policy: dict[str, Any] = Field(default_factory=dict)  # what the waker's policy allows, shown to the owner
+
+
+class WakerFailIn(WakerHostIn):
+    reason: str = Field(min_length=1, max_length=500)
+
+
+class WakerStartedIn(WakerHostIn):
+    pid: int = Field(ge=1, le=2**31)
+
+
+class WakerEndedIn(WakerHostIn):
+    how: Literal["released", "idle", "lifetime", "exited", "lost"]
     detail: str = Field(default="", max_length=300)
 
 
@@ -630,6 +663,10 @@ def create_app(store: Store, settings: Settings) -> FastAPI:
         while True:
             await asyncio.sleep(settings.collaboration_sweep)
             try:
+                await run_in_threadpool(handoffs.sweep, store)
+            except Exception:
+                log.exception("session handoff sweep failed")
+            try:
                 await run_in_threadpool(store.expire_collaborations)
             except Exception:
                 log.exception("collaboration sweep failed")
@@ -653,6 +690,14 @@ def create_app(store: Store, settings: Settings) -> FastAPI:
                 await run_in_threadpool(breaches.sweep)
             except Exception:
                 log.exception("runtime breach sweep failed")
+            try:
+                await run_in_threadpool(flows.sweep, store)
+            except Exception:
+                log.exception("flow sweep failed")
+            try:
+                await run_in_threadpool(spawns.sweep, store)
+            except Exception:
+                log.exception("spawn sweep failed")
 
     app = FastAPI(
         title="duplex-chat broker",
@@ -846,6 +891,30 @@ def create_app(store: Store, settings: Settings) -> FastAPI:
         """The waker's recent attempts to open a closed session, newest first."""
         return waker.recent_starts(store)
 
+    @app.get("/api/spawns")
+    def owner_spawns(
+        actor: User, open_only: Annotated[int, Query(alias="open", ge=0, le=1)] = 0
+    ) -> list[dict[str, Any]]:
+        """Spawned workers, oldest first (the newest 200); open=1 keeps those not yet ended."""
+        return spawns.list_for(store, actor, bool(open_only))
+
+    @app.post("/api/spawns", status_code=201)
+    def owner_spawn(body: SpawnIn, actor: User) -> dict[str, Any]:
+        """The owner asks a host's waker for a worker; its task comes to the owner's direct conversation."""
+        return spawns.create(store, actor, **body.model_dump(), requires_owner=False)
+
+    @app.get("/api/spawn-hosts")
+    def owner_spawn_hosts(actor: User) -> list[dict[str, Any]]:
+        return spawns.hosts(store)
+
+    @app.post("/api/spawns/{spawn_id}/approve")
+    def owner_spawn_approve(spawn_id: str, actor: User) -> dict[str, Any]:
+        return spawns.approve(store, actor, spawn_id)
+
+    @app.post("/api/spawns/{spawn_id}/release")
+    def owner_spawn_release(spawn_id: str, actor: User, body: CancelIn | None = None) -> dict[str, Any]:
+        return spawns.release(store, actor, spawn_id, body.reason if body else None)
+
     @app.get("/api/limits")
     def owner_limits(actor: User) -> list[dict[str, Any]]:
         """Usage-limit resumes, newest first, with what became of each."""
@@ -883,11 +952,15 @@ def create_app(store: Store, settings: Settings) -> FastAPI:
 
     @app.get("/api/sessions")
     def sessions(
-        actor: User, idle: bool = False, older_than_days: Annotated[int | None, Query(ge=1)] = None
+        actor: User,
+        idle: bool = False,
+        older_than_days: Annotated[int | None, Query(ge=1)] = None,
+        expired: bool = False,
     ) -> list[dict[str, Any]]:
         highest = store.highest_adapter_version()
-        bindings = store.list_bindings(state="idle" if idle else "live", older_than_days=older_than_days)
-        return [{**_public_binding(b, highest), "idle": idle} for b in bindings]
+        state: DiscoveryState = "expired" if expired else "idle" if idle else "live"
+        bindings = store.list_bindings(state=state, older_than_days=older_than_days)
+        return [{**_public_binding(b, highest, expired=expired), "idle": state == "idle"} for b in bindings]
 
     @app.post("/api/sessions/retire-idle")
     def retire_idle(body: RetireIdleIn, actor: User) -> dict[str, list[str]]:
@@ -989,6 +1062,34 @@ def create_app(store: Store, settings: Settings) -> FastAPI:
             response.status_code = 200  # a repeat of a report already taken
         return kept
 
+    @app.post("/api/waker/spawns/poll")
+    def waker_spawn_poll(body: WakerPollIn, request: Request) -> dict[str, Any]:
+        """The spawn requests for the waker's own host, and the spawns that may have a worker there."""
+        require_waker(request)
+        return spawns.poll(store, body.host, body.policy)
+
+    @app.post("/api/waker/spawns/{spawn_id}/claim")
+    def waker_spawn_claim(spawn_id: str, body: WakerHostIn, request: Request) -> dict[str, Any]:
+        """Take a request its policy allowed; the answer holds the worker's one-time registration token."""
+        require_waker(request)
+        view, token = spawns.claim(store, body.host, spawn_id)
+        return {**view, "token": token}
+
+    @app.post("/api/waker/spawns/{spawn_id}/failed")
+    def waker_spawn_failed(spawn_id: str, body: WakerFailIn, request: Request) -> dict[str, Any]:
+        require_waker(request)
+        return spawns.fail(store, body.host, spawn_id, body.reason)
+
+    @app.post("/api/waker/spawns/{spawn_id}/started")
+    def waker_spawn_started(spawn_id: str, body: WakerStartedIn, request: Request) -> dict[str, Any]:
+        require_waker(request)
+        return spawns.started(store, body.host, spawn_id, body.pid)
+
+    @app.post("/api/waker/spawns/{spawn_id}/ended")
+    def waker_spawn_ended(spawn_id: str, body: WakerEndedIn, request: Request) -> dict[str, Any]:
+        require_waker(request)
+        return spawns.ended(store, body.host, spawn_id, body.how, body.detail)
+
     @app.get("/api/service/{name}/sessions")
     def service_sessions(name: str, request: Request) -> list[dict[str, Any]]:
         require_service(name, request)
@@ -1016,11 +1117,19 @@ def create_app(store: Store, settings: Settings) -> FastAPI:
 
     @app.post("/api/sessions/{binding_id}/release")
     def release(binding_id: str, actor: User) -> dict[str, Any]:
-        return _public_binding(store.release_binding(actor, binding_id), store.highest_adapter_version())
+        binding = store.release_binding(actor, binding_id)
+        return _public_binding(
+            binding, store.highest_adapter_version(), expired=store.binding_expired(binding)
+        )
 
     @app.post("/api/sessions/{binding_id}/retire")
     def retire(binding_id: str, actor: User) -> dict[str, Any]:
         return _public_binding(store.retire_binding(actor, binding_id), store.highest_adapter_version())
+
+    # A request body keeps words from private conversations out of URL and proxy logs.
+    @app.post("/api/messages/search")
+    def search_messages(body: search.SearchIn, actor: User) -> dict[str, Any]:
+        return search.messages(store, actor, body)
 
     @app.get("/api/conversations")
     def conversations(actor: User) -> list[dict[str, Any]]:
@@ -1047,7 +1156,10 @@ def create_app(store: Store, settings: Settings) -> FastAPI:
 
     @app.get("/api/conversations/{conversation_id}")
     def get_conversation(conversation_id: str, actor: User) -> dict[str, Any]:
-        return _detail(actor, conversation_id)
+        return {
+            **_detail(actor, conversation_id),
+            "last_event_seq": search.last_seq(store, actor, conversation_id),
+        }
 
     @app.post("/api/conversations/{conversation_id}/mode")
     def set_mode(conversation_id: str, body: ModeIn, actor: User) -> dict[str, Any]:
@@ -1267,7 +1379,15 @@ def create_app(store: Store, settings: Settings) -> FastAPI:
 
     @app.post("/api/adapter/register", status_code=201)
     def register(body: RegisterIn, request: Request) -> dict[str, Any]:
-        require_enrollment(request)
+        # A spawned worker registers with its spawn's one-time token in place of the enrollment token.
+        header = request.headers.get("authorization", "")
+        spawn = (
+            spawns.for_token(store, header.removeprefix("Bearer ")) if header.startswith("Bearer ") else None
+        )
+        if spawn is None:
+            require_enrollment(request)
+        else:
+            spawns.check_registration(spawn, body.provider, body.native_id)
         contract = body.adapter.contract if body.adapter else {}
         binding, token = store.register_binding(
             body.provider,
@@ -1284,6 +1404,8 @@ def create_app(store: Store, settings: Settings) -> FastAPI:
             then=lambda db, previous, new: breaches.registered(db, previous, new, contract),
         )
         tasks.sync_observed(store, binding.id)  # registration resets the turn state a wait was read from
+        if spawn is not None:
+            spawns.link(store, spawn["id"], binding)
         return {
             "binding": _public_binding(binding, store.highest_adapter_version()),
             "token": token,
@@ -1300,7 +1422,9 @@ def create_app(store: Store, settings: Settings) -> FastAPI:
         """The adapter's own binding, with whether a newer adapter runs in another active session, the live
         runtime breaches on its runtime version, and what runtime hold, if any, keeps it from claiming."""
         return {
-            **_public_binding(binding, store.highest_adapter_version()),
+            **_public_binding(
+                binding, store.highest_adapter_version(), expired=store.binding_expired(binding)
+            ),
             "runtime_breaches": breaches.open_for(binding),
             "runtime_hold": breaches.hold_of(binding),
         }
@@ -1369,7 +1493,12 @@ def create_app(store: Store, settings: Settings) -> FastAPI:
         title without case: a recipient name in a conversation they share is refused as ambiguous, while a
         task's `to` (the exact title, live sessions only) stays unique unless a live one has it exactly."""
         renamed, shared = store.retitle_binding(binding, body.title)
-        return {"binding": _public_binding(renamed, store.highest_adapter_version()), "shared_with": shared}
+        return {
+            "binding": _public_binding(
+                renamed, store.highest_adapter_version(), expired=store.binding_expired(renamed)
+            ),
+            "shared_with": shared,
+        }
 
     @app.post("/api/adapter/turn")
     def turn(body: TurnIn, binding: Adapter) -> dict[str, Any]:
@@ -1544,6 +1673,32 @@ def create_app(store: Store, settings: Settings) -> FastAPI:
     def adapter_question_withdraw(question_id: str, binding: Adapter) -> dict[str, Any]:
         return tasks.withdraw(store, binding, question_id)
 
+    @app.post("/api/adapter/spawns", status_code=201)
+    def adapter_spawn(body: SpawnIn, binding: Adapter) -> dict[str, Any]:
+        """A session asks a host's waker for a worker; the task comes back to it as a delegated task."""
+        return spawns.create(
+            store,
+            Actor.binding(binding.id),
+            **body.model_dump(),
+            requires_owner=settings.spawn_requires_owner,
+        )
+
+    @app.get("/api/adapter/spawns")
+    def adapter_spawns(
+        binding: Adapter, open_only: Annotated[int, Query(alias="open", ge=0, le=1)] = 0
+    ) -> list[dict[str, Any]]:
+        return spawns.list_for(store, Actor.binding(binding.id), bool(open_only))
+
+    @app.get("/api/adapter/spawns/{spawn_id}")
+    def adapter_spawn_get(spawn_id: str, binding: Adapter) -> dict[str, Any]:
+        return spawns.get(store, Actor.binding(binding.id), spawn_id)
+
+    @app.post("/api/adapter/spawns/{spawn_id}/release")
+    def adapter_spawn_release(
+        spawn_id: str, binding: Adapter, body: CancelIn | None = None
+    ) -> dict[str, Any]:
+        return spawns.release(store, Actor.binding(binding.id), spawn_id, body.reason if body else None)
+
     @app.post("/api/adapter/limits", status_code=201)
     def adapter_limit(body: LimitIn, binding: Adapter, response: Response) -> dict[str, Any]:
         """A usage-limit failure and when it resets; a repeat of the same run and reset answers the row."""
@@ -1588,6 +1743,7 @@ def create_app(store: Store, settings: Settings) -> FastAPI:
     @app.get("/api/adapter/messages/{message_id}")
     def adapter_message_record(message_id: str, binding: Adapter, request: Request) -> dict[str, Any]:
         record = store.message_record(Actor.binding(binding.id), _stored_id(message_id))
+        store.note_binding_activity(binding)
         body = asdict(record)
         body["message"].update(shown_envelope(store.envelope(record.message)))
         body["message"]["id"] = _reply_id(record.message.id)
@@ -1611,12 +1767,24 @@ def create_app(store: Store, settings: Settings) -> FastAPI:
             _public_event(e)
             for e in store.events_after(reader, _stored_id(conversation_id), after, min(limit, 500))
         ]
+        if any(e["type"] == "message.accepted" for e in events):
+            store.note_binding_activity(binding)
         for event in events:
             event["conversation_id"] = _reply_id(event["conversation_id"])
             if event["message_id"] is not None:
                 event["message_id"] = _reply_id(event["message_id"])
         return events
 
+    flows_api.mount(
+        app,
+        store,
+        user=user,
+        adapter=adapter,
+        browser_csrf=_browser_csrf,
+        device_bearer=_device_bearer,
+        declared=declared,
+        same=_same,
+    )
     app.state.readiness = readiness
     app.state.connector = connector
     app.state.runtime = breaches

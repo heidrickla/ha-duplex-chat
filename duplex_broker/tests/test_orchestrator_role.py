@@ -207,7 +207,7 @@ def test_schema_23_upgrades_unassigned_and_keeps_the_assignment_across_restart(
         broker.close()
 
     broker = Store(path, now=clock)
-    assert broker.schema == SCHEMA_VERSION == 24
+    assert broker.schema == SCHEMA_VERSION
     with TestClient(create_app(broker, SETTINGS)) as connection:
         assert connection.get(RESOLVE_PATH, headers=REVIEW).json() == view("unassigned")
         owner = pair(connection)

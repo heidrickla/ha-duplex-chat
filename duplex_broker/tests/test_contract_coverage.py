@@ -152,6 +152,37 @@ def test_a_whole_small_contract_passes(tmp_path: Path) -> None:
     assert problems(tmp_path, ROWS) == []
 
 
+def test_a_feature_section_after_the_coverage_adds_its_own_clauses_and_rows(tmp_path: Path) -> None:
+    feature = """
+## A feature
+
+Prose about the feature, with a table that is not a clause table:
+
+| setting | meaning |
+|---|---|
+| `x` | y |
+
+### Clauses
+
+| clause | binds | rule |
+|---|---|---|
+| `c-rule` | `two` | only two does it |
+
+### Coverage
+
+| clause | implementer | test |
+|---|---|---|
+| `c-rule` | `one` | n/a: one never meets c |
+{rows}
+"""
+    doc = SMALL.format(rows="\n".join(ROWS)) + feature
+    parsed = cc.parse(doc.format(rows="| `c-rule` | `two` | `t/x_test.rs::two_does_a` |"))
+    assert list(parsed.clauses) == ["a-rule", "b-rule", "c-rule"] and len(parsed.rows) == 6
+    assert cc.structure_problems(parsed) + cc.test_problems(parsed, repo(tmp_path)) == []
+    short = cc.parse(doc.format(rows=""))
+    assert cc.structure_problems(short) == ["c-rule x two: no row"]
+
+
 def test_a_pair_without_a_row_is_named(tmp_path: Path) -> None:
     assert problems(tmp_path, ROWS[:1] + ROWS[2:]) == ["a-rule x two: no row"]
     assert problems(tmp_path, ROWS[:3]) == ["b-rule x two: no row"]

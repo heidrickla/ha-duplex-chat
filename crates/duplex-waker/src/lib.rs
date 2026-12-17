@@ -8,4 +8,5 @@ pub mod launch;
 pub mod log;
 pub mod machine;
 pub mod registry;
+pub mod spawn;
 pub mod waker;

@@ -242,9 +242,8 @@ impl Adapter {
         }
     }
 
-    /// The session has read, which gives it a fresh allowance of lines. Deliveries still unread
-    /// (put back because they overflowed the reply) are marked queued and get a line when none
-    /// is in the thread's queue.
+    /// A read grants a fresh allowance of lines. Signal any mail still waiting
+    /// to the live listener or keep one line for it in the Desktop queue.
     fn after_read(&self, read: bool) {
         if !self.identity.one_notice() {
             return;
@@ -258,14 +257,21 @@ impl Adapter {
             if read {
                 st.lines_sent = 0;
             }
+            if st.pending.is_empty() {
+                st.read_by = None;
+                return;
+            }
+            // A reply can fill up, or another message can arrive during
+            // the read. Keep that mail in the same busy turn. Reuse the
+            // first unread deadline so a short read never postpones a wake.
+            if self.signal_listener(&mut st) {
+                return;
+            }
             st.pending
                 .iter()
                 .map(|p| (p.delivery_id.clone(), p.accepted))
                 .collect()
         };
-        if waiting.is_empty() {
-            return;
-        }
         for (id, accepted) in &waiting {
             if *accepted {
                 continue;
@@ -701,6 +707,32 @@ impl Adapter {
             &format!("questions/{}/withdraw", quote(question_id, "")),
             None,
         )
+    }
+
+    /// Asks a host's waker for a new headless worker; `request` holds host, runtime,
+    /// workspace, task and the optional done_when, model and title.
+    pub fn spawn_worker(&self, request: &Value) -> Result<Value, AdapterError> {
+        Ok(self.post("/api/adapter/spawns", Some(request))?)
+    }
+
+    /// This session's spawns: one by id, or every one (open ones only with `open_only`).
+    pub fn spawns(&self, spawn_id: Option<&str>, open_only: bool) -> Result<Value, AdapterError> {
+        Ok(match spawn_id {
+            Some(id) => self.get(&format!("/api/adapter/spawns/{}", quote(id, "")))?,
+            None => self.get(&format!("/api/adapter/spawns?open={}", u8::from(open_only)))?,
+        })
+    }
+
+    pub fn release_spawn(
+        &self,
+        spawn_id: &str,
+        reason: Option<&str>,
+    ) -> Result<Value, AdapterError> {
+        let body = reason.map(|r| json!({"reason": r}));
+        Ok(self.post(
+            &format!("/api/adapter/spawns/{}/release", quote(spawn_id, "")),
+            body.as_ref(),
+        )?)
     }
 }
 

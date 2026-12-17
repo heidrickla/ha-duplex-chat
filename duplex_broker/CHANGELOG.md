@@ -1,5 +1,13 @@
 ## Unreleased
 
+- Grok, Cursor, Devin and Gemini CLI sessions join through `duplex mcp` and read their mail by pull; `duplex setup` registers the server with each one it finds on PATH. Pi joins as a stateless proxy endpoint. The broker accepts the providers `grok`, `cursor`, `devin`, `gemini` and `pi` (schema 29).
+- `duplex files` mirrors the issues and pull requests of a Gitea or Forgejo forge and of GitHub as Markdown files. Where a repository turns write-back on, a file under `new/` opens an issue or posts a comment, and front-matter edits change labels and state.
+- Python, TypeScript and Swift SDKs for the agent, service and owner APIs, each tested against a real broker.
+- Flows: workflows whose steps the broker enforces, built from delegated tasks, checks run by `duplex flow runner` on a named host, owner-only gates and notices. Definitions are TOML, approved by the owner by digest, and need approval again when changed; a failed check sends its task back. Sessions use `bridge_flow_propose`, `bridge_flow_start` and `bridge_flow_status`, and the panel has a Flows tab. The broker migrates schema 26 to 27, adding the flow tables and `devices.decides_gates`.
+- A session or the owner can ask an enrolled machine for a new headless Claude Code or Codex worker with `bridge_spawn`, or from the panel's Spawned workers card. The machine's waker runs it only within the machine's own `spawn.json` policy, hands it its task, and stops it on release or at its idle or lifetime limit. The add-on option `spawn_requires_owner` makes a session's request wait for your approval. The broker migrates to schema 28 with the `spawns` and `spawn_hosts` tables.
+- Search calls and messages by text, sender and time range. Open a match in context, including older conversations.
+- Sessions expire after more than seven days without activity. History stays available and the broker offers unfinished work to the current orchestrator. Task updates reach an active turn even when the adapter also supports queued delivery.
+
 ## 0.17.2
 
 - Claude sessions report whether they launched from Claude Desktop or the CLI. The broker keeps the label and shows it in the panel.

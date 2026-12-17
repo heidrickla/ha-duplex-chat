@@ -1,4 +1,4 @@
-//! The runtime contract: the named clauses the adapter rests on in Claude Code and Codex,
+//! The runtime contract: the named clauses the adapter rests on in Claude Code, Codex and Grok,
 //! each with a check. A new runtime release is used as it is; only a clause that fails on it
 //! is a breach, reported to the broker, which logs it and flags it for a fix.
 
@@ -8,7 +8,7 @@ pub mod probe;
 pub use contract::{Clause, Evidence, Exit, Observation, Verdict, WakeOutcome, classify};
 
 use crate::compat::{newer, version_key};
-use crate::identity::{Host, missing_inbox_vars};
+use crate::identity::{Host, Runtime, missing_inbox_vars};
 use crate::log;
 use duplex_proto::BrokerClient;
 use duplex_proto::client::Method;
@@ -150,8 +150,15 @@ pub fn held_by(hold: Option<&Value>) -> Value {
 }
 
 /// The start-time breach of a host that cannot bind: a Claude host whose environment lacks
-/// the session's inbox. None for a host that can bind or that is not identified.
+/// the session's inbox, or a Grok host that names no session. None for a host that can bind or
+/// that is not identified.
 pub fn unbound_breach(host: Host, env: &HashMap<String, String>) -> Option<(Clause, Evidence)> {
+    if host == Host::Pull(Runtime::Grok) {
+        return match probe::grok_session_env(env.get("GROK_SESSION_ID").map(String::as_str)) {
+            Verdict::Breach(evidence) => Some((Clause::GrokMcpSessionEnv, evidence)),
+            _ => None,
+        };
+    }
     if host != Host::Claude {
         return None;
     }
@@ -218,6 +225,21 @@ mod tests {
         Clause::of("claude_code")
             .map(|c| (c, Verdict::Pass))
             .collect()
+    }
+
+    #[test]
+    fn a_grok_host_that_names_no_session_is_unbound_and_one_that_names_it_is_not() {
+        let grok = Host::Pull(Runtime::Grok);
+        let (clause, _) = unbound_breach(grok, &HashMap::new()).expect("unbound");
+        assert_eq!(clause, Clause::GrokMcpSessionEnv);
+        let slash = HashMap::from([("GROK_SESSION_ID".to_owned(), "a/b".to_owned())]);
+        assert!(unbound_breach(grok, &slash).is_some());
+        let named = HashMap::from([(
+            "GROK_SESSION_ID".to_owned(),
+            "3d282896-7751-42a7-905c-d391c95af9d3".to_owned(),
+        )]);
+        assert!(unbound_breach(grok, &named).is_none());
+        assert!(unbound_breach(Host::Pull(Runtime::Cursor), &HashMap::new()).is_none());
     }
 
     #[test]

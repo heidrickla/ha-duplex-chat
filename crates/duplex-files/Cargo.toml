@@ -1,0 +1,26 @@
+[package]
+name = "duplex-files"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+description = "Mirrors forge and GitHub issues and pull requests as a Markdown file tree, with opt-in write-back and Duplex notices"
+
+[lib]
+name = "duplex_files"
+path = "src/lib.rs"
+
+[dependencies]
+duplex-proto.workspace = true
+# Already in the workspace through `duplex`: RFC 3339 times from the forges and for the change log.
+jiff = { version = "0.2", default-features = false, features = ["std"] }
+serde.workspace = true
+serde_json.workspace = true
+# Already in the workspace through `duplex`: content hashes for edits and the write-back ledger.
+sha2 = { version = "0.10", default-features = false }
+ureq.workspace = true
+
+[lints]
+workspace = true

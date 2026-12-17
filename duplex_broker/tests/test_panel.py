@@ -175,6 +175,8 @@ def test_a_direct_chat_sends_in_each_mode_and_the_delivery_state_shows(client: T
     assert [s["capabilities"]["send_modes"] for s in listed if s["id"] == session] == [FULL]
 
     direct = client.post("/api/direct-conversations", json={"binding_id": session}, headers=csrf).json()
+    [summary] = [c for c in client.get("/api/status").json()["conversations"] if c["id"] == direct["id"]]
+    assert summary["dm_binding_id"] == session
     detail = client.get(f"/api/conversations/{direct['id']}").json()
     members = {m["kind"]: m for m in detail["members"]}
     assert members["binding"]["title"] == "claude one" and members["binding"]["active"] is True
@@ -287,7 +289,7 @@ def test_a_group_is_created_run_and_removed_the_way_the_panel_does(client: TestC
     assert gid in [c["id"] for c in client.get("/api/conversations").json()]
 
 
-def test_a_session_is_released_and_retired_from_the_status_page(client: TestClient) -> None:
+def test_a_session_is_released_and_retired_from_the_sessions_view(client: TestClient) -> None:
     csrf = sign_in(client)
     session, _ = adapter(client, "gone soon", FULL)
     assert client.post(f"/api/sessions/{session}/release", headers=csrf).status_code == 200
@@ -311,6 +313,8 @@ def test_the_task_list_detail_and_cancel_the_panel_offers(client: TestClient) ->
     assert {"requester", "assignee", "status", "task", "created_at", "ended_at", "questions"} <= set(
         listed[0]
     )
+    assert listed[0]["done_when"] == "built" and listed[0]["result"] is None
+    assert listed[0]["updated_at"].endswith("Z")
     detail = client.get(f"/api/tasks/{task}").json()
     assert detail["done_when"] == "built" and detail["events"] and detail["result"] is None
 

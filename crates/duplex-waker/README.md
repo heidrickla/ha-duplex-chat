@@ -29,6 +29,10 @@ Every 30 s:
 - Children have no stdin, and Windows uses `CREATE_NO_WINDOW`. The waker reads a bounded Codex stderr diagnostic to detect an unsuccessful resume and reports a fixed description.
 - The launch allowlists in `src/launch.rs` pass the paths and settings needed for the provider’s subscription sign-in. Inherited API keys and tokens are removed. MCP servers that take a token from the environment start without it.
 
+## Spawned workers
+
+When `spawn.json` exists in the waker's home, the waker also takes requests for new headless Claude Code or Codex workers on this machine (`docs/spawn.md`). Every 5 s it polls `POST /api/waker/spawns/poll` with its host name and a summary of its policy, judges each request against the policy (runtime, workspace inside a root after resolving symlinks and `..`, `max_concurrent`, `max_per_day`), and fails one outside it with the reason before anything starts. For one inside it, it claims the request, writes the worker's adapter config with the one-time spawn token into `spawns/<id>/`, starts the worker with the launch allowlist's environment, and reports its process id. It stops a worker on release, after `idle_minutes` idle between turns or after `lifetime_minutes`, and reports one that exits by itself or that the broker lists but this waker does not hold. Its code is in `src/spawn.rs` and `src/spawn/`.
+
 ## What you see
 
 Nothing on screen: no window, no focus change. A Claude session started this way shows the turn (the wake line, `bridge_receive`, the reply) in the desktop app the next time the session opens there. A Codex thread runs the line in the local app-server daemon.
@@ -37,9 +41,12 @@ Nothing on screen: no window, no focus change. A Claude session started this way
 
 | Path | What |
 |---|---|
-| `~/.duplex-chat/waker.json` | `{"broker_url": "http://<broker>:8790", "token": "<the broker's waker_token>"}`. Read at start and every 30 s until valid. Only `http://` is accepted. |
+| `~/.duplex-chat/waker.json` | `{"broker_url": "http://<broker>:8790", "token": "<the broker's waker_token>", "host": "<optional spawn host name>"}`. Read at start and every 30 s until valid. Only `http://` is accepted. |
 | `~/.duplex-chat/waker.log` | UTC events for starts, skips, failures, reports, outages and child exits. Rotates past 1 MB. |
 | `~/.duplex-chat/waker.lock` | Linux kernel lock held for the waker's lifetime. Keep this file in place while the service runs. |
+| `~/.duplex-chat/spawn.json` | The machine's spawn policy (`docs/spawn.md`). Absent: no spawn requests are taken. |
+| `~/.duplex-chat/spawn-starts.json` | When workers were started in the last 24 h, for `max_per_day`. |
+| `~/.duplex-chat/spawns/<id>/` | A running worker's adapter config (with its spawn token) and MCP config, mode 0700; removed when the worker ends. |
 | `DUPLEX_WAKER_HOME` | Alternate configuration, log and lock directory for an isolated broker. |
 
 A second copy for the same waker home exits at once. Windows uses a named mutex and Linux uses a file lock.

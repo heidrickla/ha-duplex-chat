@@ -17,7 +17,7 @@ import sqlite3
 from collections.abc import Callable
 from typing import Any
 
-from .store import BROKER_BINDING_ID, Actor, Invalid, NotFound, Store, utc_iso
+from .store import BROKER_BINDING_ID, Actor, Invalid, NotFound, Store, untransferred_delivery, utc_iso
 
 LIVE_SECONDS = 90.0  # a binding heard from this recently, or holding its stream open, is live
 RETRY_AFTER = 15 * 60.0
@@ -36,14 +36,20 @@ _REQUESTS = (
     " WHERE d.state = 'queued' AND b.active = 1 AND b.provider IN ('claude', 'codex')"
     " AND NOT EXISTS (SELECT 1 FROM waker_starts w WHERE w.request_id = d.id AND w.at > ?)"
     " AND (SELECT COUNT(*) FROM waker_starts w WHERE w.request_id = d.id AND w.ok = 0) < ?"
-    " ORDER BY d.seq"
 )
 
 
 def requests(store: Store, live: Callable[[str], bool]) -> list[dict[str, Any]]:
     """The sessions to start now, oldest delivery first."""
     with store._read() as db:
-        rows = db.execute(_REQUESTS, (store._now() - RETRY_AFTER, MAX_FAILED_STARTS)).fetchall()
+        rows = [
+            row
+            for row in db.execute(
+                f"{_REQUESTS} AND {untransferred_delivery()} ORDER BY d.seq",
+                (store._now() - RETRY_AFTER, MAX_FAILED_STARTS),
+            )
+            if not store.binding_expired(store._binding(db, row["binding_id"]))
+        ]
     return [
         {
             "id": row["id"],

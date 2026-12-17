@@ -8,7 +8,7 @@ mod common;
 use duplex_adapter::adapter::Adapter;
 use duplex_adapter::config::AdapterConfig;
 use duplex_adapter::identity::{
-    CodexTask, GuiConversation, Participant, SessionIdentity, fold_case,
+    CodexTask, GuiConversation, Participant, PullSession, Runtime, SessionIdentity, fold_case,
 };
 use duplex_adapter::runtime::Exit;
 use duplex_adapter::watch::{Event, Limit, Source, Turn, TurnState};
@@ -150,6 +150,60 @@ fn a_gui_conversation_registers_on_demand_without_a_rewake_route() {
         .expect("GUI binding listed");
     assert_eq!(binding["capabilities"]["delivery"], "on_demand");
     assert!(binding["capabilities"].get("rewake").is_none());
+}
+
+fn pull(runtime: Runtime, id: &str) -> Participant {
+    Participant::Pull(PullSession {
+        runtime,
+        session_id: id.to_owned(),
+        title_text: String::new(),
+        cwd: "/work/app".to_owned(),
+        from_env: runtime == Runtime::Grok,
+        runtime_home: PathBuf::from("/nonexistent"),
+    })
+}
+
+/// A session of each pull runtime registers as its own provider, reading on demand; a message
+/// to it waits queued, wakes nothing, is handed over only to its own read, and its reply lands.
+#[test]
+#[ignore = "needs the real broker: DUPLEX_BROKER_PYTHON"]
+fn a_pull_session_registers_as_its_runtime_and_reads_its_mail_only_when_it_asks() {
+    for (runtime, id) in [
+        (Runtime::Grok, "01a2830f-b0ec-7521-88cb-41174994a38a"),
+        (Runtime::Gemini, "gemini-proc-4242-777"),
+        (Runtime::Cursor, "cursor-proc-4343-778"),
+        (Runtime::Devin, "devin-proc-4444-779"),
+    ] {
+        let h = harness(&format!("pull-{}", runtime.name()), pull(runtime, id));
+        h.adapter
+            .answer_call()
+            .expect("registered by its first call");
+        let sessions = call("GET", &h.url("/api/sessions"), &h.owner, None);
+        let binding = sessions
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["id"] == h.adapter.binding_id().as_str())
+            .expect("the binding is listed")
+            .clone();
+        assert_eq!(binding["provider"], runtime.name());
+        assert_eq!(binding["capabilities"]["delivery"], "on_demand");
+        assert_eq!(binding["capabilities"]["send_modes"], json!(["auto"]));
+        let (dm, message_id) = h.say(&format!("nonce-{}", runtime.name()));
+        assert!(!h.adapter.poll_once().unwrap(), "no claim without a read");
+        assert!(h.woken.lock().unwrap().is_empty(), "nothing woke it");
+        let read = h.adapter.receive_on_demand(None, None).unwrap();
+        assert_eq!(read.len(), 1, "{read:?}");
+        let bare = |v: &Value| v.as_str().unwrap_or("").replace('-', "");
+        assert_eq!(bare(&read[0]["message_id"]), message_id.replace('-', ""));
+        assert_eq!(read[0]["text"], format!("nonce-{}", runtime.name()));
+        assert_eq!(h.deliveries(&dm).last().unwrap(), "consumed");
+        let sent = h
+            .adapter
+            .send(&dm, "echo", Some(&message_id), None, None)
+            .expect("the reply posts");
+        assert!(sent["message_id"].is_string(), "{sent}");
+    }
 }
 
 impl Harness {
@@ -717,7 +771,7 @@ fn the_mcp_server_serves_a_codex_task_from_registration_to_reply() {
             .as_array()
             .unwrap()
             .len(),
-        16
+        23
     );
     let (inactive, status) = mcp.tool("bridge_status", json!({}));
     assert!(!inactive && status["active"] == false, "{status}");
@@ -1230,6 +1284,77 @@ fn an_archive_notice_and_other_mail_have_separate_reply_rules() {
         }
         assert_eq!(call("GET", &group_url, &h.owner, None)["archived"], true);
     }
+}
+
+#[test]
+#[ignore = "needs the real broker: DUPLEX_BROKER_PYTHON"]
+fn a_live_codex_listener_can_read_and_reply_without_a_desktop_queue_turn() {
+    use duplex_adapter::mcp::{
+        handle,
+        tools::{Server, tools},
+    };
+    let thread = "01a00000-0000-7000-8000-0000000000ed";
+    let task = CodexTask {
+        thread_id: thread.into(),
+        title_text: "Codex live".into(),
+        cwd: "/work".into(),
+        codex_argv: vec!["duplex-test-no-such-codex".into()],
+    };
+    let h = harness("live", Participant::Codex(task));
+    *h.turn.lock().unwrap() = Turn::of(TurnState::Busy);
+    h.adapter.register().unwrap();
+    h.adapter.watch_once();
+    let server = Server::new(json!({"host":"codex"}));
+    server.set(Arc::clone(&h.adapter));
+    let invoke = |name: &str, args: Value| {
+        let result = handle(
+            &server,
+            &tools(),
+            &json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+            "params":{"name":name,"arguments":args}}),
+        )
+        .unwrap();
+        assert_eq!(result["result"]["isError"], false, "{result}");
+        serde_json::from_str::<Value>(result["result"]["content"][0]["text"].as_str().unwrap())
+            .unwrap()
+    };
+    let listen = || {
+        invoke(
+            "bridge_listen",
+            json!({"thread_id":thread,"binding_id":h.adapter.binding_id()}),
+        )
+    };
+    assert_eq!(listen()["turn"], "busy");
+    let (dm, id) = h.say("in-turn mail");
+    assert!(h.adapter.poll_once().unwrap());
+    let notice = listen();
+    assert_eq!(notice["binding_id"], h.adapter.binding_id());
+    assert_eq!(notice["pending"], 1);
+    assert!(!notice.to_string().contains("in-turn mail"));
+    assert_eq!(h.deliveries(&dm).last().unwrap(), "dispatching");
+    h.say_more(&dm, 2, "second message");
+    let body = invoke("bridge_receive", json!({}));
+    // The MCP interface formats stored IDs as UUIDs. Reply using the
+    // exact identifiers a client sees in the foreground receive.
+    let message = &body["messages"][0];
+    assert_eq!(message["message_id"].as_str().unwrap().replace('-', ""), id);
+    assert_eq!(body["messages"][0]["text"], "in-turn mail");
+    assert_eq!(body["messages"][1]["text"], "second message");
+    assert_eq!(
+        h.deliveries(&dm)
+            .iter()
+            .filter(|s| *s == "consumed")
+            .count(),
+        2
+    );
+    let sent = invoke(
+        "bridge_send",
+        json!({"conversation_id":message["conversation"]["id"],"text":"live reply","reply_to":message["message_id"]}),
+    );
+    assert_eq!(sent["answered"], true, "{sent}");
+    assert!(h.deliveries(&dm).iter().any(|s| s == "responded"));
+    assert_eq!(listen()["pending"], 0);
+    assert!(h.woken.lock().unwrap().is_empty());
 }
 
 #[test]

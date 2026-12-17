@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "probe": {
+      "command": "/usr/local/bin/probe.sh",
+      "args": ["cur"],
+      "env": { "DUPLEX_TEST": "1" }
+    },
+    "remote": {
+      "url": "https://mcp.example.com/sse",
+      "headers": { "Authorization": "Bearer ${env:REMOTE_TOKEN}" }
+    }
+  }
+}

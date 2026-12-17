@@ -100,10 +100,16 @@ def record_limit(
 
 def skip(store: Store, binding: Binding, resume_id: str, reason: str) -> dict[str, Any]:
     """The adapter saw the session take a new turn after the failure: an armed resume is not sent."""
+    from . import handoffs
+
     with store._write() as db:
         row = _row(db, resume_id)
         if row["binding_id"] != binding.id:
             raise Forbidden("that resume belongs to another session")
+        if store.binding_expired(store._binding(db, binding.id)) or handoffs.contains(
+            db, "resume", resume_id
+        ):
+            raise Conflict("this resume is in the expiry handoff")
         if row["state"] == "skipped":
             return _view(row)
         if row["state"] != "armed":
@@ -155,6 +161,8 @@ _DUE = "kind = ? AND state = 'armed' AND due_at <= ?"
 
 def sweep(store: Store) -> int:
     """Settle every armed resume whose reset has passed. Returns how many it settled."""
+    from . import handoffs
+
     with store._read() as db:
         if (
             db.execute(
@@ -170,8 +178,12 @@ def sweep(store: Store) -> int:
             f"SELECT * FROM scheduled_sends WHERE {_DUE} ORDER BY due_at, id",
             (KIND, now),
         ).fetchall()
+        settled = 0
         for row in due:
             binding = store._binding(db, row["binding_id"])
+            if store.binding_expired(binding) or handoffs.contains(db, "resume", row["id"]):
+                continue
+            settled += 1
             if now - row["due_at"] > DROP_AFTER:
                 _settle(db, store, row, "dropped", "more than 24 h past the reset")
             elif not binding.active:
@@ -193,4 +205,4 @@ def sweep(store: Store) -> int:
                     _settle(db, store, row, "refused", str(refused))
                 else:
                     _settle(db, store, row, "sent", None, posted.message.id)
-        return len(due)
+        return settled

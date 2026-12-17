@@ -1,0 +1,10 @@
+{"ts":"2026-12-17T08:12:53.388Z","type":"mcp_config_resolved","servers":[{"name":"envdump","transport":"stdio","source":"local"}],"disabled":[]}
+{"ts":"2026-12-17T08:12:53.395Z","type":"mcp_server_starting","server_name":"envdump","transport":"stdio","target":"/opt/probe/envdump-mcp.py","timeout_sec":30}
+{"ts":"2026-12-17T08:12:53.398Z","type":"turn_started","session_id":"01a2830f-b0ec-7521-88cb-41174994a38a","turn_number":0,"model_id":"fake-model","yolo_mode":false,"conversation_message_count":3,"session_relationship":"primary","schema_version":"1.0"}
+{"ts":"2026-12-17T08:12:53.409Z","type":"mcp_server_connected","server_name":"envdump","transport":"stdio","tool_count":1,"duration_ms":14,"tools":["envdump_ping"]}
+{"ts":"2026-12-17T08:12:53.409Z","type":"mcp_init_completed","total_servers":1,"succeeded":1,"failed":0,"auth_required":0,"total_tools":1,"duration_ms":14,"is_reinit":false}
+{"ts":"2026-12-17T08:12:53.410Z","type":"loop_started","loop_index":0}
+{"ts":"2026-12-17T08:12:53.410Z","type":"phase_changed","phase":"waiting_for_model"}
+{"ts":"2026-12-17T08:12:53.412Z","type":"first_token"}
+{"ts":"2026-12-17T08:12:53.412Z","type":"phase_changed","phase":"streaming_text"}
+{"ts":"2026-12-17T08:12:53.414Z","type":"turn_ended","outcome":"completed"}

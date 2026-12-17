@@ -1,10 +1,13 @@
 from collections.abc import Iterator
 from contextlib import closing
+from pathlib import Path
 from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
 
+import duplex_broker.store as store_module
+from duplex_broker import handoffs, resume, tasks
 from duplex_broker.__main__ import settings_from_env
 from duplex_broker.api import Settings, create_app
 from duplex_broker.connector import Connector
@@ -35,7 +38,9 @@ def store(clock: Clock) -> Iterator[Store]:
 
 @pytest.fixture
 def client(store: Store) -> Iterator[TestClient]:
-    settings = Settings(pairing_code="pair", services={"jobs": "jobs-token"}, stream_ping=0.01)
+    settings = Settings(
+        pairing_code="pair", enrollment_token="enroll", services={"jobs": "jobs-token"}, stream_ping=0.01
+    )
     with TestClient(create_app(store, settings)) as client:
         yield client
 
@@ -274,3 +279,248 @@ def test_binding_idle_hours_is_configurable(monkeypatch: pytest.MonkeyPatch) -> 
     assert settings_from_env().binding_idle_hours == 6
     monkeypatch.setenv("DUPLEX_BINDING_IDLE_HOURS", "2")
     assert settings_from_env().binding_idle_hours == 2
+
+
+def test_age_limit_is_strict_and_background_contact_never_refreshes_it(
+    client: TestClient, store: Store, clock: Clock
+) -> None:
+    csrf = pair(client)
+    binding, adapter = register(store, "worker")
+    clock.now += 7 * DAY
+    assert ids(client, idle=True) == [binding.id]
+    assert ids(client, expired=True) == []
+    assert client.post("/api/adapter/heartbeat", headers=adapter).status_code == 204
+    assert ids(client) == [binding.id]
+
+    clock.now += 1
+    idle_claim = {"turn": {"state": "idle", "seq": 1}}
+    assert client.post("/api/adapter/claim", headers=adapter, json=idle_claim).status_code == 204
+    assert client.get("/api/adapter/binding", headers=adapter).json()["expired"] is True
+    assert ids(client) == ids(client, idle=True) == []
+    assert ids(client, expired=True, older_than_days=7) == [binding.id]
+    [status] = client.get("/api/status").json()["sessions"]
+    assert (status["active"], status["idle"], status["expired"]) == (True, False, True)
+    assert status["heartbeat_at"] == clock.now - 1
+    assert status["last_activity_at"] == START
+    assert (
+        client.get("/api/service/jobs/sessions", headers={"authorization": "Bearer jobs-token"}).json() == []
+    )
+    assert client.post(
+        "/api/sessions/retire-idle", headers=csrf, json={"days": 7, "binding_ids": [binding.id]}
+    ).json() == {"retired": []}
+
+    registration = {
+        "provider": binding.provider,
+        "native_id": binding.native_id,
+        "title": binding.title,
+        "workspace": binding.workspace,
+        "endpoint_ref": binding.endpoint_ref,
+        "capabilities": binding.capabilities,
+    }
+    endpoint = "/api/adapter/register"
+    enrollment = {"authorization": "Bearer enroll"}
+    assert client.post(endpoint, headers=enrollment, json=registration).status_code == 409
+    registration["current_token"] = adapter["authorization"].removeprefix("Bearer ")
+    resumed = client.post(endpoint, headers=enrollment, json=registration)
+    assert resumed.status_code == 201
+    same = resumed.json()["binding"]
+    assert same["id"] == binding.id and same["lease_generation"] == binding.lease_generation + 1
+    assert same["last_activity_at"] == clock.now and same["expired"] is False
+    assert ids(client) == [binding.id] and ids(client, expired=True) == []
+    new_adapter = {"authorization": "Bearer " + resumed.json()["token"]}
+
+    assert client.post(f"/api/sessions/{binding.id}/retire", headers=csrf).status_code == 200
+    assert client.post("/api/adapter/claim", headers=new_adapter).status_code == 410
+    [status] = client.get("/api/status").json()["sessions"]
+    assert (status["active"], status["idle"], status["expired"]) == (False, False, False)
+
+
+def test_aged_out_direct_and_group_history_survive_and_real_reads_restore_reachability(
+    client: TestClient, store: Store, clock: Clock
+) -> None:
+    csrf = pair(client)
+    old, adapter = register(store, "old")
+    owner = Actor.user(store.owner)
+    group = store.create_group(owner.id, "Group", "user_directed")
+    direct = store.open_direct(owner.id, old.id)
+    store.add_member(owner, group.id, old.id)
+    body = {"client_message_id": "before", "text": "Earlier", "recipients": [old.id]}
+    base = f"/api/conversations/{group.id}"
+    posted = client.post(f"{base}/messages", headers=csrf, json=body)
+    [delivery] = posted.json()["deliveries"]
+    assert store.claim_next(old.id, old.lease_generation) is not None
+    store.transition(delivery["id"], old.id, old.lease_generation, "accepted")
+    store.transition(delivery["id"], old.id, old.lease_generation, "consumed")
+    store.post_message(Actor.binding(old.id), direct.id, "old-reply", "Earlier direct message")
+    clock.now += 7 * DAY + 1
+    current, current_auth = register(store, "current")
+    store.add_member(owner, group.id, current.id)
+    assert ids(client) == [current.id] and ids(client, expired=True) == [old.id]
+
+    member = next(m for m in client.get(base).json()["members"] if m["id"] == old.id)
+    assert (member["active"], member["idle"], member["expired"]) == (False, False, True)
+    adapter_base = f"/api/adapter/conversations/{group.id}"
+    agent_group = client.get(adapter_base, headers=current_auth).json()
+    other = next(m for m in agent_group["members"] if m["id"] == old.id)
+    assert (other["active"], other["expired"]) == (False, True)
+    assert client.post(f"{base}/messages", headers=csrf, json=body).status_code == 200
+    new = client.post(f"{base}/messages", headers=csrf, json={**body, "client_message_id": "new"})
+    assert (new.status_code, new.json()["error"]) == (422, "no_recipient")
+    service = {"authorization": "Bearer jobs-token"}
+    assert (
+        client.post(
+            "/api/service/jobs/requests",
+            headers=service,
+            json={"to": old.id, "client_message_id": "new", "text": "request"},
+        ).status_code
+        == 422
+    )
+    assert (
+        client.post(
+            "/api/adapter/tasks",
+            headers=current_auth,
+            json={"to": "old", "task": "build", "done_when": "built"},
+        ).status_code
+        == 422
+    )
+    assert (
+        client.post("/api/direct-conversations", headers=csrf, json={"binding_id": old.id}).json()["id"]
+        == direct.id
+    )
+    assert any(
+        e["payload"].get("text") == "Earlier direct message"
+        for e in client.get(f"/api/conversations/{direct.id}/events").json()
+    )
+    assert client.get(f"{adapter_base}/events", headers=adapter, params={"after": 1000}).json() == []
+    assert ids(client, expired=True) == [old.id]
+    assert any(
+        e["payload"].get("text") == "Earlier"
+        for e in client.get(f"{adapter_base}/events", headers=adapter).json()
+    )
+    assert set(ids(client)) == {old.id, current.id}
+    assert store.get_binding(old.id).last_activity_at == clock.now
+    assert (
+        client.post(f"{base}/messages", headers=csrf, json={**body, "client_message_id": "new"}).status_code
+        == 201
+    )
+
+
+def test_only_new_verified_turn_work_and_messages_extend_activity(
+    client: TestClient, store: Store, clock: Clock
+) -> None:
+    pair(client)
+    binding, adapter = register(store, "worker")
+    direct = store.open_direct(store.owner, binding.id)
+    clock.now += 7 * DAY + 1
+    assert ids(client, expired=True) == [binding.id]
+
+    def turn(state: str, seq: int) -> bool:
+        result = client.post("/api/adapter/turn", headers=adapter, json={"state": state, "seq": seq})
+        assert result.status_code == 200
+        return bool(result.json()["applied"])
+
+    assert turn("busy", 1) is True
+    was_active = clock.now
+    assert ids(client) == [binding.id]
+    clock.now += 7 * DAY + 1
+    assert turn("idle", 1) is False
+    assert turn("busy", 2) is True
+    assert store.get_binding(binding.id).last_activity_at == was_active
+    assert ids(client, expired=True) == [binding.id]
+
+    message = {"conversation_id": direct.id, "client_message_id": "hello", "text": "I'm back"}
+    assert client.post("/api/adapter/messages", headers=adapter, json=message).status_code == 201
+    assert store.get_binding(binding.id).last_activity_at == clock.now
+    clock.now += 7 * DAY + 1
+    assert client.post("/api/adapter/messages", headers=adapter, json=message).status_code == 200
+    assert ids(client, expired=True) == [binding.id]
+
+
+def test_aged_sessions_leave_pending_work_in_broker_custody(store: Store, clock: Clock) -> None:
+    owner = Actor.user(store.owner)
+    queued, _ = register(store, "queued")
+    request, _ = register(store, "request")
+    requester, _ = register(store, "requester")
+    assignee, _ = register(store, "assignee")
+    notice, _ = register(store, "notice")
+    planned, _ = register(store, "planned", provider="codex")
+    abandoned, _ = register(store, "abandoned")
+    direct = store.open_direct(owner.id, queued.id)
+    queued_post = store.post_message(owner, direct.id, "mail", "Queued")
+    service_request, _ = store.post_request("jobs", request.id, "request", "read without an answer")
+    task = tasks.create_task(store, requester, assignee.id, "work", "done", None, "auto")
+    for binding in (request, assignee):
+        claimed = store.claim_next(binding.id, binding.lease_generation)
+        assert claimed is not None
+        delivery, _ = claimed
+        store.transition(delivery.id, binding.id, binding.lease_generation, "accepted")
+        store.transition(delivery.id, binding.id, binding.lease_generation, "consumed")
+    store.post_notice("jobs", notice.id, "notice", "Unread notice")
+    resume.record_limit(store, planned, "run", "codex-rollout", "limit", clock.now, clock.now + 8 * DAY)
+
+    clock.now += 7 * DAY + 1
+    assert store.list_bindings(state="idle") == []
+    assert {b.id for b in store.list_bindings(state="expired")} == {
+        queued.id,
+        request.id,
+        requester.id,
+        assignee.id,
+        notice.id,
+        planned.id,
+        abandoned.id,
+    }
+    assert handoffs.sweep(store) == 0
+    with store._read() as db:
+        # Mail, the two live task duties and a resume. A request past its
+        # own deadline stays in the request history and cannot be answered.
+        assert handoffs.counts(db) == {"queued": 4, "transferred": 0, "acknowledged": 0}
+    assert store.request("jobs", "request")["state"] == "expired"
+    assert store.deliveries_for(queued_post.message.id)[0].state == "queued"
+    assert store.request("jobs", "request")["message_id"] == service_request["message_id"]
+    assert store.request("jobs", "request")["delivery"]["state"] == "consumed"
+    assert tasks.get_task(store, assignee, task["id"])["status"] == "working"
+    assert store.notice_senders(notice.id)[0]["unread"] == 1
+    assert store.read_notices(notice.id, "jobs")["unread"] == 0
+    assert store.get_binding(notice.id).last_activity_at == clock.now
+
+
+def test_upgrade_uses_historical_posts_and_reads_but_ignores_recent_heartbeats(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, clock: Clock
+) -> None:
+    path = tmp_path / "v24.sqlite"
+    with monkeypatch.context() as old:
+        old.setattr(store_module, "SCHEMA_VERSION", 24)
+        with closing(Store(path, now=clock)) as previous:
+            abandoned, _ = register(previous, "abandoned")
+            worker, _ = register(previous, "finished turn")
+            writer, _ = register(previous, "writer")
+            reader, _ = register(previous, "reader")
+            direct = previous.open_direct(previous.owner, writer.id)
+            inbox = previous.open_direct(previous.owner, reader.id)
+            posted = previous.post_message(Actor.user(previous.owner), inbox.id, "mail", "To read")
+            clock.now += 2 * DAY
+            previous.post_message(Actor.binding(writer.id), direct.id, "posted", "A historical reply")
+            clock.now += DAY
+            delivery = previous.claim_next(reader.id, reader.lease_generation)
+            assert delivery is not None and delivery[1].id == posted.message.id
+            previous.transition(delivery[0].id, reader.id, reader.lease_generation, "accepted")
+            previous.transition(delivery[0].id, reader.id, reader.lease_generation, "consumed")
+            clock.now += 6 * DAY
+            previous.heartbeat(abandoned.id)
+            tasks.report_turn(previous, abandoned, "idle", None, 1)
+            tasks.report_turn(previous, worker, "busy", None, 1)
+            tasks.report_turn(previous, worker, "idle", None, 2)
+
+    with closing(Store(path, now=clock)) as current:
+        assert current.schema == store_module.SCHEMA_VERSION
+        assert [b.id for b in current.list_bindings(state="expired")] == [abandoned.id]
+        assert current.get_binding(writer.id).last_activity_at == START + 2 * DAY
+        assert current.get_binding(reader.id).last_activity_at == START + 3 * DAY
+        assert current.get_binding(worker.id).last_activity_at == clock.now
+        assert current.get_binding(abandoned.id).last_activity_at == START
+        assert current.get_binding(abandoned.id).heartbeat_at == clock.now
+        assert current.deliveries_for(posted.message.id)[0].state == "consumed"
+        assert current.open_direct(current.owner, writer.id).id == direct.id
+
+    with closing(Store(path, now=clock)) as reopened:
+        assert [b.id for b in reopened.list_bindings(state="expired")] == [abandoned.id]

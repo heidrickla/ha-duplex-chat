@@ -7,18 +7,21 @@ mod run {
     use duplex_waker::config::{Paths, WakerConfig};
     use duplex_waker::launch::SystemLauncher;
     use duplex_waker::log::Log;
-    use duplex_waker::machine::MachineTools;
+    use duplex_waker::machine::{MachineTools, duplex_executable};
     #[cfg(target_os = "linux")]
     use duplex_waker::registry::LinuxProcesses as NativeProcesses;
     #[cfg(windows)]
     use duplex_waker::registry::WinProcesses as NativeProcesses;
+    use duplex_waker::spawn::{Spawner, SystemStarter};
     use duplex_waker::waker::Waker;
     #[cfg(windows)]
     use std::os::windows::io::{FromRawHandle, OwnedHandle};
     use std::sync::Arc;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     const POLL: Duration = Duration::from_secs(30);
+    /// Spawn requests and running workers are looked at this often.
+    const SPAWN_POLL: Duration = Duration::from_secs(5);
 
     #[cfg(windows)]
     fn single_instance(paths: &Paths) -> Result<Option<OwnedHandle>, String> {
@@ -117,9 +120,36 @@ mod run {
             paths.claude_sessions(),
             &log,
         );
+        let host = config.spawn_host();
+        match &host {
+            Some(host) => log.line(&format!(
+                "takes spawn requests as host {host} when spawn.json allows"
+            )),
+            None => log.line("no host name: spawn requests are not taken"),
+        }
+        let mut starter = SystemStarter;
+        let mut spawner = host.as_deref().map(|host| {
+            Spawner::new(
+                &broker,
+                &mut starter,
+                &tools,
+                &log,
+                host,
+                &config.broker_url,
+                paths.spawn_paths(),
+                duplex_executable(&paths),
+            )
+        });
+        let mut next_wake = Instant::now();
         loop {
-            waker.tick();
-            std::thread::sleep(POLL);
+            if Instant::now() >= next_wake {
+                waker.tick();
+                next_wake = Instant::now() + POLL;
+            }
+            if let Some(spawner) = spawner.as_mut() {
+                spawner.tick();
+            }
+            std::thread::sleep(SPAWN_POLL);
         }
     }
 }

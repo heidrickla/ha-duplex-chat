@@ -37,6 +37,19 @@ impl Adapter {
         std::thread::spawn(move || server.serve());
     }
 
+    /// Watches a session that reads on demand (a pull runtime's): its turn state and contract
+    /// verdicts go to the broker, and nothing claims or wakes, since its own `bridge_receive`
+    /// reads its mail. Ends with the process.
+    pub fn spawn_watch(self: &Arc<Self>) {
+        let watcher = Arc::clone(self);
+        std::thread::spawn(move || {
+            loop {
+                watcher.watch_once();
+                std::thread::sleep(Duration::from_secs_f64(WATCH_SECONDS));
+            }
+        });
+    }
+
     /// Lets the session go to a process its client called, then reads the session once and
     /// reports what changed. A failed read or report is noted in `watch_error` and tried again on
     /// the next call: it never ends the loop.
@@ -220,6 +233,18 @@ impl Adapter {
             None => return,
             Some(false) => {
                 let mut st = self.st();
+                // A queue sample cannot retire a newer line or a line
+                // that a turn has already taken.
+                let Some(current) = st.notice else { return };
+                if current.taken_at.is_some() || current.sent_at != notice.sent_at {
+                    return;
+                }
+                // A foreground read consumed the mail and the exact line
+                // has left the queue. There is no lost wake to report.
+                if st.pending.is_empty() && st.lines_sent == 0 {
+                    st.notice = None;
+                    return;
+                }
                 let since = notice.missing_since.unwrap_or(at);
                 if at - since >= LOST_SECONDS {
                     st.notice = None;
@@ -279,23 +304,38 @@ impl Adapter {
     /// running turn: a line that ended with its turn, or one that failed to send. A failed send
     /// is tried again after `LINE_RETRY`.
     fn wake_unread(&self, at: f64) {
-        {
-            let st = self.st();
-            if st.notice.is_some() || st.pending.is_empty() {
+        // A read or a send owns the handover. Leave the watcher free to
+        // sample the turn and reconsider on the next tick.
+        let _hand = match self.handover.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::WouldBlock) => return,
+            Err(std::sync::TryLockError::Poisoned(err)) => err.into_inner(),
+        };
+        let live_delivery = {
+            let mut st = self.st();
+            if st.notice.is_some()
+                || st.pending.is_empty()
+                || st.line_retry_at.is_some_and(|retry| at < retry)
+            {
                 return;
             }
-            if st.line_retry_at.is_some_and(|retry| at < retry) {
+            let now = (self.monotonic)();
+            if st.live(now) && st.read_by.is_some_and(|until| now < until) {
                 return;
             }
-        }
-        let _hand = self
-            .handover
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if self.st().pending.is_empty() {
-            return;
-        }
-        if let Err(failure) = self.ensure_line(None, false) {
+            st.read_by.take().and_then(|_| {
+                st.pending
+                    .iter()
+                    .find(|p| !p.accepted)
+                    .map(|p| p.delivery_id.clone())
+            })
+        };
+        if let Some(id) = live_delivery {
+            // Reuse the initial handover path, including broker requeue on a breach.
+            if let Err(err) = self.deliver_wake(duplex_proto::wake::NOTICE_LINE, &id) {
+                log::warn(format!("cannot report the fallback wake: {err}"));
+            }
+        } else if let Err(failure) = self.ensure_line(None, false) {
             log::warn(format!("the notice was not sent: {}", failure.reason));
         }
     }
@@ -550,4 +590,60 @@ fn limit_body(limit: &Limit) -> Value {
         "failed_at": limit.failed_at,
         "reset_at": limit.reset_at,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::AdapterConfig;
+    use crate::identity::{CodexTask, Participant};
+
+    fn offline_codex() -> Adapter {
+        Adapter::new(
+            AdapterConfig {
+                broker_url: "http://127.0.0.1:1".into(),
+                enrollment_token: String::new(),
+                poll_seconds: 1.0,
+                token_dir: None,
+            },
+            Participant::Codex(CodexTask {
+                thread_id: "test-thread".into(),
+                title_text: "Test".into(),
+                cwd: "/".into(),
+                codex_argv: vec![],
+            }),
+        )
+    }
+
+    #[test]
+    fn a_matching_binding_without_session_ownership_cannot_listen() {
+        let adapter = offline_codex();
+        adapter.st().binding = Some(serde_json::from_value(json!({"id":"b1"})).unwrap());
+        assert!(adapter.listen("test-thread", "b1").is_err());
+    }
+
+    #[test]
+    fn a_missing_queue_sample_can_only_retire_the_exact_read_notice() {
+        let adapter = offline_codex();
+        let line = Notice::new(100.0);
+        let mut taken = line;
+        taken.taken_at = Some(101.0);
+        for current in [taken, Notice::new(102.0)] {
+            adapter.st().notice = Some(current);
+            adapter.follow_queued(&line, 110.0, None, Some(false));
+            let kept = adapter.st().notice.expect("stale sample discarded");
+            assert_eq!(kept.sent_at, current.sent_at);
+            assert!(kept.missing_since.is_none());
+        }
+        // A read may still be in progress with the inbox temporarily empty.
+        adapter.st().notice = Some(line);
+        adapter.st().lines_sent = 1;
+        adapter.follow_queued(&line, 110.0, None, Some(false));
+        let pending = adapter.st().notice.expect("read has not finished");
+        assert_eq!(pending.missing_since, Some(110.0));
+        adapter.st().lines_sent = 0;
+        adapter.follow_queued(&pending, 111.0, None, Some(false));
+        assert!(adapter.st().notice.is_none());
+        assert!(adapter.st().last_error.is_empty());
+    }
 }

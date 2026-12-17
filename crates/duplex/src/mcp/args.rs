@@ -104,6 +104,15 @@ pub fn thread_id() -> Arg {
     }
 }
 
+/// A Codex task's thread id where the argument is optional: `bridge_register`, which a pull
+/// runtime's session calls without one.
+pub fn optional_thread_id() -> Arg {
+    Arg {
+        required: false,
+        ..thread_id()
+    }
+}
+
 /// A non-empty list of non-blank names. A Claude Code client keeps a respawned server's old
 /// schema, which has no `to`, and then sends it as a string: a JSON list or comma-separated
 /// names. Absent or null is a group reply; a false or empty value is refused, never omitted.
@@ -140,6 +149,37 @@ pub fn recipients() -> Arg {
         }),
         required: false,
         default: Value::Null,
+    }
+}
+
+/// A table of names to strings, such as a flow's inputs: at most `count` entries, each value at
+/// most `limit` characters. A client holding a stale schema may send it as a JSON string, which
+/// is read as the object it holds. Absent or null is an empty table.
+pub fn string_map(count: usize, limit: usize) -> Arg {
+    Arg {
+        schema: json!({"type": "object", "additionalProperties": {"type": "string"}}),
+        check: Box::new(move |key, value| {
+            let refused = || {
+                format!(
+                    "{key} is an object of at most {count} names, each to a string of at most {limit} characters."
+                )
+            };
+            let parsed = match value {
+                Value::String(text) => {
+                    serde_json::from_str::<Value>(text).map_err(|_| refused())?
+                }
+                other => other.clone(),
+            };
+            let ok = parsed.as_object().is_some_and(|map| {
+                map.len() <= count
+                    && map
+                        .values()
+                        .all(|v| v.as_str().is_some_and(|s| s.chars().count() <= limit))
+            });
+            if ok { Ok(parsed) } else { Err(refused()) }
+        }),
+        required: false,
+        default: json!({}),
     }
 }
 
@@ -308,6 +348,35 @@ mod tests {
         );
         assert!(t.normalized(&given(json!({"thread_id": "abc"}))).is_err());
         assert!(t.normalized(&given(json!({}))).is_err());
+    }
+
+    #[test]
+    fn a_string_map_takes_an_object_of_strings_or_its_json_text() {
+        let table = Table(vec![("inputs", string_map(2, 5))]);
+        let given = |v: Value| table.normalized(json!({"inputs": v}).as_object().unwrap());
+        assert_eq!(
+            given(json!({"a": "x"})).unwrap()["inputs"],
+            json!({"a": "x"})
+        );
+        assert_eq!(
+            given(json!("{\"a\": \"x\"}")).unwrap()["inputs"],
+            json!({"a": "x"})
+        );
+        assert_eq!(table.normalized(&Map::new()).unwrap()["inputs"], json!({}));
+        for bad in [
+            json!({"a": 1}),
+            json!({"a": "toolong"}),
+            json!({"a": "", "b": "", "c": ""}),
+            json!("x"),
+            json!([1]),
+        ] {
+            assert!(
+                given(bad.clone())
+                    .unwrap_err()
+                    .starts_with("inputs is an object"),
+                "{bad}"
+            );
+        }
     }
 
     #[test]

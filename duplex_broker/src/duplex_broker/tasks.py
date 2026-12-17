@@ -45,6 +45,14 @@ TITLE_CHARS = 60
 Shown = Callable[[str], str]
 
 
+def _require_task_access(store: Store, db: sqlite3.Connection, task: sqlite3.Row, side: str) -> None:
+    from . import handoffs
+
+    binding = store._binding(db, task[f"{side}_id"])
+    if store.binding_expired(binding) or not handoffs.task_available(db, side, task["id"], binding.id):
+        raise Conflict("read the assigned expiry handoff before acting on this task")
+
+
 def _new_id() -> str:
     return uuid.uuid4().hex
 
@@ -103,6 +111,11 @@ def _at(value: float | None) -> str | None:
 
 def _assignment_read_at(db: sqlite3.Connection, task: sqlite3.Row) -> float | None:
     """When the assignee first read the task's assigned notice, or None while it has not."""
+    from . import handoffs
+
+    handoff = handoffs.task_handoff(db, "assignee", task["id"])
+    if handoff is not None:
+        return cast(float | None, handoff["acknowledged_at"])
     row = db.execute(
         "SELECT MIN(e.created_at) FROM messages m JOIN deliveries d ON d.message_id = m.id"
         " JOIN events e ON e.conversation_id = m.conversation_id AND e.message_id = m.id"
@@ -161,16 +174,34 @@ def _events(db: sqlite3.Connection, task_id: str) -> list[sqlite3.Row]:
     return rows
 
 
+# A former holder can still find the task in history. The immutable transfer
+# events retain every previous holder, even when the current holder changes again.
+_FORMER = "SELECT task_id FROM task_events WHERE type = 'handed_off' AND json_extract(payload, '$.from') = ?"
+
+
 def get_task(store: Store, reader: Binding, task_id: str) -> dict[str, Any]:
     """A task for its requester or assignee. The requester's first read of an ended task is its delivery."""
+    from . import handoffs
+
     with store._write() as db:
         task = _task(db, stored_id(task_id))
-        if reader.id not in (task["requester_id"], task["assignee_id"]):
+        if (
+            reader.id not in (task["requester_id"], task["assignee_id"])
+            and not db.execute(_FORMER + " AND task_id = ?", (reader.id, task["id"])).fetchone()
+        ):
             raise Forbidden("only the requester or the assignee reads a task")
-        if reader.id == task["requester_id"] and task["status"] in RESULT and task["delivered_at"] is None:
+        if (
+            reader.id == task["requester_id"]
+            and task["status"] in RESULT
+            and task["delivered_at"] is None
+            and not store.binding_expired(store._binding(db, reader.id))
+            and handoffs.task_available(db, "requester", task["id"], reader.id)
+        ):
             db.execute("UPDATE tasks SET delivered_at = ? WHERE id = ?", (store._now(), task["id"]))
             _event(store, db, task["id"], "delivered", Actor.binding(reader.id), {})
             task = _task(db, task["id"])
+        else:
+            store._note_activity(db, reader.id)
         view = _view(db, task, reply_id)
         view["event_count"] = len(_events(db, task["id"]))
         return view
@@ -178,17 +209,38 @@ def get_task(store: Store, reader: Binding, task_id: str) -> dict[str, Any]:
 
 def list_tasks(store: Store, reader: Binding, role: str, open_only: bool) -> list[dict[str, Any]]:
     """The reader's own tasks. `open_only` keeps live ones and ended ones whose result is unread."""
+    from . import handoffs
+
     own = {
         "requester": "requester_id = ?",
         "assignee": "assignee_id = ?",
         "both": "(requester_id = ? OR assignee_id = ?)",
     }[role]
     marks = (reader.id,) * own.count("?")
+    if not open_only:
+        former = _FORMER
+        marks += (reader.id,)
+        if role != "both":
+            former += " AND json_extract(payload, '$.side') = ?"
+            marks += (role,)
+        own += f" OR id IN ({former})"
     with store._read() as db:
+        if open_only and store.binding_expired(store._binding(db, reader.id)):
+            return []
         rows = db.execute(
             f"SELECT * FROM tasks WHERE {own}{' AND ' + OPEN if open_only else ''} ORDER BY created_at, id",
             marks,
         ).fetchall()
+        if open_only:
+            sides = ("requester", "assignee") if role == "both" else (role,)
+            rows = [
+                row
+                for row in rows
+                if any(
+                    row[f"{side}_id"] == reader.id and handoffs.task_listed(db, side, row["id"], reader.id)
+                    for side in sides
+                )
+            ]
         return [_view(db, row, reply_id) for row in rows]
 
 
@@ -231,6 +283,8 @@ def _event(
         " VALUES (?, ?, ?, ?, ?, ?, ?)",
         (task_id, seq.fetchone()[0], type_, actor.kind, actor.id, json.dumps(payload), store._now()),
     )
+    if actor.kind == "binding" and actor != BROKER:
+        store._note_activity(db, actor.id)
 
 
 def _notice(
@@ -243,18 +297,32 @@ def _notice(
     question_id: str | None = None,
     mode: str = "auto",
     strict: bool = False,
+    attempt: int | None = None,
 ) -> PostResult | None:
     """Post one notice into the task's conversation, addressed to one session. Its client_message_id is
     fixed by task, kind and question, so posting it twice delivers it once. A session that was retired
     hears nothing and gets None. A session that cannot take it (admission) gets None too and the task
     records `notice_refused`; with `strict` the refusal is raised for the caller instead."""
+    from . import handoffs
+
+    if task["requester_id"] == task["assignee_id"] and kind in ("result", "question", "answer", "cancelled"):
+        return None
     target = store._binding(db, to_binding_id)
-    if not target.active:
+    if not target.active or store.binding_expired(target):
+        return None
+    side = "requester" if kind in ("result", "question") else "assignee"
+    handoff = handoffs.task_handoff(db, side, task["id"])
+    # The offer points at the live task. Until receipt, keep later updates there
+    # rather than queuing a second, potentially stale notice to a provisional owner.
+    if handoff is not None and (handoff["target_id"] != to_binding_id or handoff["acknowledged_at"] is None):
         return None
     suffix = kind if question_id is None else f"{kind}:{question_id}"
-    notice = {"kind": f"task_{kind}", "task_id": task["id"]}
+    notice: dict[str, Any] = {"kind": f"task_{kind}", "task_id": task["id"]}
     if question_id is not None:
         notice["question_id"] = question_id
+    if attempt is not None:
+        suffix = f"{kind}:{attempt}"
+        notice["attempt"] = attempt
     try:
         return store._post_broker(
             db,
@@ -340,7 +408,7 @@ def _resolve_assignee(store: Store, db: sqlite3.Connection, requester: Binding, 
         [b for b in store._active_bindings(db, state="live") if b.provider in ADAPTER_PROVIDERS], to
     )
     if not found:
-        raise Invalid(f"no active claude, codex or opencode session is named {to!r}")
+        raise Invalid(f"no active agent session (an adapter provider) is named {to!r}")
     if len(found) > 1:
         raise Invalid(f"{to!r} names {len(found)} active sessions; use a session id")
     if found[0].id == requester.id:
@@ -360,7 +428,7 @@ def create_task(
     """Delegate a task: its conversation, its row and the assigned notice, in one transaction. A send mode
     the assignee cannot take refuses the whole task."""
     if requester.provider not in ADAPTER_PROVIDERS:
-        raise Forbidden("only a claude, codex or opencode session delegates a task")
+        raise Forbidden("only an agent session (an adapter provider) delegates a task")
     with store._write() as db:
         assignee = _resolve_assignee(store, db, requester, to)
         # The result and every answer come back to the requester, so it must take task notices too.
@@ -370,10 +438,13 @@ def create_task(
             parent = _task(db, stored_id(parent_task_id))
             if parent["assignee_id"] != requester.id:
                 raise Forbidden("only the assignee of a task delegates a child of it")
+            _require_task_access(store, db, parent, "assignee")
             if parent["status"] != "working":
                 raise Conflict(f"task {reply_id(parent['id'])} is {parent['status']}: it takes no new child")
             parent_id = parent["id"]
         now = store._now()
+        # Secure prior duties before inserting this new task from a returning session.
+        store._note_activity(db, requester.id, at=now)
         title = "Task: " + " ".join(task.split())[:TITLE_CHARS]
         conversation_id = store._insert_group(db, store.owner, title, "user_directed")
         db.executemany(
@@ -417,6 +488,70 @@ def create_task(
         return _view(db, row, reply_id)
 
 
+def create_for_flow(
+    store: Store, db: sqlite3.Connection, assignee: Binding, task: str, done_when: str, flow_title: str
+) -> sqlite3.Row:
+    """A task a flow step delegates, inside the flow's transaction. The broker is its requester, so no
+    session can cancel it or read its result as requester; the flow takes the result (`task_ended`) and
+    accepts it or sends the task back (`reopen`)."""
+    store._broker_member(db)
+    now = store._now()
+    title = "Task: " + " ".join(task.split())[:TITLE_CHARS]
+    conversation_id = store._insert_group(db, store.owner, title, "user_directed")
+    db.executemany(
+        "INSERT INTO conversation_members VALUES (?, 'binding', ?, 'session')",
+        [(conversation_id, BROKER_BINDING_ID), (conversation_id, assignee.id)],
+    )
+    task_id = _new_id()
+    db.execute(
+        "INSERT INTO tasks (id, requester_id, assignee_id, parent_id, conversation_id, task, done_when,"
+        " status, created_at, updated_at) VALUES (?, ?, ?, NULL, ?, ?, ?, 'working', ?, ?)",
+        (task_id, BROKER_BINDING_ID, assignee.id, conversation_id, task, done_when, now, now),
+    )
+    row = _task(db, task_id)
+    text = (
+        f"Task {reply_id(task_id)} from the flow {flow_title}: {task}\n"
+        f"Done when: {done_when}\n"
+        f"Report the result with bridge_task_report, naming task {reply_id(task_id)}. The flow checks a done"
+        " result before it accepts it and sends the task back to you if a check fails."
+    )
+    message_id = _message_id(_notice(store, db, row, "assigned", assignee.id, text, strict=True))
+    _event(
+        store,
+        db,
+        task_id,
+        "created",
+        BROKER,
+        {"assignee_id": assignee.id, "flow": flow_title, "notice": message_id},
+    )
+    return row
+
+
+def reopen(store: Store, db: sqlite3.Connection, task_id: str, attempt: int, text: str) -> bool:
+    """A flow's check failed on a done result: the task is working again and its assignee is told why. False
+    when the notice could not reach the assignee, which the task's events record."""
+    task = _task(db, task_id)
+    if task["status"] != "result_available" or task["outcome"] != "done":
+        raise Conflict(f"task {reply_id(task_id)} is {task['status']}: it cannot be sent back")
+    now = store._now()
+    db.execute(
+        "UPDATE tasks SET status = 'working', outcome = NULL, result = NULL, delivered_at = NULL,"
+        " ended_at = NULL, updated_at = ? WHERE id = ?",
+        (now, task_id),
+    )
+    posted = _notice(store, db, _task(db, task_id), "rework", task["assignee_id"], text, attempt=attempt)
+    _event(store, db, task_id, "reopened", BROKER, {"attempt": attempt, "notice": _message_id(posted)})
+    return posted is not None
+
+
+def accept_for_flow(store: Store, db: sqlite3.Connection, task_id: str) -> None:
+    """The flow took the task's result: that is its delivery to the requester."""
+    task = _task(db, task_id)
+    if task["delivered_at"] is None and task["status"] in RESULT:
+        db.execute("UPDATE tasks SET delivered_at = ? WHERE id = ?", (store._now(), task_id))
+        _event(store, db, task_id, "delivered", BROKER, {})
+
+
 def _end(store: Store, db: sqlite3.Connection, task: sqlite3.Row, outcome: str, result: str) -> None:
     """A task ends with its result: the status, the result notice to the requester, the questions closed.
     The parent's held result goes out when this was its last live child."""
@@ -436,6 +571,14 @@ def _end(store: Store, db: sqlite3.Connection, task: sqlite3.Row, outcome: str, 
     message_id = _message_id(_notice(store, db, ended, "result", task["requester_id"], text))
     _event(store, db, task["id"], "ended", BROKER, {"outcome": outcome, "notice": message_id})
     _release_parent(store, db, task["parent_id"])
+    _tell_flow(store, db, task["id"])
+
+
+def _tell_flow(store: Store, db: sqlite3.Connection, task_id: str) -> None:
+    """A task a flow step delegated has ended: the flow takes its result or its end (flows.py)."""
+    from . import flows
+
+    flows.task_ended(store, db, task_id)
 
 
 def _release_parent(store: Store, db: sqlite3.Connection, parent_id: str | None) -> None:
@@ -454,6 +597,7 @@ def report(store: Store, assignee: Binding, task_id: str, outcome: str, result: 
         task = _task(db, stored_id(task_id))
         if task["assignee_id"] != assignee.id:
             raise Forbidden("only the assignee reports a task")
+        _require_task_access(store, db, task, "assignee")
         if task["status"] not in LIVE or task["held_result"] is not None:
             raise Conflict(f"task {reply_id(task['id'])} is {task['status']}: its result is already reported")
         actor = Actor.binding(assignee.id)
@@ -477,6 +621,8 @@ def cancel(store: Store, actor: Actor, task_id: str, reason: str | None) -> dict
         root = _task(db, stored_id(task_id))
         if actor.kind == "binding" and actor.id != root["requester_id"]:
             raise Forbidden("only the requester cancels a task")
+        if actor.kind == "binding":
+            _require_task_access(store, db, root, "requester")
         if root["status"] not in LIVE:
             raise Conflict(f"task {reply_id(root['id'])} is {root['status']}: it cannot be cancelled")
         who = _title(db, actor.id) if actor.kind == "binding" else actor.id
@@ -517,6 +663,7 @@ def _cancel_task(
         _notice(store, db, _task(db, task["id"]), "cancelled", task["assignee_id"], text)
     )
     _event(store, db, task["id"], "cancelled", actor, {"reason": reason, "notice": message_id})
+    _tell_flow(store, db, task["id"])
 
 
 def ask(store: Store, assignee: Binding, task_id: str, text: str) -> dict[str, Any]:
@@ -525,6 +672,7 @@ def ask(store: Store, assignee: Binding, task_id: str, text: str) -> dict[str, A
         task = _task(db, stored_id(task_id))
         if task["assignee_id"] != assignee.id:
             raise Forbidden("only the assignee asks about a task")
+        _require_task_access(store, db, task, "assignee")
         if task["status"] != "working":
             raise Conflict(f"task {reply_id(task['id'])} is {task['status']}: it takes no question")
         return _open_question(store, db, task, "asked", text, Actor.binding(assignee.id))
@@ -565,11 +713,14 @@ def _question_view(question: sqlite3.Row) -> dict[str, Any]:
     }
 
 
-def _own_question(db: sqlite3.Connection, binding: Binding, question_id: str, side: str) -> sqlite3.Row:
+def _own_question(
+    store: Store, db: sqlite3.Connection, binding: Binding, question_id: str, side: str
+) -> sqlite3.Row:
     question = _question(db, stored_id(question_id))
     task = _task(db, question["task_id"])
-    if task[side] != binding.id:
-        raise Forbidden(f"only the {side.removesuffix('_id')} of the task does that")
+    if task[f"{side}_id"] != binding.id:
+        raise Forbidden(f"only the {side} of the task does that")
+    _require_task_access(store, db, task, side)
     if question["state"] != "open":
         raise Conflict(f"question {reply_id(question['id'])} is {question['state']}")
     return question
@@ -578,7 +729,7 @@ def _own_question(db: sqlite3.Connection, binding: Binding, question_id: str, si
 def answer(store: Store, requester: Binding, question_id: str, text: str) -> dict[str, Any]:
     """The requester answers an open question; the assignee gets the answer as a notice."""
     with store._write() as db:
-        question = _own_question(db, requester, question_id, "requester_id")
+        question = _own_question(store, db, requester, question_id, "requester")
         task = _task(db, question["task_id"])
         _close_question(store, db, question, "answered", "question answered", text)
         notice = (
@@ -602,7 +753,7 @@ def answer(store: Store, requester: Binding, question_id: str, text: str) -> dic
 def withdraw(store: Store, assignee: Binding, question_id: str) -> dict[str, Any]:
     """The assignee takes a question back; a notice of it still queued for the requester is cancelled."""
     with store._write() as db:
-        question = _own_question(db, assignee, question_id, "assignee_id")
+        question = _own_question(store, db, assignee, question_id, "assignee")
         _close_question(store, db, question, "withdrawn", "question withdrawn")
         _event(
             store,
@@ -644,11 +795,31 @@ def sync_observed(store: Store, binding_id: str) -> None:
 
 
 def _sync_observed(store: Store, db: sqlite3.Connection, binding: Binding) -> None:
+    from . import handoffs
+    from . import store as store_module
+
+    if store.binding_expired(binding):
+        return
     if binding.turn_state != "waiting":
+        # A different runtime's idle reading cannot clear an inherited approval or input wait.
+        inherited = (
+            " AND NOT EXISTS (SELECT 1 FROM task_events h WHERE h.task_id = task_questions.task_id"
+            " AND h.type = 'handed_off' AND json_extract(h.payload, '$.side') = 'assignee'"
+            " AND h.seq > COALESCE((SELECT MIN(q.seq) FROM task_events q WHERE q.task_id = h.task_id"
+            " AND q.type = 'question' AND json_extract(q.payload, '$.question_id') = task_questions.id), 0))"
+        )
+        pending = (
+            " AND NOT EXISTS (SELECT 1 FROM session_handoffs h WHERE h.item_id = task_questions.task_id"
+            " AND h.kind = 'assignee' AND h.acknowledged_at IS NULL)"
+            if store_module.SCHEMA_VERSION >= 25
+            else ""
+        )
         _withdraw_open(
             store,
             db,
-            "kind = 'observed' AND task_id IN (SELECT id FROM tasks WHERE assignee_id = ?)",
+            "kind = 'observed' AND task_id IN (SELECT id FROM tasks WHERE assignee_id = ?)"
+            + inherited
+            + pending,
             (binding.id,),
             BROKER,
         )
@@ -659,6 +830,8 @@ def _sync_observed(store: Store, db: sqlite3.Connection, binding: Binding) -> No
         " AND q.state = 'open') ORDER BY created_at, id",
         (binding.id,),
     ).fetchall():
+        if not handoffs.task_available(db, "assignee", task["id"], binding.id):
+            continue
         text = (
             f"{binding.title} is waiting for {binding.turn_waiting_for or 'input'} on task"
             f" {reply_id(task['id'])}; only the owner or that session can clear it."
@@ -673,7 +846,9 @@ def _nudge(store: Store, db: sqlite3.Connection, binding: Binding) -> None:
     for task in db.execute(
         "SELECT * FROM tasks WHERE assignee_id = ? AND status = 'working' AND NOT EXISTS"
         " (SELECT 1 FROM tasks c WHERE c.parent_id = tasks.id"
-        " AND c.status IN ('working', 'waiting_for_children')) ORDER BY created_at, id",
+        " AND c.status IN ('working', 'waiting_for_children'))"
+        " AND NOT EXISTS (SELECT 1 FROM task_questions q WHERE q.task_id = tasks.id"
+        " AND q.kind = 'observed' AND q.state = 'open') ORDER BY created_at, id",
         (binding.id,),
     ).fetchall():
         if _assignment_read_at(db, task) is None:
@@ -685,3 +860,15 @@ def _nudge(store: Store, db: sqlite3.Connection, binding: Binding) -> None:
         posted = _notice(store, db, task, "nudge", binding.id, text)
         if posted is not None and posted.created:
             _event(store, db, task["id"], "nudge", BROKER, {"notice": posted.message.id})
+
+
+# Spawned workers
+
+
+def fail_open(store: Store, db: sqlite3.Connection, task_id: str, why: str) -> None:
+    """A task whose assignee is gone for good (its spawned worker stopped) ends failed with `why`, so the
+    requester hears through the result path. A task already reported, ended or cancelled is left alone."""
+    task = _task(db, task_id)
+    if task["status"] == "working":
+        _event(store, db, task["id"], "assignee_ended", BROKER, {"reason": why})
+        _end(store, db, task, "failed", why)

@@ -26,6 +26,16 @@ impl HttpBroker {
     }
 }
 
+impl HttpBroker {
+    pub fn client(&self) -> &BrokerClient {
+        &self.client
+    }
+
+    pub fn token(&self) -> &str {
+        &self.token
+    }
+}
+
 impl Broker for HttpBroker {
     fn requests(&self) -> Result<Vec<Request>, BrokerError> {
         waker::requests(&self.client, &self.token)

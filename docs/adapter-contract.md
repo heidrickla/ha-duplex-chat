@@ -138,7 +138,7 @@ Every place that turns a typed session name into a binding, `duplex owner` inclu
 - A request is a turn of its own (the supervisor for Lewis, 2026-11-28). It is stored in `queue` mode and handed out only with nothing in flight to the session and no busy or waiting turn, and while it is in flight nothing else is handed out, so it is never steered into a running turn and nothing is steered into its turn: one turn gives one answer, and a request never shares a turn with another conversation. A request waits for the running turn to end.
 - A service is its own actor kind, `service` (schema 17): its messages, memberships and events carry `actor_kind` / `member_kind` `service`, and every envelope from it has `from` `{"kind": "service", "id": <name>, "title": <name>}`, its requests and notices alike. The owner is `user` with the broker's owner id, which registration answers as `owner_id`; an adapter tells the owner by that identity, never by the kind `user` alone.
 - `POST /api/service/{name}/requests` (Bearer, the service's token) `{"to", "client_message_id", "text"}` (1 to 200, 1 to 200, 1 to 500 characters) first looks the key up. A key the service used for a notice is 409; the same key with other text is 409; the same key and text answers 200 with the original's record, whatever `to` names now, and creates no delivery.
-- A new key: `to` names one active claude, codex or opencode session by id (stored or displayed form) or by title as typed (`match_sessions`). No match, or more than one, is 422 `no_recipient` with a detail naming the name and `GET /api/service/{name}/sessions`; nothing is stored. The text is stored as `[<name> request] <text>`, whitespace collapsed, in the service's direct conversation with the session (`one_dm`: owner the service, `dm_binding_id` the session, created on the first request and titled by the session's title). 201.
+- A new key: `to` names one active agent session (any adapter provider) by id (stored or displayed form) or by title as typed (`match_sessions`). No match, or more than one, is 422 `no_recipient` with a detail naming the name and `GET /api/service/{name}/sessions`; nothing is stored. The text is stored as `[<name> request] <text>`, whitespace collapsed, in the service's direct conversation with the session (`one_dm`: owner the service, `dm_binding_id` the session, created on the first request and titled by the session's title). 201.
 - Every adapter takes requests. `duplex mcp` (the bridge tool path: a Claude session or a Codex task) wakes with its fixed line and hands the request over through `bridge_receive` with `from.kind` `service`. The Codex app-server adapter `duplex_codex.py` and `duplex opencode` put message text into turns, so a service's request, and a peer session's message, goes in after a first line naming the sender as not the owner, `[from "<name>" (<agent>), not <owner>]`: the service's name and `service`, or the peer's title and provider, and the owner's display name from registration (`owner_name`), so `not Lewis` on Lewis's broker (Lewis, 2026-11-28: duplex working matters more than the proper fix for now). The name is quoted, and in every part a backslash, quote or bracket is escaped with a backslash and a control or a separator other than the space is written `\u{<hex>}`, so no title ends the line or the bracket or writes a second header. `duplex_proto::contract::framed_turn` and `duplex_codex.framed_turn` write the line, from the same test vectors. Both refuse a user other than the owner, known by `owner_id`. The Codex app-server answers from a turn the request had alone. A proxy endpoint answers from the process created for that delivery. Both set `parent_id` to the request.
 - Version floor: registration answers `broker_version`. An adapter takes a service's request only from a broker at `SERVICE_FLOOR` (0.15.6, `duplex_proto::contract::SERVICE_FLOOR`, `duplex_codex.SERVICE_FLOOR`) or newer that names its owner (`owner_id`); from any other it refuses the request `failed`, naming the floor. A broker that names no owner stored a service's request as a user's, so from one the adapter takes a user's message only in a conversation whose detail says `service` null. The broker is upgraded first, then the adapters. The Codex app-server uses workspace-write and no approvals. Proxy executables use their native noninteractive permissions.
 - A stopped conversation (below) refuses a new request 409 `stopped`, naming the owner and how it resumes.
@@ -213,8 +213,9 @@ The broker owns one more clause, `delivery.wake_to_read`: a woken session reads 
 - `POST /api/adapter/runtime` (binding token) `{"clause", "verdict", "evidence"?, "delivery_id"?}` reports a run-check verdict, only for a clause with a run check; the answer is `{"breach": <the live run-check breach of that clause as the broker shows it, or null>, "requeued": bool}`. A wake that breaches a clause sends its `delivery_id`, and the broker puts the delivery back in the queue (`requeued: true`) instead of failing it when the report leaves the session held; the adapter trusts `requeued` only on a report that carried a delivery id. A fault is reported, the wake is tried again, and the delivery then ends `failed` as before. A pass is sent only when the clause's last report was not a pass; the record resets at each registration. A 404 or 405 (an older broker) stops reports for 10 minutes and the delivery fails as before.
 - A wake reports every clause it exercises. A Codex wake exercises `codex.queue.flags` and `codex.queue.stderr`: a clean exit passes both (the stderr fault check still applies), an argument refusal is a flags breach and a stderr pass, and any other failure is a stderr fault and says nothing of the flags.
 - Outbox: a run-time verdict stays in the adapter until the broker accepts it with a 2xx. A failed post, the retry window after a 404 or 405, and a session not yet bound keep it, one verdict per clause (the newest), and every watch sample sends what is still waiting. A verdict the broker refuses for good (409 or 422) is dropped and logged once, and the verdicts after it are still sent. A pass that repeats the clause's last verdict is not sent. `bridge_status.runtime_unsent` counts what waits.
-- The Codex notice: a Codex task has at most one wake line in its queue. The notice names no message and tells the agent to read its inbox before deciding whether a reply is needed. The watcher recognizes both the current and previous notice text. The adapter models the line apart from the session's unread deliveries: the line is queued from a successful `codex queue` until a turn takes it (a rollout user line matching either notice text, or a `task_started` with `turn_trigger` `queue` after it), then taken until that turn ends. Each sample reads Codex's own queue store (`~/.codex/queue_1.sqlite`, table `queued_items`, read only) for a row of the thread whose text matches either notice: Codex can drop a queued line with no turn taking it (the desktop deletes or edits queued lines; on 2026-12-02 one went mid-turn), and a line the store has not held for 30 s with no turn shown taking it is lost: it ends, with the reason in `last_error`, so the next sample sends a new one for the unread deliveries. The 30 s cover a turn that starts, and the row that goes, before the rollout shows its line. A store that cannot be opened, lacks the table or holds a row of an unknown shape says nothing, and the line stays outstanding as before. A read does not touch it; only a turn takes a line out of the queue. While one is queued or running no other wake line goes out: a delivery claimed meanwhile is `accepted` with the reason `queued` and nothing is sent, and a re-wake the ladder asks for is declined (`ok: false`). The wake is derived from both: when a session has unread deliveries and no line is queued or running, a line goes out. A sample sends it when a taken line's turn ended, or a send failed (tried again after 30 s), at most twice between the session's reads; a delivery just claimed and a ladder re-wake send one whatever the count, so a failed send is retried and the ladder bounds it. The adapter reports each delivery behind a taken notice to `POST /api/adapter/deliveries/{id}/taken` (a `delivery.taken` event, once; 409 for a delivery not `accepted`). A `bridge_receive` reads the delivery it was woken for and then claims and reads each delivery the broker hands out behind it, up to 200, so one read drains the queue; deliveries still waiting after it (put back for a full reply) get a line when none is queued. `codex.queue.drains` is the run check on it: a line Codex's queue still holds after the thread sat idle for 120 s is a breach, reported once; a taken line passes it. The count adds the seconds between consecutive samples that read the line in the store, a gap longer than three sample periods adding only that, and restarts when a turn runs or a sample misses the line; with the store unreadable nothing is counted. The breach is an inference from absence, so the broker takes it as a guess (see Inferred clauses).
-- `POST /api/adapter/unbound` (enrollment token) `{"provider", "runtime_version", "adapter_version", "clause", "verdict": "breach", "evidence"}`: a host that cannot bind reports the start-check breach that stops it, once per process. Today that is a Claude host without a usable inbox (`claude.inbox.accepts`, the evidence naming the missing variables), its runtime version read from the session record of its parent process. A 404 or 405 drops the report.
+- A Codex client can call `bridge_listen` every six seconds with its native `thread_id` and current `binding_id` during a busy turn. The local result gives the pending count and change sequence. It contains no body or sender. The adapter checks that this process already serves that exact thread and binding. Listening never takes the binding over or marks mail read. With an active listener, an automatic delivery stays `dispatching` until `bridge_receive` confirms receipt or a queue wake succeeds. The adapter falls back on its next watch sample if the turn stops, the listener has been silent for 15 seconds or the delivery has waited 25 seconds. Polls never extend the read deadline. Explicit queue mode, idle sessions, older clients and other hosts retain their original wake behavior.
+- A Codex task has at most one wake line in its queue. The notice names no message and tells the agent to read its inbox before deciding whether a reply is needed. The watcher recognizes both the current and previous notice text. The adapter models the line apart from the session's unread deliveries: the line is queued from a successful `codex queue` until a turn takes it (a rollout user line matching either notice text, or a `task_started` with `turn_trigger` `queue` after it), then taken until that turn ends. Each sample reads Codex's own queue store (`~/.codex/queue_1.sqlite`, table `queued_items`, read only) for a row of the thread whose text matches either notice: Codex can drop a queued line with no turn taking it (the desktop deletes or edits queued lines; on 2026-12-02 one went mid-turn), and a line the store has not held for 30 s with no turn shown taking it is lost: it ends, with the reason in `last_error`, so the next sample sends a new one for the unread deliveries. The 30 s cover a turn that starts, and the row that goes, before the rollout shows its line. A store that cannot be opened, lacks the table or holds a row of an unknown shape says nothing, and the line stays outstanding as before. A read leaves the queue intact. When the client retires a matching reminder after a confirmed read and no pending deliveries remain, the watcher drops its record without reporting a lost wake. While one is queued or running no other wake line goes out: a delivery claimed meanwhile is `accepted` with the reason `queued` and nothing is sent, and a re-wake the ladder asks for is declined (`ok: false`). The wake is derived from both: when a session has unread deliveries and no line is queued or running, a line goes out. A sample sends it when a taken line's turn ended, or a send failed (tried again after 30 s), at most twice between the session's reads; a delivery just claimed and a ladder re-wake send one whatever the count, so a failed send is retried and the ladder bounds it. The adapter reports each delivery behind a taken notice to `POST /api/adapter/deliveries/{id}/taken` (a `delivery.taken` event, once; 409 for a delivery not `accepted`). A `bridge_receive` reads the delivery it was woken for and then claims and reads each delivery the broker hands out behind it, up to 200, so one read drains the queue; deliveries still waiting after it (put back for a full reply) get a line when none is queued. `codex.queue.drains` is the run check on it: a line Codex's queue still holds after the thread sat idle for 120 s is a breach, reported once; a taken line passes it. The count adds the seconds between consecutive samples that read the line in the store, a gap longer than three sample periods adding only that, and restarts when a turn runs or a sample misses the line; with the store unreadable nothing is counted. The breach is an inference from absence, so the broker takes it as a guess (see Inferred clauses).
+- `POST /api/adapter/unbound` (enrollment token) `{"provider", "runtime_version", "adapter_version", "clause", "verdict": "breach", "evidence"}`: a host that cannot bind reports the start-check breach that stops it, once per process. Today that is a Claude host without a usable inbox (`claude.inbox.accepts`, the evidence naming the missing variables), its runtime version read from the session record of its parent process. A Grok host whose MCP server has no usable `GROK_SESSION_ID` reports `grok.mcp.session_env` (Agent runtimes by pull). A 404 or 405 drops the report.
 - A delivery that ends `failed` on a wake carries only its reason text: the state route (`StateIn`: `state`, `native_turn_id`, `reason`) has no structured field for the failure's kind.
 - `GET /api/adapter/binding` adds `runtime_breaches`, the live breaches (open or fixed) on the binding's runtime version, each as the broker shows it (`id`, `clause`, `check`, `source`, `state`, `transitions`, `adapter_version`, `fixed_in`, `reporters`, `closed_by`, ...), and `runtime_hold`: null, or what holds this session, `{"kind": "floor", "floor_id", "clause", "min_adapter"}` or `{"kind": "breach", "breach_id", "clause"}`. A broker before them omits the keys.
 - `bridge_status.runtime_contract` shows per runtime its version, `built_against`, `standing`, each clause's last verdict, `open_breaches` and `fixed_breaches` (the broker's list split by this adapter's own version, or `unknown: the broker does not report them` from an older broker). A breach stands, in `open_breaches`, while it is open, or fixed in an adapter newer than this one; one fixed in this adapter's version or an older one is in `fixed_breaches` and is no breach for this session. A breach the adapter has not seen itself still sets `standing` to `contract breached` with a warning; a fixed one names the adapter that fixes it. `bridge_status.runtime_hold` is the binding's `runtime_hold` with a `reason` in words (`unknown: the broker does not report it` from a broker that omits it); the session's messages wait queued until the hold ends.
@@ -264,6 +265,7 @@ The broker's pytest (`duplex_broker/tests/test_contract_coverage.py`) runs the c
 | `codex-app-server` | `adapters/codex/duplex_codex.py`, on its own `codex app-server` |
 | `opencode` | `crates/duplex`, `duplex opencode` (or `duplex-opencode.exe`): one-shot proxy endpoints |
 | `waker` | `crates/duplex-waker`, the Windows service that starts closed sessions |
+| `flow-runner` | `crates/duplex`, `duplex flow runner`: runs the checks of owner-approved flows on its host (Flows) |
 
 ### Clauses
 
@@ -273,7 +275,7 @@ The broker's pytest (`duplex_broker/tests/test_contract_coverage.py`) runs the c
 | `mode-routes` | `duplex-claude`, `duplex-codex`, `codex-app-server`, `opencode` | Each declared mode takes its route: the inbox for the Claude session; `codex queue --resume` for the desktop task; `turn/start`, `turn/steer` with `expectedTurnId`, or `turn/interrupt` then `turn/start` for `duplex_codex.py`; one fresh process per proxy delivery (Send modes). |
 | `mode-at-delivery` | `duplex-claude`, `duplex-codex`, `codex-app-server`, `opencode` | A mode the adapter cannot do now (never declared, or steer while idle) ends the delivery `failed` with a reason naming the modes it supports (Send modes). |
 | `tasks-capability` | `duplex-claude`, `duplex-codex`, `codex-app-server`, `opencode` | An adapter declares `capabilities.tasks: true` exactly when it acts on task notices: `duplex` does, `duplex_codex.py` and `duplex opencode` do not (Delegated tasks). |
-| `task-notice-policy` | `duplex-claude`, `duplex-codex` | A task notice's `policy.rules` says its text is a peer's and grants nothing beyond the owner's grant, and names the tools to use (Delegated tasks, Notice tool names). |
+| `task-notice-policy` | `duplex-claude`, `duplex-codex` | A task notice's `policy.rules`, and a flow notice's (`task_rework`, `flow_notify`, `flow_ended`), says its text is a peer's and grants nothing beyond the owner's grant, and names the tools to use (Delegated tasks, Notice tool names, Flows). |
 | `task-tools` | `duplex-claude`, `duplex-codex` | The adapter offers `bridge_task_*` and `bridge_send` with `mode`, checks every argument against the adapter API's bounds before it acts, and calls the broker's task routes (Adapter API, Notice tool names). |
 | `turn-state-source` | `duplex-claude`, `duplex-codex`, `codex-app-server` | Turn state comes from the runtime's own record: the Claude session record (`blocked` is `waiting`), the Codex rollout (`task_started` busy; `task_complete` and `turn_aborted` idle), the app-server's `turn/start` answer and turn notifications for `duplex_codex.py`. Codex never reports `waiting` (Turn state). |
 | `wait-kind-closed-set` | `duplex-claude`, `duplex-codex`, `codex-app-server` | `waiting_for` is null or a kind from a closed set matching `^[a-z][a-z0-9_]{0,39}$`, never prompt text or tool input (Turn state). |
@@ -304,6 +306,10 @@ The broker's pytest (`duplex_broker/tests/test_contract_coverage.py`) runs the c
 | `one-adapter-per-session` | `duplex-claude`, `duplex-codex` | One adapter process serves a session on a machine: a second its client has not called is refused by the session's lock before it registers; the one its client calls takes the lock over, and the holder lets go at its next watch; registration presents the stored token before the one in memory; a session whose every token is refused asks the owner through `POST /api/adapter/recover` and registers again only once released (Lost token). |
 | `notices-on-demand` | `duplex-claude`, `duplex-codex` | Notices are read only when the session asks (`bridge_notices`), never woken for; a sender's name outside the broker's service name form is refused before any call (Notices). |
 | `codex-notice` | `duplex-codex` | A Codex task has at most one wake line in its queue, naming no message; the line is modelled apart from the unread deliveries (queued, taken by a turn, gone when that turn ends) and a read does not clear it; while one is queued or running deliveries wait `accepted` as `queued` and no line goes out, a ladder re-wake is declined, a `bridge_receive` drains the queue the broker hands out behind it, a line that ended with its turn, or failed to send, is sent again for unread deliveries (a sample at most twice between reads; a claim or a ladder re-wake whatever the count), and one still queued after the thread sat idle for 120 s of counted samples breaches `codex.queue.drains` (Runtime contract). |
+| `flow-tools` | `duplex-claude`, `duplex-codex` | The adapter offers `bridge_flow_propose`, `bridge_flow_start` and `bridge_flow_status`, checks their arguments before it acts, and offers no tool that approves a flow, decides a gate or runs a check (Flows). |
+| `flow-check-approved` | `flow-runner` | The runner runs a check only from a claim whose definition is approved (or retired), whose canonical text hashes to the digest the owner approved, and whose step is a check for the runner's own host, reading the command from that text alone; any other claim is refused to the broker and nothing runs (Flows). |
+| `flow-check-exec` | `flow-runner` | A check runs as its argv without a shell, in its cwd, with only the variables its definition names (never the runner token), and is killed with what it started at its timeout; its exit code and the redacted end of its output, at most 64 KiB, go back (Flows). |
+| `flow-runner-token` | `flow-runner` | The runner reads its token from `DUPLEX_FLOW_RUNNER_TOKEN` or a file, never from its arguments (Flows). |
 
 ### Coverage
 
@@ -343,10 +349,10 @@ The broker's pytest (`duplex_broker/tests/test_contract_coverage.py`) runs the c
 | `task-notice-policy` | `codex-app-server` | n/a: declares no `tasks`; admission keeps task notices from it |
 | `task-notice-policy` | `waker` | n/a: the waker is not a binding: it registers nothing and takes no delivery |
 | `task-notice-policy` | `opencode` | n/a: declares no `tasks`; admission keeps task notices from it |
-| `task-tools` | `duplex-claude` | `crates/duplex/src/mcp/tools.rs::there_are_sixteen_bridge_tools_with_distinct_names` |
+| `task-tools` | `duplex-claude` | `crates/duplex/src/mcp/tools.rs::there_are_twenty_three_bridge_tools_with_distinct_names` |
 | `task-tools` | `duplex-claude` | `crates/duplex/src/mcp/args.rs::each_check_names_the_argument_it_refuses` |
 | `task-tools` | `duplex-claude` | `crates/duplex/src/mcp/args.rs::the_schema_lists_what_is_required` |
-| `task-tools` | `duplex-codex` | `crates/duplex/src/mcp/tools.rs::there_are_sixteen_bridge_tools_with_distinct_names` |
+| `task-tools` | `duplex-codex` | `crates/duplex/src/mcp/tools.rs::there_are_twenty_three_bridge_tools_with_distinct_names` |
 | `task-tools` | `duplex-codex` | `crates/duplex/src/mcp/args.rs::each_check_names_the_argument_it_refuses` |
 | `task-tools` | `codex-app-server` | n/a: declares no `tasks`; admission keeps task notices from it; it offers no tools |
 | `task-tools` | `waker` | n/a: the waker is not a binding: it registers nothing and takes no delivery |
@@ -543,6 +549,10 @@ The broker's pytest (`duplex_broker/tests/test_contract_coverage.py`) runs the c
 | `codex-notice` | `duplex-codex` | `crates/duplex/tests/replay.rs::a_queue_turn_starting_is_a_notice_taken_and_the_thread_is_busy_until_it_ends` |
 | `codex-notice` | `duplex-codex` | `crates/duplex/tests/replay.rs::a_user_line_that_is_not_the_notice_takes_nothing` |
 | `codex-notice` | `duplex-codex` | `crates/duplex/tests/broker_it.rs::twenty_messages_to_a_codex_session_are_one_notice_and_one_read` |
+| `codex-notice` | `duplex-codex` | `crates/duplex/tests/adapter_fake.rs::live_mail_is_consumed_in_the_busy_turn_without_a_queue_turn` |
+| `codex-notice` | `duplex-codex` | `crates/duplex/tests/adapter_fake.rs::a_lost_listener_or_an_unread_signal_always_reaches_the_queue_once` |
+| `codex-notice` | `duplex-codex` | `crates/duplex/tests/adapter_fake.rs::live_delivery_respects_idle_queued_stale_and_wrong_bindings` |
+| `codex-notice` | `duplex-codex` | `crates/duplex/tests/broker_it.rs::a_live_codex_listener_can_read_and_reply_without_a_desktop_queue_turn` |
 | `codex-notice` | `duplex-codex` | `duplex_broker/tests/test_codex_notice.py::test_a_hand_over_waiting_behind_the_notice_is_accepted_as_queued_and_taken_once` |
 | `codex-notice` | `codex-app-server` | n/a: `duplex_codex.py` wakes no session through `codex queue`; it puts input into its own turns |
 | `codex-notice` | `opencode` | n/a: `duplex opencode` prompts the OpenCode server, which has no wake line |
@@ -598,3 +608,275 @@ The broker's pytest (`duplex_broker/tests/test_contract_coverage.py`) runs the c
 | `notices-on-demand` | `codex-app-server` | n/a: `duplex_codex.py` offers no tools; a notice creates no delivery, so it never reaches its threads |
 | `notices-on-demand` | `opencode` | n/a: `duplex opencode` offers no tools; a notice creates no delivery, so it never reaches its sessions |
 | `notices-on-demand` | `waker` | n/a: the waker starts sessions only for listed scheduled sends; a notice is never one |
+| `send-modes-declared` | `flow-runner` | n/a: `duplex flow runner` is not a binding: it registers nothing, takes no delivery and offers no tools |
+| `mode-routes` | `flow-runner` | n/a: `duplex flow runner` is not a binding: it registers nothing, takes no delivery and offers no tools |
+| `mode-at-delivery` | `flow-runner` | n/a: `duplex flow runner` is not a binding: it registers nothing, takes no delivery and offers no tools |
+| `tasks-capability` | `flow-runner` | n/a: `duplex flow runner` is not a binding: it registers nothing, takes no delivery and offers no tools |
+| `task-notice-policy` | `flow-runner` | n/a: `duplex flow runner` is not a binding: it registers nothing, takes no delivery and offers no tools |
+| `task-tools` | `flow-runner` | n/a: `duplex flow runner` is not a binding: it registers nothing, takes no delivery and offers no tools |
+| `turn-state-source` | `flow-runner` | n/a: `duplex flow runner` is not a binding: it registers nothing, takes no delivery and offers no tools |
+| `wait-kind-closed-set` | `flow-runner` | n/a: `duplex flow runner` is not a binding: it registers nothing, takes no delivery and offers no tools |
+| `turn-reading-seq` | `flow-runner` | n/a: `duplex flow runner` is not a binding: it registers nothing, takes no delivery and offers no tools |
+| `turn-no-cache-claim-carries-reading` | `flow-runner` | n/a: `duplex flow runner` is not a binding: it registers nothing, takes no delivery and offers no tools |
+| `delivery-classes` | `flow-runner` | n/a: `duplex flow runner` is not a binding: it registers nothing, takes no delivery and offers no tools |
+| `reply-outcome` | `flow-runner` | n/a: `duplex flow runner` is not a binding: it registers nothing, takes no delivery and offers no tools |
+| `reply-reconcile` | `flow-runner` | n/a: `duplex flow runner` is not a binding: it registers nothing, takes no delivery and offers no tools |
+| `proxy-call` | `flow-runner` | n/a: `duplex flow runner` is not a binding: it registers nothing, takes no delivery and offers no tools |
+| `child-env-allowlist` | `flow-runner` | n/a: a check's environment is the names its owner-approved definition lists, under `flow-check-exec` |
+| `limit-detection` | `flow-runner` | n/a: `duplex flow runner` is not a binding: it registers nothing, takes no delivery and offers no tools |
+| `limit-report` | `flow-runner` | n/a: `duplex flow runner` is not a binding: it registers nothing, takes no delivery and offers no tools |
+| `limit-answered-skip` | `flow-runner` | n/a: `duplex flow runner` is not a binding: it registers nothing, takes no delivery and offers no tools |
+| `reset-civil-time` | `flow-runner` | n/a: `duplex flow runner` is not a binding: it registers nothing, takes no delivery and offers no tools |
+| `reset-folds` | `flow-runner` | n/a: `duplex flow runner` is not a binding: it registers nothing, takes no delivery and offers no tools |
+| `reset-codex-snapshot` | `flow-runner` | n/a: `duplex flow runner` is not a binding: it registers nothing, takes no delivery and offers no tools |
+| `waker-acts-on-listed` | `flow-runner` | n/a: `duplex flow runner` is not a binding: it registers nothing, takes no delivery and offers no tools |
+| `waker-liveness` | `flow-runner` | n/a: `duplex flow runner` is not a binding: it registers nothing, takes no delivery and offers no tools |
+| `waker-run-exclusion` | `flow-runner` | n/a: `duplex flow runner` is not a binding: it registers nothing, takes no delivery and offers no tools |
+| `waker-reports` | `flow-runner` | n/a: `duplex flow runner` is not a binding: it registers nothing, takes no delivery and offers no tools |
+| `runtime-breach-report` | `flow-runner` | n/a: `duplex flow runner` is not a binding: it registers nothing, takes no delivery and offers no tools |
+| `runtime-unbound-report` | `flow-runner` | n/a: `duplex flow runner` is not a binding: it registers nothing, takes no delivery and offers no tools |
+| `runtime-outbox` | `flow-runner` | n/a: `duplex flow runner` is not a binding: it registers nothing, takes no delivery and offers no tools |
+| `title-follows-rename` | `flow-runner` | n/a: `duplex flow runner` is not a binding: it registers nothing, takes no delivery and offers no tools |
+| `title-form` | `flow-runner` | n/a: `duplex flow runner` is not a binding: it registers nothing, takes no delivery and offers no tools |
+| `title-refused` | `flow-runner` | n/a: `duplex flow runner` is not a binding: it registers nothing, takes no delivery and offers no tools |
+| `name-case-fold` | `flow-runner` | n/a: `duplex flow runner` is not a binding: it registers nothing, takes no delivery and offers no tools |
+| `one-adapter-per-session` | `flow-runner` | n/a: `duplex flow runner` is not a binding: it registers nothing, takes no delivery and offers no tools |
+| `notices-on-demand` | `flow-runner` | n/a: `duplex flow runner` is not a binding: it registers nothing, takes no delivery and offers no tools |
+| `codex-notice` | `flow-runner` | n/a: `duplex flow runner` is not a binding: it registers nothing, takes no delivery and offers no tools |
+| `flow-tools` | `duplex-claude` | `crates/duplex/src/mcp/tools.rs::the_flow_tools_propose_start_and_read_and_none_approves_decides_or_runs` |
+| `flow-tools` | `duplex-claude` | `crates/duplex/src/mcp/tools.rs::there_are_twenty_three_bridge_tools_with_distinct_names` |
+| `flow-tools` | `duplex-claude` | `crates/duplex/src/mcp/args.rs::a_string_map_takes_an_object_of_strings_or_its_json_text` |
+| `flow-tools` | `duplex-codex` | `crates/duplex/src/mcp/tools.rs::the_flow_tools_propose_start_and_read_and_none_approves_decides_or_runs` |
+| `flow-tools` | `duplex-codex` | `crates/duplex/src/mcp/args.rs::a_string_map_takes_an_object_of_strings_or_its_json_text` |
+| `flow-tools` | `codex-app-server` | n/a: `duplex_codex.py` offers no tools |
+| `flow-tools` | `opencode` | n/a: `duplex opencode` offers no tools |
+| `flow-tools` | `waker` | n/a: the waker is not a binding and offers no tools |
+| `flow-tools` | `flow-runner` | n/a: the runner is not a session and offers no tools |
+| `flow-check-approved` | `duplex-claude` | n/a: checks run only in `duplex flow runner` |
+| `flow-check-approved` | `duplex-codex` | n/a: checks run only in `duplex flow runner` |
+| `flow-check-approved` | `codex-app-server` | n/a: checks run only in `duplex flow runner` |
+| `flow-check-approved` | `opencode` | n/a: checks run only in `duplex flow runner` |
+| `flow-check-approved` | `waker` | n/a: checks run only in `duplex flow runner` |
+| `flow-check-exec` | `duplex-claude` | n/a: checks run only in `duplex flow runner` |
+| `flow-check-exec` | `duplex-codex` | n/a: checks run only in `duplex flow runner` |
+| `flow-check-exec` | `codex-app-server` | n/a: checks run only in `duplex flow runner` |
+| `flow-check-exec` | `opencode` | n/a: checks run only in `duplex flow runner` |
+| `flow-check-exec` | `waker` | n/a: checks run only in `duplex flow runner` |
+| `flow-runner-token` | `duplex-claude` | n/a: checks run only in `duplex flow runner` |
+| `flow-runner-token` | `duplex-codex` | n/a: checks run only in `duplex flow runner` |
+| `flow-runner-token` | `codex-app-server` | n/a: checks run only in `duplex flow runner` |
+| `flow-runner-token` | `opencode` | n/a: checks run only in `duplex flow runner` |
+| `flow-runner-token` | `waker` | n/a: checks run only in `duplex flow runner` |
+| `flow-check-approved` | `flow-runner` | `crates/duplex/src/flow.rs::a_check_runs_only_from_the_text_the_owner_approved_for_this_host` |
+| `flow-check-approved` | `flow-runner` | `crates/duplex/src/flow.rs::a_changed_definition_is_refused_to_the_broker_and_nothing_runs` |
+| `flow-check-exec` | `flow-runner` | `crates/duplex/src/flow.rs::a_check_gets_only_its_named_variables_and_its_exit_code_and_output_go_back` |
+| `flow-check-exec` | `flow-runner` | `crates/duplex/src/flow.rs::a_check_past_its_timeout_is_stopped_with_what_it_started` |
+| `flow-check-exec` | `flow-runner` | `crates/duplex/src/flow.rs::the_output_kept_is_its_end` |
+| `flow-check-exec` | `flow-runner` | `crates/duplex/src/flow.rs::a_process_the_check_leaves_holding_its_output_does_not_hold_the_report` |
+| `flow-runner-token` | `flow-runner` | `crates/duplex/src/flow.rs::the_runner_takes_its_token_from_the_environment_or_a_file_never_an_argument` |
+
+## Flows
+
+A flow's steps are enforced by the broker (docs/flows.md); an adapter only proposes, starts and reads them, and a host process, `duplex flow runner`, runs their checks.
+
+- Adapter routes (binding token): `POST /api/adapter/flows/definitions` `{"source"}` proposes a TOML definition (201, or 200 for the same text); `POST /api/adapter/flows/start` `{"name", "inputs"?}` starts an approved one (201; 403 while it awaits approval, 404 when no flow has the name, 422 for its inputs); `GET /api/adapter/flows` lists the flows the session may start, its proposals and the runs it started; `GET /api/adapter/flows/runs/{id}` reads a run the session started or has a task in. No adapter route approves a definition, decides a gate, cancels a run or runs a check.
+- Tools: `bridge_flow_propose` (`source`), `bridge_flow_start` (`name`, `inputs` as an object of strings, or its JSON text from a client with an older schema), `bridge_flow_status` (`run_id`?, `field`?, `offset`?). Results are redacted; a digest shows as `sha256:<hex>`.
+- A flow's task step reaches its session as an ordinary delegated task whose requester is the broker, so the task notices, tools and policy of Delegated tasks apply. A failed check sends the task back with a `task_rework` notice (client id `task:<id>:rework:<attempt>`) carrying the check, its exit and the end of its output, and the session reports again with `bridge_task_report`. A notice step reaches a session as a broker message of kind `flow_notify`, and the starter of a run hears its end as `flow_ended`.
+- Runner routes (runner token, `dfr_`, one host): `GET /api/flow-runner/whoami` names the host; `POST /api/flow-runner/claim` hands out the host's next queued check with its definition's canonical text, digest, approved digest and state (204 when none); `POST /api/flow-runner/checks/{id}/result` `{"exit_code", "output", "timed_out"}`; `POST /api/flow-runner/checks/{id}/refuse` `{"reason"}` fails the run with the runner's reason.
+
+## Spawned workers
+
+A session or the owner asks a machine's waker for a new headless Claude Code or Codex worker; the machine's own policy file decides what runs (`docs/spawn.md`).
+
+- Broker: a spawn carries `host`, `runtime` (`claude` or `codex`), `workspace`, `task`, `done_when`, `model` and `title`, and moves through `awaiting_approval` (with `spawn_requires_owner`), `requested`, `claimed`, `starting`, `registered`, and one of `released`, `failed` or `expired` (schema 28, tables `spawns` and `spawn_hosts`). A host is accepted only when its waker polled within 120 s; a spawned worker cannot ask for workers.
+- Waker routes (waker token, each naming the calling `host`; another host's spawn is 403): `POST /api/waker/spawns/poll`, `/{id}/claim`, `/{id}/failed`, `/{id}/started`, `/{id}/ended`.
+- Registration: the claim mints a one-time token `dsp_...`, kept only as its hash. `POST /api/adapter/register` takes it as the bearer in place of the enrollment token, for the spawn's runtime and one native session only, while the spawn is `claimed` or `starting` (and again for that same session while `registered`). The broker links the spawn to the binding and assigns the task: a delegated task from a requesting session, or a direct message from the owner. When the spawn ends the token stops working, the binding is retired and an unreported task ends failed.
+- Adapter routes (binding token): `POST /api/adapter/spawns`, `GET /api/adapter/spawns`, `GET /api/adapter/spawns/{id}`, `POST /api/adapter/spawns/{id}/release`; a session reads and releases only its own spawns.
+
+### Clauses
+
+| clause | binds | rule |
+|---|---|---|
+| `spawn-own-host` | `waker` | The waker takes spawn requests only while its `spawn.json` exists, and polls, claims and reports only under its own host name; it holds no credential but its own token and each worker's one-time spawn token, which it writes only into that worker's folder (Spawned workers). |
+| `spawn-policy-first` | `waker` | A request is judged against the policy before it is claimed: an allowed runtime, a workspace that resolves (symlinks and `..` followed) to an existing folder at or below a root, under `max_concurrent` and `max_per_day`, and an executable to run; one outside it is reported failed with the reason and nothing starts (Spawned workers). |
+| `spawn-clean-worker` | `waker` | A worker starts headless in the resolved workspace with the launch allowlist's environment (no inherited `DUPLEX_ADAPTER_CONFIG`, credentials or `CLAUDE*`, `ANTHROPIC*`, `MCP_*` variables) and only its own Duplex MCP server, pointed at the issuing broker through its own adapter config, mode 0600 in a folder of mode 0700 (Spawned workers). |
+| `spawn-stop` | `waker` | The waker stops a worker (stdin closed, then its process group signalled, then killed) when the broker marks it released, after `idle_minutes` idle between turns or after `lifetime_minutes`, removes its folder and reports the end; it reports a worker that exited by itself as `exited` and one the broker lists that it does not hold as `lost`, and stops one the broker no longer lists (Spawned workers). |
+| `spawn-tools` | `duplex-claude`, `duplex-codex` | `duplex mcp` offers `bridge_spawn`, `bridge_spawn_status` and `bridge_spawn_release`, backed by the `/api/adapter/spawns` routes (Spawned workers). |
+
+### Coverage
+
+| clause | implementer | test |
+|---|---|---|
+| `spawn-own-host` | `duplex-claude` | n/a: only the waker starts workers; a Claude session asks for one through its tools (spawn-tools) |
+| `spawn-own-host` | `duplex-codex` | n/a: only the waker starts workers; a Codex task asks for one through its tools (spawn-tools) |
+| `spawn-own-host` | `codex-app-server` | n/a: `duplex_codex.py` starts no workers and offers no tools |
+| `spawn-own-host` | `opencode` | n/a: `duplex opencode` starts no workers and offers no tools |
+| `spawn-own-host` | `waker` | `crates/duplex-waker/tests/spawn_test.rs::requests_outside_the_policy_fail_before_any_claim_or_start_and_the_allowed_one_starts` |
+| `spawn-policy-first` | `duplex-claude` | n/a: only the waker starts workers; a Claude session asks for one through its tools (spawn-tools) |
+| `spawn-policy-first` | `duplex-codex` | n/a: only the waker starts workers; a Codex task asks for one through its tools (spawn-tools) |
+| `spawn-policy-first` | `codex-app-server` | n/a: `duplex_codex.py` starts no workers and offers no tools |
+| `spawn-policy-first` | `opencode` | n/a: `duplex opencode` starts no workers and offers no tools |
+| `spawn-policy-first` | `waker` | `crates/duplex-waker/tests/spawn_test.rs::requests_outside_the_policy_fail_before_any_claim_or_start_and_the_allowed_one_starts` |
+| `spawn-policy-first` | `waker` | `crates/duplex-waker/tests/spawn_test.rs::a_worker_that_exits_by_itself_is_reported_exited` |
+| `spawn-policy-first` | `waker` | `crates/duplex-waker/src/spawn/policy.rs::a_workspace_outside_the_roots_by_dotdot_or_symlink_is_refused` |
+| `spawn-policy-first` | `waker` | `crates/duplex-waker/src/spawn/policy.rs::a_policy_reads_its_defaults_and_refuses_what_it_cannot_honour` |
+| `spawn-clean-worker` | `duplex-claude` | n/a: only the waker starts workers; a Claude session asks for one through its tools (spawn-tools) |
+| `spawn-clean-worker` | `duplex-codex` | n/a: only the waker starts workers; a Codex task asks for one through its tools (spawn-tools) |
+| `spawn-clean-worker` | `codex-app-server` | n/a: `duplex_codex.py` starts no workers and offers no tools |
+| `spawn-clean-worker` | `opencode` | n/a: `duplex opencode` starts no workers and offers no tools |
+| `spawn-clean-worker` | `waker` | `crates/duplex-waker/src/spawn/worker.rs::the_worker_environment_is_the_allowlist_without_the_wakers_adapter_config` |
+| `spawn-clean-worker` | `waker` | `crates/duplex-waker/src/spawn/worker.rs::a_claude_worker_runs_headless_with_only_the_duplex_server` |
+| `spawn-clean-worker` | `waker` | `crates/duplex-waker/src/spawn/worker.rs::a_codex_worker_is_one_exec_turn_with_its_duplex_server_configured` |
+| `spawn-clean-worker` | `waker` | `crates/duplex-waker/tests/spawn_test.rs::requests_outside_the_policy_fail_before_any_claim_or_start_and_the_allowed_one_starts` |
+| `spawn-stop` | `duplex-claude` | n/a: only the waker starts workers; a Claude session asks for one through its tools (spawn-tools) |
+| `spawn-stop` | `duplex-codex` | n/a: only the waker starts workers; a Codex task asks for one through its tools (spawn-tools) |
+| `spawn-stop` | `codex-app-server` | n/a: `duplex_codex.py` starts no workers and offers no tools |
+| `spawn-stop` | `opencode` | n/a: `duplex opencode` starts no workers and offers no tools |
+| `spawn-stop` | `waker` | `crates/duplex-waker/tests/spawn_test.rs::a_released_worker_is_stopped_and_reported_and_its_files_removed` |
+| `spawn-stop` | `waker` | `crates/duplex-waker/tests/spawn_test.rs::a_worker_that_exits_by_itself_is_reported_exited` |
+| `spawn-stop` | `waker` | `crates/duplex-waker/tests/spawn_test.rs::the_idle_and_lifetime_limits` |
+| `spawn-stop` | `waker` | `crates/duplex-waker/src/spawn/worker.rs::turns_are_read_from_the_stream` |
+| `spawn-tools` | `duplex-claude` | `crates/duplex/src/mcp/tools.rs::there_are_twenty_three_bridge_tools_with_distinct_names` |
+| `spawn-tools` | `duplex-claude` | `crates/duplex/src/mcp/mod.rs::the_handshake_lists_the_tools_and_ignores_notifications` |
+| `spawn-tools` | `duplex-codex` | `crates/duplex/src/mcp/tools.rs::there_are_twenty_three_bridge_tools_with_distinct_names` |
+| `spawn-tools` | `duplex-codex` | `crates/duplex/src/mcp/mod.rs::the_handshake_lists_the_tools_and_ignores_notifications` |
+| `spawn-tools` | `codex-app-server` | n/a: `duplex_codex.py` starts no workers and offers no tools |
+| `spawn-tools` | `opencode` | n/a: `duplex opencode` starts no workers and offers no tools |
+| `spawn-tools` | `waker` | n/a: the waker offers no tools; it serves the requests the tools make |
+| `spawn-own-host` | `flow-runner` | n/a: `duplex flow runner` is not a binding and starts no workers; only the waker does |
+| `spawn-policy-first` | `flow-runner` | n/a: `duplex flow runner` is not a binding and starts no workers; only the waker does |
+| `spawn-clean-worker` | `flow-runner` | n/a: `duplex flow runner` is not a binding and starts no workers; only the waker does |
+| `spawn-stop` | `flow-runner` | n/a: `duplex flow runner` is not a binding and starts no workers; only the waker does |
+| `spawn-tools` | `flow-runner` | n/a: the runner is not a session and offers no tools |
+
+## Integration files
+
+`duplex files` (`crates/duplex-files`, guide `docs/files.md`) mirrors forge and GitHub issues and pull requests as Markdown files. It is not an adapter: it registers no binding, claims nothing and is woken by nothing. Toward the broker it is a named service in the `services` option and uses only the service routes (Services, Notices): `GET /api/service/{name}/sessions` to resolve a session title to a binding id among live sessions, and `POST /api/service/{name}/notices` with `{"binding_id", "client_message_id", "text"}`, the text at most 500 characters and the key a hash of the item's path, its `updated_at` and the session, so a notice posted again after a lost answer is recorded once. It adds no route, no option and no schema change, and changes nothing an adapter does, so it adds no clause to Clause coverage: the notice reaches a session as any service notice does, which `notices-on-demand` covers. Its own rules are proved in its crate: `crates/duplex-files/tests/broker_notice.rs::a_changed_item_reaches_a_subscribed_session_as_a_notice_it_reads_on_demand` against the real broker app, and `crates/duplex-files/tests/fake_forge_sync.rs` for the tree, write-back and rate limits against a fake forge.
+
+## Agent runtimes by pull
+
+`duplex mcp` also serves sessions of Grok, Gemini CLI, Cursor (`cursor-agent`) and Devin; Pi has no MCP client and joins only as a proxy endpoint. The guide is runtimes.md and the measurements are in feasibility.md. A pull session registers as its runtime's own provider (`grok`, `gemini`, `cursor`, `devin`; `pi` for a proxy endpoint, schema 29) with `capabilities.delivery: "on_demand"` and send mode `auto` alone, and reads its mail only by `bridge_receive`: none of these runtimes offers a supported route into a running session, and the adapter never types message text into one.
+
+- Grok gives its MCP server `GROK_SESSION_ID`, so a Grok session registers by itself at start, its native id that session id, and its turn state comes from `$GROK_HOME/sessions/<folder>/<id>/events.jsonl`. A Gemini CLI, Cursor or Devin session registers by calling `bridge_register`, with `session_id` when it knows its own id; with none, the id is its runtime process and that process's start time, `<runtime>-proc-<pid>-<start>`. These report no turn state.
+- `bridge_register` takes `thread_id` from a Codex task only; for a pull host it takes `session_id`, `title` and `workspace`. The title is the one given, else the runtime's name, the folder and the end of the id.
+- `POST /api/adapter/unbound` also takes `provider: "grok"`: a Grok host whose MCP server has no usable `GROK_SESSION_ID` reports `grok.mcp.session_env`, its runtime version from `grok --version`.
+- `duplex compat check` reads Grok's latest release from `https://x.ai/cli/stable` and names `https://x.ai/cli` for its notes, which a person reads.
+
+Grok's runtime clauses, beside those of Runtime contract:
+
+| clause | what the adapter rests on | checked |
+|---|---|---|
+| `grok.mcp.session_env` | Grok gives its MCP server `GROK_SESSION_ID`, a non-blank id with no path separator, at most 128 characters | at start only; a Grok host without one is unbound |
+| `grok.events.turn_events` | a session's `events.jsonl` that holds model rounds (`loop_started`) marks their turn with `turn_started` | at start (history), and at run time |
+
+Both have replay fixtures under `crates/duplex/tests/fixtures/replay/grok-1.0.112/`, and `duplex-compat.json` names Grok 1.0.112 as the version reviewed.
+
+### Implementers
+
+| implementer | what it is |
+|---|---|
+| `duplex-pull` | `crates/duplex`, `duplex mcp` in a Grok, Gemini CLI, Cursor or Devin session: no wake, read by pull. Only how it joins, is woken and is watched differs from `duplex-claude`; the rest is the same code, proved there |
+
+### Clauses
+
+| clause | binds | rule |
+|---|---|---|
+| `pull-host` | `duplex-pull` | `duplex mcp` knows a Grok, Gemini CLI, Cursor or Devin host by its parent process (a process named `grok` or `grok-*`; a command line naming the `cursor-agent` install; node running the `gemini` script with `GEMINI_CLI=1`; a process named `devin`), checked ahead of an inherited `CLAUDECODE=1`, and Codex's mark ahead of all (Agent runtimes by pull). |
+| `pull-registration` | `duplex-pull` | A pull session registers as its runtime's provider with `capabilities.delivery: "on_demand"` and send mode `auto` alone; Grok's by itself at start with native id `GROK_SESSION_ID`, the others by `bridge_register` with the `session_id` given (letters, digits, `.`, `_`, `:`, `-`, at most 128) or else their process and its start time; the poll never claims for it and nothing wakes it; it reads by `bridge_receive` (Agent runtimes by pull). |
+| `grok-turn-state` | `duplex-pull` | A Grok session's turn state comes from its `events.jsonl`: busy from `turn_started` to `turn_ended`, idle otherwise; the log is found under any folder of `$GROK_HOME/sessions`, by an id with no path separator (Agent runtimes by pull). |
+| `grok-runtime-clauses` | `duplex-pull` | A Grok session checks `grok.mcp.session_env` and `grok.events.turn_events` at start and carries them in registration, and judges `grok.events.turn_events` at run time; a Grok host with no usable `GROK_SESSION_ID` reports its `grok.mcp.session_env` breach to `POST /api/adapter/unbound` and serves no session (Agent runtimes by pull, Runtime contract). |
+| `proxy-runtime` | `opencode` | A `runtime` endpoint runs its runtime's own headless mode once per delivery with the prompt on stdin, registers as that runtime's provider, reads its answer from the runtime's output (Grok `text`, Gemini `response`, else the printed text) and passes on only the allowlisted environment plus the runtime's named sign-in variables (Proxy endpoints, docs/opencode.md). |
+
+### Coverage
+
+| clause | implementer | test |
+|---|---|---|
+| `pull-host` | `duplex-claude` | n/a: a Claude Code session joins by its inbox, not by pull |
+| `pull-host` | `duplex-codex` | n/a: a Codex task joins by `codex queue`, not by pull |
+| `pull-host` | `codex-app-server` | n/a: `duplex_codex.py` runs its own app-server and is no MCP server in a host |
+| `pull-host` | `opencode` | n/a: `duplex opencode` is started by its owner, not by a runtime host; its runtime endpoints are `proxy-runtime` |
+| `pull-host` | `waker` | n/a: the waker starts no pull session |
+| `pull-host` | `duplex-pull` | `crates/duplex/src/identity.rs::each_pull_runtime_is_known_by_its_parent_ahead_of_a_claude_mark_it_inherited` |
+| `pull-host` | `duplex-pull` | `crates/duplex/tests/replay.rs::a_grok_mcp_server_knows_its_host_and_session_by_its_parent_and_grok_session_id` |
+| `pull-registration` | `duplex-claude` | n/a: a Claude Code session joins by its inbox, not by pull |
+| `pull-registration` | `duplex-codex` | n/a: a Codex task joins by `codex queue`, not by pull |
+| `pull-registration` | `codex-app-server` | n/a: `duplex_codex.py` runs its own app-server and is no MCP server in a host |
+| `pull-registration` | `opencode` | n/a: `duplex opencode` is started by its owner, not by a runtime host; its runtime endpoints are `proxy-runtime` |
+| `pull-registration` | `waker` | n/a: the waker starts no pull session |
+| `pull-registration` | `duplex-pull` | `crates/duplex/tests/adapter_fake.rs::a_pull_session_registers_as_its_runtime_and_is_never_claimed_for_or_woken_by_the_poll` |
+| `pull-registration` | `duplex-pull` | `crates/duplex/src/identity.rs::a_pull_session_reads_on_demand_and_has_no_wake` |
+| `pull-registration` | `duplex-pull` | `crates/duplex/src/mcp/tools.rs::a_pull_session_takes_the_id_it_gave_else_its_process_and_refuses_an_id_that_is_no_id` |
+| `pull-registration` | `duplex-pull` | `crates/duplex/tests/broker_it.rs::a_pull_session_registers_as_its_runtime_and_reads_its_mail_only_when_it_asks` |
+| `grok-turn-state` | `duplex-claude` | n/a: a Claude Code session joins by its inbox, not by pull |
+| `grok-turn-state` | `duplex-codex` | n/a: a Codex task joins by `codex queue`, not by pull |
+| `grok-turn-state` | `codex-app-server` | n/a: `duplex_codex.py` runs its own app-server and is no MCP server in a host |
+| `grok-turn-state` | `opencode` | n/a: `duplex opencode` is started by its owner, not by a runtime host; its runtime endpoints are `proxy-runtime` |
+| `grok-turn-state` | `waker` | n/a: the waker starts no pull session |
+| `grok-turn-state` | `duplex-pull` | `crates/duplex/src/watch/grok.rs::a_grok_turn_is_busy_from_its_start_to_its_end_and_found_under_any_folder` |
+| `grok-turn-state` | `duplex-pull` | `crates/duplex/tests/replay.rs::a_grok_event_log_replays_as_one_turn_marked_from_start_to_end` |
+| `grok-runtime-clauses` | `duplex-claude` | n/a: a Claude Code session joins by its inbox, not by pull |
+| `grok-runtime-clauses` | `duplex-codex` | n/a: a Codex task joins by `codex queue`, not by pull |
+| `grok-runtime-clauses` | `codex-app-server` | n/a: `duplex_codex.py` runs its own app-server and is no MCP server in a host |
+| `grok-runtime-clauses` | `opencode` | n/a: `duplex opencode` is started by its owner, not by a runtime host; its runtime endpoints are `proxy-runtime` |
+| `grok-runtime-clauses` | `waker` | n/a: the waker starts no pull session |
+| `grok-runtime-clauses` | `duplex-pull` | `crates/duplex/src/runtime/probe.rs::a_grok_server_passes_with_a_session_id_and_breaches_without_one` |
+| `grok-runtime-clauses` | `duplex-pull` | `crates/duplex/src/watch/grok.rs::a_grok_log_with_rounds_and_no_turn_start_breaches_its_clause_at_start` |
+| `grok-runtime-clauses` | `duplex-pull` | `crates/duplex/src/runtime/mod.rs::a_grok_host_that_names_no_session_is_unbound_and_one_that_names_it_is_not` |
+| `grok-runtime-clauses` | `duplex-pull` | `duplex_broker/tests/test_runtime_breaches.py::test_a_grok_server_with_no_session_id_reports_its_unbound_breach` |
+| `proxy-runtime` | `duplex-claude` | n/a: only `duplex opencode` runs proxy endpoints |
+| `proxy-runtime` | `duplex-codex` | n/a: only `duplex opencode` runs proxy endpoints |
+| `proxy-runtime` | `codex-app-server` | n/a: only `duplex opencode` runs proxy endpoints |
+| `proxy-runtime` | `opencode` | `crates/duplex/src/opencode/config.rs::a_runtime_line_names_a_known_runtime_and_runs_its_headless_mode` |
+| `proxy-runtime` | `opencode` | `crates/duplex/src/opencode/replies.rs::a_runtime_answer_is_its_json_answer_field_or_its_printed_text` |
+| `proxy-runtime` | `opencode` | `crates/duplex/tests/opencode_fake.rs::a_runtime_endpoint_runs_its_headless_mode_once_per_delivery_and_registers_as_its_runtime` |
+| `proxy-runtime` | `waker` | n/a: only `duplex opencode` runs proxy endpoints |
+| `proxy-runtime` | `duplex-pull` | n/a: a pull session is a live session, not a proxy endpoint |
+| `send-modes-declared` | `duplex-pull` | n/a: a pull session declares `auto` alone, under `pull-registration` |
+| `mode-routes` | `duplex-pull` | n/a: a pull session has no route of its own; every mode waits for its `bridge_receive` (`pull-registration`) |
+| `mode-at-delivery` | `duplex-pull` | n/a: nothing dispatches a delivery to a pull session; it takes its mail in `bridge_receive` (`pull-registration`) |
+| `tasks-capability` | `duplex-pull` | n/a: the code is `duplex mcp`'s own, shared with `duplex-claude` and proved there; a pull host changes only how its session joins, is woken and is watched (the pull clauses) |
+| `task-notice-policy` | `duplex-pull` | n/a: the code is `duplex mcp`'s own, shared with `duplex-claude` and proved there; a pull host changes only how its session joins, is woken and is watched (the pull clauses) |
+| `task-tools` | `duplex-pull` | n/a: the code is `duplex mcp`'s own, shared with `duplex-claude` and proved there; a pull host changes only how its session joins, is woken and is watched (the pull clauses) |
+| `turn-state-source` | `duplex-pull` | n/a: Grok's turn state is `grok-turn-state`; Gemini CLI, Cursor and Devin record none the adapter can read |
+| `wait-kind-closed-set` | `duplex-pull` | n/a: no pull runtime records what a turn waits for, so a pull session reports no `waiting_for` |
+| `turn-reading-seq` | `duplex-pull` | n/a: the code is `duplex mcp`'s own, shared with `duplex-claude` and proved there; a pull host changes only how its session joins, is woken and is watched (the pull clauses) |
+| `turn-no-cache-claim-carries-reading` | `duplex-pull` | n/a: the code is `duplex mcp`'s own, shared with `duplex-claude` and proved there; a pull host changes only how its session joins, is woken and is watched (the pull clauses) |
+| `delivery-classes` | `duplex-pull` | n/a: the code is `duplex mcp`'s own, shared with `duplex-claude` and proved there; a pull host changes only how its session joins, is woken and is watched (the pull clauses) |
+| `reply-outcome` | `duplex-pull` | n/a: the code is `duplex mcp`'s own, shared with `duplex-claude` and proved there; a pull host changes only how its session joins, is woken and is watched (the pull clauses) |
+| `reply-reconcile` | `duplex-pull` | n/a: a pull session is a live session, not a proxy endpoint |
+| `proxy-call` | `duplex-pull` | n/a: a pull session is a live session, not a proxy endpoint |
+| `child-env-allowlist` | `duplex-pull` | n/a: the code is `duplex mcp`'s own, shared with `duplex-claude` and proved there; a pull host changes only how its session joins, is woken and is watched (the pull clauses) |
+| `limit-detection` | `duplex-pull` | n/a: the adapter reads no usage-limit record of a pull runtime, so it resumes none |
+| `limit-report` | `duplex-pull` | n/a: the adapter reads no usage-limit record of a pull runtime, so it resumes none |
+| `limit-answered-skip` | `duplex-pull` | n/a: the adapter reads no usage-limit record of a pull runtime, so it resumes none |
+| `reset-civil-time` | `duplex-pull` | n/a: the adapter reads no usage-limit record of a pull runtime, so it resumes none |
+| `reset-folds` | `duplex-pull` | n/a: the adapter reads no usage-limit record of a pull runtime, so it resumes none |
+| `reset-codex-snapshot` | `duplex-pull` | n/a: a Codex rollout only |
+| `waker-acts-on-listed` | `duplex-pull` | n/a: the waker starts no pull session |
+| `waker-liveness` | `duplex-pull` | n/a: the waker starts no pull session |
+| `waker-run-exclusion` | `duplex-pull` | n/a: the waker starts no pull session |
+| `waker-reports` | `duplex-pull` | n/a: the waker starts no pull session |
+| `runtime-breach-report` | `duplex-pull` | n/a: a Grok session's runtime clauses are `grok-runtime-clauses`; the other pull runtimes have none |
+| `runtime-unbound-report` | `duplex-pull` | n/a: a Grok host's unbound report is `grok-runtime-clauses`; the other pull hosts always bind |
+| `runtime-outbox` | `duplex-pull` | n/a: the code is `duplex mcp`'s own, shared with `duplex-claude` and proved there; a pull host changes only how its session joins, is woken and is watched (the pull clauses) |
+| `title-follows-rename` | `duplex-pull` | n/a: no pull runtime's session record names a title to follow |
+| `title-form` | `duplex-pull` | n/a: the code is `duplex mcp`'s own, shared with `duplex-claude` and proved there; a pull host changes only how its session joins, is woken and is watched (the pull clauses) |
+| `title-refused` | `duplex-pull` | n/a: the code is `duplex mcp`'s own, shared with `duplex-claude` and proved there; a pull host changes only how its session joins, is woken and is watched (the pull clauses) |
+| `name-case-fold` | `duplex-pull` | n/a: the code is `duplex mcp`'s own, shared with `duplex-claude` and proved there; a pull host changes only how its session joins, is woken and is watched (the pull clauses) |
+| `one-adapter-per-session` | `duplex-pull` | n/a: the code is `duplex mcp`'s own, shared with `duplex-claude` and proved there; a pull host changes only how its session joins, is woken and is watched (the pull clauses) |
+| `notices-on-demand` | `duplex-pull` | n/a: the code is `duplex mcp`'s own, shared with `duplex-claude` and proved there; a pull host changes only how its session joins, is woken and is watched (the pull clauses) |
+| `codex-notice` | `duplex-pull` | n/a: a Codex task only |
+| `flow-tools` | `duplex-pull` | n/a: the code is `duplex mcp`'s own, shared with `duplex-claude` and proved there; a pull host changes only how its session joins, is woken and is watched (the pull clauses) |
+| `flow-check-approved` | `duplex-pull` | n/a: checks run only in `duplex flow runner` |
+| `flow-check-exec` | `duplex-pull` | n/a: checks run only in `duplex flow runner` |
+| `flow-runner-token` | `duplex-pull` | n/a: checks run only in `duplex flow runner` |
+| `spawn-own-host` | `duplex-pull` | n/a: only the waker starts workers; a pull session asks for one through its tools (spawn-tools) |
+| `spawn-policy-first` | `duplex-pull` | n/a: only the waker starts workers; a pull session asks for one through its tools (spawn-tools) |
+| `spawn-clean-worker` | `duplex-pull` | n/a: only the waker starts workers; a pull session asks for one through its tools (spawn-tools) |
+| `spawn-stop` | `duplex-pull` | n/a: only the waker starts workers; a pull session asks for one through its tools (spawn-tools) |
+| `spawn-tools` | `duplex-pull` | n/a: the code is `duplex mcp`'s own, shared with `duplex-claude` and proved there; a pull host changes only how its session joins, is woken and is watched (the pull clauses) |
+| `pull-host` | `flow-runner` | n/a: `duplex flow runner` is not a binding: it registers nothing, takes no delivery and offers no tools |
+| `pull-registration` | `flow-runner` | n/a: `duplex flow runner` is not a binding: it registers nothing, takes no delivery and offers no tools |
+| `grok-turn-state` | `flow-runner` | n/a: `duplex flow runner` is not a binding: it registers nothing, takes no delivery and offers no tools |
+| `grok-runtime-clauses` | `flow-runner` | n/a: `duplex flow runner` is not a binding: it registers nothing, takes no delivery and offers no tools |
+| `proxy-runtime` | `flow-runner` | n/a: `duplex flow runner` is not a binding: it registers nothing, takes no delivery and offers no tools |

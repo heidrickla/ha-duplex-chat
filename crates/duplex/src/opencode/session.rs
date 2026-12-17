@@ -162,7 +162,7 @@ impl Worker {
             .and_then(|p| std::fs::read_to_string(p).ok())
             .unwrap_or_default();
         let body = json!({
-            "provider": "opencode",
+            "provider": self.endpoint.backend.provider(),
             "native_id": self.native_id,
             "title": self.endpoint.title,
             "workspace": self.endpoint.cwd,

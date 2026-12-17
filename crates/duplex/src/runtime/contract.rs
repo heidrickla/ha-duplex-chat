@@ -1,4 +1,4 @@
-//! The clauses the adapter rests on in Claude Code and Codex, and the one judge of what was
+//! The clauses the adapter rests on in Claude Code, Codex and Grok, and the one judge of what was
 //! observed against them. A breach is one clause failing on one runtime version; a fault is a
 //! failure no clause explains, reported but never a breach alone.
 
@@ -32,10 +32,12 @@ pub enum Clause {
     ClaudeRecordStatus,
     ClaudeTranscriptTurnEnd,
     ClaudeTranscriptLimit,
+    GrokMcpSessionEnv,
+    GrokEventsTurnEvents,
 }
 
 impl Clause {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 11] = [
         Self::CodexQueueFlags,
         Self::CodexQueueStderr,
         Self::CodexQueueDrains,
@@ -45,6 +47,8 @@ impl Clause {
         Self::ClaudeRecordStatus,
         Self::ClaudeTranscriptTurnEnd,
         Self::ClaudeTranscriptLimit,
+        Self::GrokMcpSessionEnv,
+        Self::GrokEventsTurnEvents,
     ];
 
     pub fn name(self) -> &'static str {
@@ -58,13 +62,18 @@ impl Clause {
             Self::ClaudeRecordStatus => "claude.record.status",
             Self::ClaudeTranscriptTurnEnd => "claude.transcript.turn_end",
             Self::ClaudeTranscriptLimit => "claude.transcript.limit",
+            Self::GrokMcpSessionEnv => "grok.mcp.session_env",
+            Self::GrokEventsTurnEvents => "grok.events.turn_events",
         }
     }
 
     /// The runtime's key in the registration's `runtime` and `built_against`.
     pub fn runtime(self) -> &'static str {
-        if self.name().starts_with("codex.") {
+        let name = self.name();
+        if name.starts_with("codex.") {
             "codex"
+        } else if name.starts_with("grok.") {
+            "grok"
         } else {
             "claude_code"
         }
@@ -87,6 +96,8 @@ impl Clause {
                 | Self::ClaudeInboxAccepts
                 | Self::ClaudeRecordStatus
                 | Self::ClaudeTranscriptTurnEnd
+                | Self::GrokMcpSessionEnv
+                | Self::GrokEventsTurnEvents
         )
     }
 
@@ -102,6 +113,7 @@ impl Clause {
                 | Self::CodexRolloutTurnEvents
                 | Self::ClaudeInboxAccepts
                 | Self::ClaudeRecordStatus
+                | Self::GrokEventsTurnEvents
         )
     }
 
@@ -135,6 +147,12 @@ impl Clause {
             Self::ClaudeTranscriptLimit => {
                 "replay: the rate_limit line with quotaLimits.resetsAt and its reset text reads as a limit"
             }
+            Self::GrokMcpSessionEnv => {
+                "probe: an MCP server whose parent process is grok has GROK_SESSION_ID set to a session id"
+            }
+            Self::GrokEventsTurnEvents => {
+                "probe and run time: the session's events.jsonl marks a turn_started wherever it holds a loop_started"
+            }
         }
     }
 
@@ -150,6 +168,8 @@ impl Clause {
             Self::ClaudeRecordStatus => "claude-2.1.321/session-busy",
             Self::ClaudeTranscriptTurnEnd => "claude-2.1.321/claude-turn-end",
             Self::ClaudeTranscriptLimit => "claude-2.1.321/claude-limit",
+            Self::GrokMcpSessionEnv => "grok-1.0.112/grok-session-env",
+            Self::GrokEventsTurnEvents => "grok-1.0.112/grok-turn-events",
         }
     }
 }

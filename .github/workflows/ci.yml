@@ -75,6 +75,84 @@ jobs:
           cargo install --locked cargo-deny
           cargo deny check
 
+  sdk-python:
+    name: SDK gates (Python)
+    if: github.server_url == 'https://github.com'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: "3.14"
+      # One venv holds the broker the client tests start and the SDK's own tools.
+      - name: Install
+        run: |
+          python -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/python" -m pip install --quiet -e duplex_broker -e "sdk/python[dev]"
+      - name: pytest, against a real broker
+        working-directory: sdk/python
+        env:
+          DUPLEX_SDK_REQUIRE_BROKER: "1"
+        run: |
+          export DUPLEX_BROKER_PYTHON="$RUNNER_TEMP/venv/bin/python"
+          "$RUNNER_TEMP/venv/bin/python" -m pytest -q -p no:cacheprovider
+      - name: ruff
+        working-directory: sdk/python
+        run: |
+          "$RUNNER_TEMP/venv/bin/python" -m ruff check .
+          "$RUNNER_TEMP/venv/bin/python" -m ruff format --check .
+      - name: mypy
+        working-directory: sdk/python
+        run: '"$RUNNER_TEMP/venv/bin/python" -m mypy --config-file pyproject.toml'
+
+  sdk-ts:
+    name: SDK gates (TypeScript)
+    if: github.server_url == 'https://github.com'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: "3.14"
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+      - name: Broker for the end-to-end tests
+        run: |
+          python -m venv "$RUNNER_TEMP/broker"
+          "$RUNNER_TEMP/broker/bin/python" -m pip install --quiet ./duplex_broker
+          echo "DUPLEX_BROKER_PYTHON=$RUNNER_TEMP/broker/bin/python" >> "$GITHUB_ENV"
+      - name: Install
+        working-directory: sdk/typescript
+        run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: tsc and tests, against a real broker
+        working-directory: sdk/typescript
+        env:
+          DUPLEX_SDK_REQUIRE_BROKER: "1"
+        run: npm test
+
+  sdk-swift:
+    name: SDK gates (Swift)
+    if: github.server_url == 'https://github.com'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      # The official Swift image, by digest (6.4.4 on Ubuntu 26.04); the tests start the broker inside it.
+      - name: swift test, against a real broker
+        run: |
+          docker run --rm -v "$PWD:/src" -w /src -e DUPLEX_SDK_REQUIRE_BROKER=1 -e DEBIAN_FRONTEND=noninteractive swift:6.4.4-resolute@sha256:59c13ac6d7906b5e6ce9a8c2173c561ff8e21b9a0da3273a4953d880b3c89b1e bash -euxc '
+            apt-get update -qq
+            apt-get install -y -qq python3-venv > /dev/null
+            python3 -c "import sys; assert sys.version_info >= (3, 14), sys.version"
+            python3 -m venv /tmp/broker
+            /tmp/broker/bin/python -m pip install --quiet ./duplex_broker
+            cd sdk/swift
+            DUPLEX_BROKER_PYTHON=/tmp/broker/bin/python swift test
+          '
+
   addon:
     name: Add-on lint
     if: github.server_url == 'https://github.com'

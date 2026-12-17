@@ -724,10 +724,10 @@ def test_a_read_request_fails_when_its_idle_session_is_retired(
     binding, session = register(client)
     request(client, binding, "review 8 ready", "review:8")
     read_unanswered(client, session, "review:8")
-    clock.now += 8 * 24 * 3600
+    clock.now += 2 * 24 * 3600
     assert store.list_bindings(state="idle") == [store.get_binding(binding)]
     owner = Actor.user(store.owner)
-    assert store.retire_idle_bindings(owner, [binding], 7) == [binding]
+    assert store.retire_idle_bindings(owner, [binding], 1) == [binding]
     record = read_request(client, "review:8")
     assert (record["state"], record["delivery"]["reason"]) == ("failed", "the owner retired the session")
 

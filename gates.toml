@@ -21,6 +21,22 @@ name = "mypy"
 command = ["bash", "tools/gate.sh", "mypy"]
 paths = ["duplex_broker/**"]
 
+# The client SDKs (sdk/): each runs its own suite against a real local broker started from the gate venv.
+[[gate]]
+name = "sdk-python"
+command = ["bash", "tools/gate.sh", "sdk-python"]
+paths = ["sdk/python/**", "tools/gate.sh"]
+
+[[gate]]
+name = "sdk-ts"
+command = ["bash", "tools/gate.sh", "sdk-ts"]
+paths = ["sdk/typescript/**", "tools/gate.sh"]
+
+[[gate]]
+name = "sdk-swift"
+command = ["bash", "tools/gate.sh", "sdk-swift"]
+paths = ["sdk/swift/**", "tools/gate.sh"]
+
 # The contract coverage check reads the docs, so it runs on every change.
 [[gate]]
 name = "contract"

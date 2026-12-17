@@ -3,7 +3,7 @@
 //! in `~/.duplex-chat/probes.json`, since its answer is fixed for that binary.
 
 use super::contract::{Clause, Evidence, Observation, Verdict, classify};
-use crate::identity::{Participant, UNKNOWN, WINDOWS_PIPE_PREFIX, command, run_for};
+use crate::identity::{Participant, Runtime, UNKNOWN, WINDOWS_PIPE_PREFIX, command, run_for};
 use serde_json::{Map, Value};
 use std::collections::HashMap;
 use std::path::Path;
@@ -32,7 +32,30 @@ pub fn at_start(
             found.extend(classify(&Observation::Record(&session.registry(home))));
             found
         }
-        Participant::Gui(_) => Vec::new(),
+        Participant::Pull(session) if session.runtime == Runtime::Grok => {
+            let id = session.from_env.then_some(session.session_id.as_str());
+            vec![(Clause::GrokMcpSessionEnv, grok_session_env(id))]
+        }
+        Participant::Gui(_) | Participant::Pull(_) => Vec::new(),
+    }
+}
+
+/// `grok.mcp.session_env`: Grok named the session to its MCP server in `GROK_SESSION_ID`, a
+/// non-blank value with no path separator (Grok 1.0.112 gives the session's UUID). `id` is that
+/// variable's value, None when it is unset.
+pub fn grok_session_env(id: Option<&str>) -> Verdict {
+    match id.map(str::trim) {
+        Some(id) if !id.is_empty() && !id.contains(['/', '\\']) && id.len() <= 128 => Verdict::Pass,
+        Some(_) => Verdict::Breach(Evidence::new(
+            "GROK_SESSION_ID is not a session id",
+            None,
+            "",
+        )),
+        None => Verdict::Breach(Evidence::new(
+            "Grok gave its MCP server no GROK_SESSION_ID",
+            None,
+            "",
+        )),
     }
 }
 
@@ -206,6 +229,24 @@ mod tests {
             assert!(!cache.exists(), "{name}: nothing is written to probes.json");
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    #[test]
+    fn a_grok_server_passes_with_a_session_id_and_breaches_without_one() {
+        assert_eq!(
+            grok_session_env(Some("3d282896-7751-42a7-905c-d391c95af9d3")),
+            Verdict::Pass
+        );
+        for bad in [None, Some(""), Some("  "), Some("a/b"), Some("a\\b")] {
+            assert!(
+                matches!(grok_session_env(bad), Verdict::Breach(_)),
+                "{bad:?}"
+            );
+        }
+        assert!(matches!(
+            grok_session_env(Some(&"x".repeat(129))),
+            Verdict::Breach(_)
+        ));
     }
 
     #[test]

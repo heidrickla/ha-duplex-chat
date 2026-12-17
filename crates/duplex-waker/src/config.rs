@@ -4,11 +4,14 @@ use serde::Deserialize;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-/// `~/.duplex-chat/waker.json`: the broker address and the waker's own token.
+/// `~/.duplex-chat/waker.json`: the broker address and the waker's own token, and the name
+/// this machine takes spawn requests under (the machine's own name when absent).
 #[derive(Deserialize)]
 pub struct WakerConfig {
     pub broker_url: String,
     pub token: String,
+    #[serde(default)]
+    pub host: Option<String>,
 }
 
 // The token never reaches a log line, even through a debug print.
@@ -17,6 +20,7 @@ impl fmt::Debug for WakerConfig {
         f.debug_struct("WakerConfig")
             .field("broker_url", &self.broker_url)
             .field("token", &format_args!("<{} characters>", self.token.len()))
+            .field("host", &self.host)
             .finish()
     }
 }
@@ -37,8 +41,47 @@ impl WakerConfig {
         if config.token.trim().is_empty() {
             return Err(format!("{}: token is empty", path.display()));
         }
+        if config
+            .host
+            .as_deref()
+            .is_some_and(|h| host_name(h).as_deref() != Some(h))
+        {
+            return Err(format!(
+                "{}: host must be lower-case letters, digits, '.' and '-'",
+                path.display()
+            ));
+        }
         Ok(config)
     }
+
+    /// The name spawn requests reach this machine by: `host` from the file, else the
+    /// machine's name in its plain form.
+    pub fn spawn_host(&self) -> Option<String> {
+        self.host.clone().or_else(machine_name)
+    }
+}
+
+/// A machine name in the form the broker takes: lower case, letters, digits, '.' and '-',
+/// starting with a letter or digit, at most 63 characters; None when nothing is left.
+pub fn host_name(raw: &str) -> Option<String> {
+    let name: String = raw
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-'))
+        .take(63)
+        .collect();
+    let name = name.trim_start_matches(['.', '-']).to_owned();
+    (!name.is_empty()).then_some(name)
+}
+
+/// This machine's own name.
+pub fn machine_name() -> Option<String> {
+    #[cfg(target_os = "linux")]
+    let raw = std::fs::read_to_string("/proc/sys/kernel/hostname").ok()?;
+    #[cfg(windows)]
+    let raw = std::env::var("COMPUTERNAME").ok()?;
+    host_name(&raw)
 }
 
 /// `Local\duplex-waker`, or with a `DUPLEX_WAKER_HOME` a name that also holds a hash of it
@@ -120,6 +163,11 @@ impl Paths {
 
     pub fn log_file(&self) -> PathBuf {
         self.duplex_dir().join("waker.log")
+    }
+
+    /// The spawn policy, the day's starts and each worker's folder.
+    pub fn spawn_paths(&self) -> crate::spawn::SpawnPaths {
+        crate::spawn::SpawnPaths::under(&self.duplex_dir())
     }
 
     /// Claude Code's live-process records, `<pid>.json` each.

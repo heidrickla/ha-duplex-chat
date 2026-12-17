@@ -1,0 +1,1 @@
+User MCP config files as Gemini CLI 0.74.0, Cursor CLI 2026.12.15 and Devin 3000.17.20 keep them, with existing entries `duplex setup` must leave as they are. The shapes were copied from files each runtime's own `mcp add` wrote (Gemini, Devin) or read back with `mcp list` (Cursor) on 2026-12-17; names and values are examples.

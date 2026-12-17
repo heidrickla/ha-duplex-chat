@@ -20,6 +20,7 @@ The `Duplex` sidebar panel is dark by default with a light toggle. Its tabs:
 |---|---|
 | Chat | Lists your conversations, opens a direct chat with one session or creates a group (title, mode, members). A conversation shows its messages with each recipient's delivery state, details per message (read time, reason) and a send-again action. Compose picks the recipients (a group) and a send mode: `auto`, `queue`, `steer` or `restart`, limited to what every chosen session declares. A group takes members, a mode (owner directed or consult), a collaboration (objective, turns, minutes) with stop, pause and resume, cancel of queued messages, removal and restore. |
 | Tasks | Delegated tasks, open or all, with their questions, result and events, and cancel. |
+| Flows | Flow runs with their steps, checks and events, gate decisions and cancel; starting a flow; definitions with their source and digest, to propose, approve, reject or revoke; runner tokens; and which devices may decide gates. See Flows. |
 | Status | Sessions live of those registered with release and retire, open deliveries, messages and deliveries per day, time to read, and every conversation with its last 40 messages. |
 | System | What the broker refused in the last day, usage-limit resumes, the waker's starts, connector subscriptions and enrolled devices with enable and disable. |
 
@@ -54,12 +55,13 @@ An adapter holds `/api/adapter/stream` open with its bearer token and claims whe
 | `rewake_limit` | Re-wakes before an unread delivery is closed as `uncertain`, 3. |
 | `hold_after` | Unread closures in a row before delivery to that session is held, 2. |
 | `binding_idle_hours` | Hours without contact before a session leaves pickers, 6. A valid event subscription keeps the ChatGPT member in pickers between calls. |
-| `delivery_gone_hours` | Hours a session may go unseen, with its delivery unchanged, before that open delivery ends: queued ones `failed`, in-flight ones `uncertain`, with the reason "the session has not been seen for N hours". The sender gets the usual failure notice and a task assignment settles failed. A service's request ends by its own deadline instead once read. 24. |
+| `delivery_gone_hours` | For endpoints outside the adapter session policy, a delivery ends when both contact and delivery state have been unchanged for this many hours (default 24). Queued deliveries fail and in-flight deliveries become uncertain. Native sessions keep pending work for the seven-day handoff. Service requests and wake attempts keep their own deadlines. |
 | `waker_token` | The bearer token of the waker. Empty turns the waker routes off (404). |
+| `spawn_requires_owner` | Off by default. On: a session's request for a spawned worker (`bridge_spawn`) waits in `awaiting_approval` until you approve it in the panel's Spawned workers card; you get a notice for each. Your own requests never wait. |
 | `connector_url` | Public HTTPS origin of the ChatGPT connector, for example `https://duplex.example.com`. Empty turns the connector and port 8791 off. |
 | `connector_member_title` | The ChatGPT member's title, default `ChatGPT`, in the session title form (Session titles): the broker does not start with one out of the form, and says why. No other provider may register a session with that word in its title. |
 | `connector_allowed_origins` | Browser origins, such as `https://tool.example.com`, allowed to call the connector's `/mcp`. A request carrying any other `Origin` header gets 403 (the MCP transport's DNS rebinding guard); a request with no `Origin`, which is how ChatGPT and other servers call, passes. Empty by default. |
-| `breach_orchestrators` | The workspace folder of the orchestrating sessions per provider, `claude` and `codex`. A runtime breach of one runtime is sent first to a live session of the other provider whose workspace path has that folder. Default `ha-management` and `codex-management`. |
+| `breach_orchestrators` | The workspace folder of the orchestrating sessions per provider, `claude` and `codex`. A runtime breach of Claude Code is sent first to a live Codex session, one of Codex to a live Claude session, and one of Grok to a live session of either, whose workspace path has that provider's folder. Default `ha-management` and `codex-management`. |
 | `breach_repository` | Where the adapter's source lives, named in each runtime breach sent to a session. Default `heidrickla/ha-duplex-chat`. |
 | `log_level` | `debug`, `info`, `warning`, `error`. |
 
@@ -157,6 +159,10 @@ A message carries a `mode`: the owner's post, an adapter's post and a task's ass
 
 `capabilities.send_modes`, when present, must be a list that includes `auto`; registration answers 422 otherwise. A session that declares nothing takes `auto` only.
 
+## Session providers
+
+A session registers with one provider: `claude`, `codex`, `opencode`, `antigravity`, `grok`, `gemini` (Gemini CLI), `cursor`, `pi` or `devin`. The broker's own members use `model`, `broker` and `chatgpt`, and `mock` is for tests. Enrollment permits the provider name and nothing more: each adapter declares only the send modes and lifecycle operations its runtime supports. `capabilities.delivery` is `wake` (the default) or `on_demand`, which only a pull provider may declare (`antigravity`, `grok`, `gemini`, `cursor`, `pi` or `devin`): the session reads its mail when its own tool next asks for it, has no re-wake route, and the panel shows it as reading on demand. Any other provider declaring `on_demand` is refused with 422. Schema 29 added `grok`, `gemini`, `cursor`, `pi` and `devin` to the provider list of an existing database in place, keeping every binding, conversation and delivery. An adapter may send `Estate-Client` with its own name (`grok`, `gemini`, `cursor`, `pi` and `devin` among them); the broker records it on the binding and never checks it.
+
 ## Session titles
 
 A session registers with its title: a Claude session's name in the desktop app (the `name` in its session record), else its folder and the start of its id; a Codex task's own title, or its folder and thread id when it gives a blank one; an OpenCode session's entry in `opencode.json`.
@@ -200,10 +206,11 @@ A session asks another to do a piece of work and gets a result back. Each task h
 | A question; names `bridge_task_answer` and the question id | `task_question` | requester | `task:<id>:question:<qid>` |
 | An answer | `task_answer` | assignee | `task:<id>:answer:<qid>` |
 | Open and unreported; names `bridge_task_report` and `bridge_task_ask` | `task_nudge` | assignee | `task:<id>:nudge` |
+| A flow's check failed: the check, its exit and the end of its output, and the attempt; names `bridge_task_report` (Flows) | `task_rework` | assignee | `task:<id>:rework:<attempt>` |
 
 | Adapter route (binding token) | Body | Who | Answer |
 |---|---|---|---|
-| `POST /api/adapter/tasks` | `to` (session id or exact title), `task` (1 to 20000), `done_when` (1 to 2000), `parent_task_id`?, `mode`? | a claude, codex or opencode session | 201 task view |
+| `POST /api/adapter/tasks` | `to` (session id or exact title), `task` (1 to 20000), `done_when` (1 to 2000), `parent_task_id`?, `mode`? | an agent session (any adapter provider: claude, codex, opencode, antigravity, grok, gemini, cursor, pi or devin) | 201 task view |
 | `GET /api/adapter/tasks` | query `role` requester, assignee or both; `open` 1 (default) or 0 | own tasks | list |
 | `GET /api/adapter/tasks/{id}` | | requester or assignee | view with children, open questions, `event_count`, and the result once ended |
 | `POST /api/adapter/tasks/{id}/cancel` | `reason`? | requester | view |
@@ -216,7 +223,7 @@ IDs are shown hyphenated and accepted either way. A task is `working`, `waiting_
 
 | Rule | How |
 |---|---|
-| Who | Requester and assignee are different active claude, codex or opencode sessions, and both adapters declare `capabilities.tasks: true` (they have the task tools); otherwise 422 `tasks_unsupported` names the session and creates nothing. A session that later registers without `tasks` is sent no further task notice: each one is refused at admission and the task records `notice_refused`. Of the task notices, only `assigned` is a lifecycle transition: a refused assignment ends the task `failed` with the reason (`The assignment could not be delivered: ...`) and the requester gets the ordinary result notice. A refused result, question, answer, cancelled or nudge notice is only recorded, because its data stays readable through task status. `to` is a session id (stored or displayed form) or an exact title; a title is never an active session's id (Session titles), and a name that is one session's id and another's title, stored before that rule, is refused as ambiguous. A child names `parent_task_id`, and only that parent's assignee creates it while the parent is `working`. A send mode the assignee cannot take refuses the whole task. |
+| Who | Requester and assignee are different active agent sessions (any adapter provider), and both adapters declare `capabilities.tasks: true` (they have the task tools); otherwise 422 `tasks_unsupported` names the session and creates nothing. A session that later registers without `tasks` is sent no further task notice: each one is refused at admission and the task records `notice_refused`. Of the task notices, only `assigned` is a lifecycle transition: a refused assignment ends the task `failed` with the reason (`The assignment could not be delivered: ...`) and the requester gets the ordinary result notice. A refused result, question, answer, cancelled or nudge notice is only recorded, because its data stays readable through task status. `to` is a session id (stored or displayed form) or an exact title; a title is never an active session's id (Session titles), and a name that is one session's id and another's title, stored before that rule, is refused as ambiguous. A child names `parent_task_id`, and only that parent's assignee creates it while the parent is `working`. A send mode the assignee cannot take refuses the whole task. |
 | Report | With no live child the task becomes `result_available` or `failed`, and the requester gets the result notice. With live children the result is held, status `waiting_for_children`, and released the same way when the last live child ends (reported, failed or cancelled). A second report is 409. |
 | Reading | The requester's first `GET` of an ended task sets `delivered_at` and returns the result. Until then the result notice follows the ladder like any message. |
 | Cancel | The requester or the owner cancels a task and every live task below it. Each assignee gets the cancelled notice; queued deliveries of that task's earlier notices to it are cancelled; open questions are withdrawn. An ended task is 409. |
@@ -226,6 +233,14 @@ IDs are shown hyphenated and accepted either way. A task is `working`, `waiting_
 | Authority | A task's text is the requester's: it carries no authority beyond what the owner granted, and the adapter's rules for a task notice say so. |
 
 Owner routes: `GET /api/tasks?open=1|0`, `GET /api/tasks/{id}` (the view plus every event), `POST /api/tasks/{id}/cancel`. `duplex owner tasks [--all]`, `task <id>` and `task-cancel <id>` call them. Tables `tasks`, `task_events` and `task_questions` hold the state.
+
+## Flows
+
+A flow is a workflow whose steps the broker enforces: tasks delegated to sessions, checks run on a named host, gates only the owner decides, and notices. A session proposes a TOML definition with `bridge_flow_propose`; nothing of it runs until the owner approves its digest in the Flows tab, and a changed definition needs approval again. Sessions start approved flows with `bridge_flow_start` and follow them with `bridge_flow_status`; a definition can also start itself on a cron `schedule`. A failed check sends its task back to the session with the check's output, up to the task's `max_attempts`. Each run has its own group, `Flow: <name>`, whose events record every transition.
+
+The broker never runs a command. Checks run in `duplex flow runner --broker <url>` on the host each check names, with a runner token the owner issues for that host in the Flows tab. The token is shown once and the broker keeps only its hash, so it needs no add-on option. The runner verifies each check against the digest the owner approved before it runs it, runs it as an argv without a shell, with only the environment variables the definition names and a timeout, and reports the exit code and the redacted end of its output.
+
+Approving a definition and deciding a gate take the owner's browser, or an owner device the owner allowed in the Flows tab. No session, service or runner token decides one, nor a device token used from a session. The definition format, the runner and the routes are in docs/flows.md of the repository.
 
 ## Scheduled sends
 
@@ -264,6 +279,20 @@ A closed session cannot claim its queued scheduled send, so a Windows service, t
 | `GET /api/waker/starts` (owner) | | the 100 newest starts; `duplex owner waker` |
 
 A request is one `queued` delivery of a scheduled send to an active claude or codex session that is not live, and the request `id` is that delivery's id. A session is live when its adapter stream is open, it polled for a claim within 90 seconds, or this broker started within the last 90 seconds. A request carries `id`, `binding_id`, `provider`, `native_id`, `title`, `workspace`, `reason` (the kind, `limit_resume`), `message_id` and `due_at` (UTC ISO 8601). It is not listed for 15 minutes after a start is reported for it, nor once three failed starts are kept for it. The third failed start posts one notice to the owner in the `Duplex broker` conversation. A start reported `ok: false` straight after an `ok: true` one (the run began and was killed) also returns the request's delivery to the queue when the run had taken it without answering (handed over, taken into a turn, read, or closed uncertain only because the session registered again), so the session the desktop opens next gets it; one already answered, cancelled or failed is left alone, and an `ok: false` with no start before it (the waker skipped) changes no delivery. A report carries a `report_id` that begins with the request id and a colon, is up to 120 characters of letters, digits, `:` and `-`, and is the same on every retry of that report. The broker keeps one start per `report_id`: a repeat is answered 200 with the start as first kept and changes nothing, so a retry after a lost answer adds no row, no failed start and no requeue. Starts are kept in `waker_starts` (`report_id` unique, `request_id`, `binding_id`, `at`, `ok`, `route`, `detail`).
+
+### Spawned workers
+
+The same waker token serves the spawn routes, by which a machine's waker takes requests for new headless workers (`docs/spawn.md`). Every route names the calling `host`, and the broker answers a spawn for another host with 403.
+
+| Route | Body | Answer |
+|---|---|---|
+| `POST /api/waker/spawns/poll` | `host`, `policy` (the waker's policy summary, shown in the panel) | `{"requests", "running"}`: the host's `requested` spawns, and its claimed, starting and registered ones, each with `release` when it is to be stopped. The poll also records the host as taking spawns. |
+| `POST /api/waker/spawns/{id}/claim` | `host` | the spawn and its one-time `token`; 409 when it is no longer `requested` |
+| `POST /api/waker/spawns/{id}/failed` | `host`, `reason` (up to 500) | the spawn, `failed` with the reason |
+| `POST /api/waker/spawns/{id}/started` | `host`, `pid` | the spawn, `starting` |
+| `POST /api/waker/spawns/{id}/ended` | `host`, `how` (`released`, `idle`, `lifetime`, `exited`, `lost`), `detail` (up to 300) | the spawn, ended; a repeat changes nothing |
+
+The broker refuses a request for a host that has not polled within 120 seconds. It expires a request nobody claims within 10 minutes (24 hours while awaiting approval), and fails a claimed spawn whose worker has not registered within 5 minutes. When a spawn ends, its token stops working, its worker's session is retired, and a task the worker had not reported ends failed.
 
 ## Model member
 
