@@ -6,6 +6,7 @@ pub mod cap;
 mod casefold;
 pub mod compat;
 pub mod config;
+pub mod connect;
 pub mod flow;
 #[cfg(target_os = "linux")]
 pub mod gui;
@@ -18,5 +19,6 @@ pub mod paging;
 pub mod policy;
 pub mod redact;
 pub mod runtime;
+pub mod settings;
 pub mod setup;
 pub mod watch;

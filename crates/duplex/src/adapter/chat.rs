@@ -626,12 +626,35 @@ impl Adapter {
         parent_task_id: Option<&str>,
         mode: Option<&str>,
     ) -> Result<Value, AdapterError> {
+        self.delegate_with_key(to, task, done_when, parent_task_id, mode, None)
+    }
+
+    /// An explicit key lets the same requester recover a lost delegation reply.
+    pub fn delegate_with_key(
+        &self,
+        to: &str,
+        task: &str,
+        done_when: &str,
+        parent_task_id: Option<&str>,
+        mode: Option<&str>,
+        idempotency_key: Option<&str>,
+    ) -> Result<Value, AdapterError> {
         let mut body = json!({"to": to, "task": task, "done_when": done_when});
         if let Some(parent) = parent_task_id {
             body["parent_task_id"] = json!(parent);
         }
         if let Some(mode) = mode {
             body["mode"] = json!(mode);
+        }
+        if let Some(key) = idempotency_key {
+            body["idempotency_key"] = json!(key);
+            // Older brokers reject this route without creating an unkeyed task.
+            return match self.post("/api/adapter/tasks/keyed", Some(&body)) {
+                Err(error) if error.status() == Some(405) => Err(AdapterError::Invalid(
+                    "this broker does not support keyed task delegation".to_owned(),
+                )),
+                result => Ok(result?),
+            };
         }
         Ok(self.post("/api/adapter/tasks", Some(&body))?)
     }

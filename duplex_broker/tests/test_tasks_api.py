@@ -3,11 +3,15 @@ from __future__ import annotations
 import itertools
 import uuid
 from collections.abc import Iterator
+from contextlib import closing
+from pathlib import Path
 from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
 
+from duplex_broker import store as store_module
+from duplex_broker import tasks
 from duplex_broker.api import Settings, create_app
 from duplex_broker.store import Store
 
@@ -15,6 +19,7 @@ SEQ = itertools.count(1)
 CODE = "pair-me"
 ENROLL = "enroll-me"
 FULL = ["auto", "queue", "steer", "restart"]
+KEYED = "/api/adapter/tasks/keyed"
 Headers = dict[str, str]
 
 
@@ -329,3 +334,95 @@ def test_a_task_result_read_once_is_returned_by_every_later_read(client: TestCli
         owned = client.get(f"/api/tasks/{tid}", headers=csrf).json()
         assert (owned["result"], owned["delivered_at"]) == ("found", first["delivered_at"])
     assert [e["type"] for e in owned["events"]].count("delivered") == 1
+
+
+def test_a_keyed_delegation_replays_after_migration_restart_and_completion(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "broker.db"
+    settings = Settings(pairing_code=CODE, enrollment_token=ENROLL)
+    with monkeypatch.context() as older:
+        older.setattr(store_module, "SCHEMA_VERSION", 29)
+        with closing(Store(path)) as old:
+            caps = {"tasks": True, "send_modes": FULL}
+            boss, boss_token = old.register_binding("claude", "boss", "boss", "w", "e", caps)
+            worker, worker_token = old.register_binding("claude", "worker", "worker", "w", "e", caps)
+            legacy = tasks.create_task(old, boss, worker.id, "legacy job", "done", None, "auto")
+    boss_h = {"authorization": f"Bearer {boss_token}"}
+    worker_h = {"authorization": f"Bearer {worker_token}"}
+    body = {"to": "worker", "task": "find it", "done_when": "done", "idempotency_key": "find-job"}
+    with closing(Store(path)) as store, TestClient(create_app(store, settings)) as client:
+        assert store.schema == store_module.SCHEMA_VERSION
+        # The caller loses the reply after the broker commits.
+        assert client.post(KEYED, json=body, headers=boss_h).status_code == 201
+
+    with closing(Store(path)) as store, TestClient(create_app(store, settings)) as client:
+        replay = client.post(KEYED, json=body, headers=boss_h)
+        assert replay.status_code == 200
+        tid = replay.json()["id"]
+        assert tid != legacy["id"]
+        reported = client.post(
+            f"/api/adapter/tasks/{tid}/report", json={"outcome": "done", "result": "found"}, headers=worker_h
+        )
+        assert reported.status_code == 200
+        renamed = client.post("/api/adapter/title", json={"title": "Renamed worker"}, headers=worker_h)
+        assert renamed.status_code == 200
+        completed = client.post(KEYED, json=body, headers=boss_h)
+        assert completed.status_code == 200
+        assert (completed.json()["id"], completed.json()["result"], completed.json()["delivered_at"]) == (
+            tid,
+            "found",
+            None,
+        )
+        assert completed.json()["assignee"]["title"] == "Renamed worker"
+        observed = client.get("/api/adapter/tasks?role=requester&open=0", headers=boss_h).json()
+        assert {t["id"] for t in observed} == {tid, legacy["id"]}
+        owned = client.get(f"/api/tasks/{tid.replace('-', '')}", headers=owner(client)).json()
+        assert [event["type"] for event in owned["events"]].count("created") == 1
+        with store._read() as db:
+            assert db.execute("SELECT COUNT(*) FROM task_delegations").fetchone()[0] == 1
+            assert (
+                db.execute(
+                    "SELECT COUNT(*) FROM messages WHERE client_message_id LIKE '%:assigned'"
+                ).fetchone()[0]
+                == 2
+            )
+            assert db.execute("SELECT COUNT(*) FROM conversations WHERE kind = 'group'").fetchone()[0] == 2
+            assert list(db.execute("PRAGMA foreign_key_check")) == []
+
+
+def test_a_task_key_scopes_one_exact_request_to_its_binding(client: TestClient) -> None:
+    _, boss_h = register(client, "boss")
+    _, stranger_h = register(client, "stranger")
+    register(client, "worker")
+    body = {"to": "worker", "task": "work", "done_when": "done", "idempotency_key": "worker-1"}
+    assert client.post(KEYED, json=body).status_code == 401
+    for key in (None, "", " \t", "x" * 201):
+        assert client.post(KEYED, json={**body, "idempotency_key": key}, headers=boss_h).status_code == 422
+
+    initial = client.post(KEYED, json=body, headers=boss_h)
+    assert initial.status_code == 201
+    same = client.post(KEYED, json={**body, "mode": "auto"}, headers=boss_h)
+    assert same.status_code == 200 and same.json()["id"] == initial.json()["id"]
+    for changed in ({"task": "other"}, {"to": "gone"}, {"done_when": "other"}, {"mode": "queue"}):
+        assert client.post(KEYED, json={**body, **changed}, headers=boss_h).status_code == 409
+    changed_parent = {**body, "parent_task_id": uuid.uuid4().hex}
+    assert client.post(KEYED, json=changed_parent, headers=boss_h).status_code == 409
+
+    other = client.post(KEYED, json=body, headers=stranger_h)
+    fresh = client.post(KEYED, json={**body, "idempotency_key": "worker-2"}, headers=boss_h)
+    assert other.status_code == fresh.status_code == 201
+    unkeyed = [create(client, boss_h, "worker", "work") for _ in range(2)]
+    ids = {response.json()["id"] for response in (initial, other, fresh)} | {t["id"] for t in unkeyed}
+    assert len(ids) == 5
+    owner(client)
+    assert len(client.get("/api/tasks").json()) == 5
+
+
+def test_a_refused_delegation_does_not_spend_its_key(client: TestClient) -> None:
+    _, boss_h = register(client, "boss")
+    register(client, "worker", modes=["auto"])
+    body = {"to": "worker", "task": "work", "done_when": "done", "idempotency_key": "rejected"}
+    assert client.post(KEYED, json={**body, "mode": "steer"}, headers=boss_h).status_code == 422
+    assert client.get("/api/adapter/tasks?role=requester", headers=boss_h).json() == []
+    assert client.post(KEYED, json=body, headers=boss_h).status_code == 201

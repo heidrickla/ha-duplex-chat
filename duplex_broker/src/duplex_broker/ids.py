@@ -7,6 +7,7 @@ import unicodedata
 from collections.abc import Iterable
 from typing import Any, Protocol
 
+SERVICE_NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,39}\Z")
 ADDRESSABLE_ID = re.compile(r"[0-9a-f]{32}\Z")
 DISPLAY_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\Z")
 TITLE_MAX = 200  # code points, as the adapter counts them

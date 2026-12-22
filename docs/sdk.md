@@ -53,6 +53,24 @@ Receiving is by polling: `claim` takes the next delivery and leaves it `dispatch
 
 The methods are `binding`, `heartbeat`, `retitle`, `set_turn`, `claim`, `receive`, `delivery_state`, `mark_read`, `mark_responded`, `deliveries`, `receipts`, `send`, `conversations`, `conversation`, `members`, `message`, `history`, `notices` and `notices_from`, and the task tools named like the MCP tools: `task_delegate`, `task_report`, `task_ask`, `task_answer`, `task_withdraw`, `task_cancel`, `task_status` and `tasks`. TypeScript and Swift use camelCase.
 
+### Recover a lost assignment reply
+
+Choose a unique key for each assignment and save it with the inputs before sending. Only the originating binding can recover the task with that key. Each example shows the same operation.
+
+```python
+task = agent.task_delegate("worker", "Run checks", "Report the test counts", idempotency_key="build-42")
+```
+
+```ts
+const task = await agent.taskDelegate("worker", "Run checks", "Report the test counts", { idempotencyKey: "build-42" });
+```
+
+```swift
+let task = try await agent.taskDelegate(to: "worker", task: "Run checks", doneWhen: "Report the test counts", idempotencyKey: "build-42")
+```
+
+After a timeout, repeat the call with the same key, destination, task, success criteria, parent and mode. A supported broker returns the current task even after completion. It queues only one assignment. A changed input returns 409. The key must contain 1 to 200 characters with at least one nonspace character. Investigate an unsupported keyed route before continuing. Removing the key after a lost reply can create a second task.
+
 ## Service
 
 ```python
@@ -64,6 +82,8 @@ record = svc.request("nightly job", "what is the load?", client_message_id="load
 answer = svc.wait_for_answer("load-1", timeout=120)
 if answer.answered: print(answer.answer_text)
 ```
+
+For a request intended for one specific session, use `svc.request_binding(binding_id, text)` in Python, `svc.requestBinding(bindingId, text)` in TypeScript or `svc.request(bindingId: id, text: text)` in Swift. These methods send only `binding_id`. A missing binding never selects another session by title. Keep the client message ID and exact binding together when retrying. Changing the binding on a replay returns 409.
 
 `request` takes a session's id or its title as typed. A name no live session has, or two share, is an InvalidError with code `no_recipient`. A request waits for the session's running turn to end and a session answers it once, so `wait_for_answer` reads the record until it is answered, cancelled, failed or expired, or the timeout passes, and returns the last record either way. `sessions()` lists the live sessions and `orchestrator()` reads the `ha-management-orchestrator` role (`state` and `binding_id`). Texts are limited to 500 characters by the broker, which refuses longer ones with 422.
 
@@ -94,7 +114,7 @@ Every failure is a DuplexError: in Python a subclass per status (`BadRequestErro
 
 ## Idempotency and retries
 
-Routes that take a `client_message_id` (owner and adapter messages, service notices and requests) get a fresh key from the SDK when you pass none. Pass your own and repeat the call after a timeout: the broker answers 200 with the first post (`created` is false) instead of posting again, and the same key with other text is a ConflictError. The SDK repeats reads and keyed writes up to twice, with backoff, after a connection failure, a 502, 503 or 504, or a 429 that asks for five seconds or less. It never repeats a write that has no key (task delegation, reports, answers, cancels), since a repeat could act twice.
+Routes that take a `client_message_id` (owner and adapter messages, service notices and requests) get a fresh key from the SDK when you pass none. Pass your own and repeat the call after a timeout: the broker answers 200 with the first post (`created` is false) instead of posting again, and the same key with other text is a ConflictError. The SDK repeats reads and keyed writes up to twice, with backoff, after a connection failure, a 502, 503 or 504, or a 429 that asks for five seconds or less. For tasks, clients retry only when the caller supplies an idempotency key. These calls use the dedicated [keyed route](adapter-contract.md) and never fall back to unkeyed creation. Unkeyed delegations, reports, answers and cancellations get a single attempt.
 
 ## Tokens
 

@@ -6,7 +6,6 @@ import asyncio
 import json
 import logging
 import os
-import re
 import socket
 from collections.abc import Sequence
 from pathlib import Path
@@ -16,10 +15,8 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 
 from .api import Readiness, Settings, create_app
 from .connector import public_path
-from .ids import title_problem, uses_name
+from .ids import SERVICE_NAME, title_problem, uses_name
 from .store import DEFAULT_BINDING_IDLE_HOURS, DEFAULT_DELIVERY_GONE_HOURS, Store
-
-SERVICE_NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,39}\Z")
 
 
 def services_from(raw: str) -> dict[str, str]:
@@ -35,7 +32,7 @@ def services_from(raw: str) -> dict[str, str]:
         name, token = str(entry.get("name", "")), str(entry.get("token", ""))
         if not name and not token:
             continue
-        if not SERVICE_NAME.match(name):
+        if not SERVICE_NAME.fullmatch(name):
             raise SystemExit(f"service name {name!r} must be lowercase letters, digits and hyphens")
         if token:
             services[name] = token
@@ -99,6 +96,7 @@ def settings_from_env() -> Settings:
     if delivery_gone_hours < 1:
         raise SystemExit("DUPLEX_DELIVERY_GONE_HOURS must be at least 1")
     connector_title, model_member_title = member_titles_from_env()
+    releases = os.environ.get("DUPLEX_RELEASES_URL") or Settings.releases_url
     return Settings(
         owner=os.environ.get("DUPLEX_OWNER", "owner"),
         owner_name=os.environ.get("DUPLEX_OWNER_NAME") or "Owner",
@@ -129,6 +127,7 @@ def settings_from_env() -> Settings:
         connector_url=os.environ.get("DUPLEX_CONNECTOR_URL", ""),
         connector_origins=origins_from(os.environ.get("DUPLEX_CONNECTOR_ORIGINS", "")),
         breach_orchestrators=orchestrators_from(os.environ.get("DUPLEX_BREACH_ORCHESTRATORS", "")),
+        releases_url=releases,
         breach_repository=os.environ.get("DUPLEX_BREACH_REPOSITORY") or "heidrickla/ha-duplex-chat",
     )
 

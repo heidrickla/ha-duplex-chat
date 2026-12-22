@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import uuid
+from typing import Any
 
 import pytest
 
@@ -82,10 +83,19 @@ def test_two_sessions_exchange_a_message_with_receipts_and_a_delegated_task(brok
     assert beta.receive() is None
 
     # A delegated task: assignment, a question and its answer, a report, and the result read.
-    task = alpha.task_delegate("msg-beta", "count the sessions", "a number is reported")
+    def delegate(criteria: str = "a number is reported") -> dict[str, Any]:
+        return alpha.task_delegate("msg-beta", "count the sessions", criteria, idempotency_key="count-1")
+
+    task = delegate()
+    assert delegate()["id"] == task["id"]
+    with pytest.raises(ConflictError):
+        delegate("a list is reported")
+    with pytest.raises(InvalidError):
+        alpha.task_delegate("msg-beta", "count", "done", idempotency_key=" ")
     assignment = beta.receive(timeout=5, poll_interval=0.1)
     assert assignment is not None and assignment.notice is not None
     assert assignment.notice["kind"] == "task_assigned" and assignment.notice["task_id"] == task["id"]
+    assert beta.receive() is None
     question = beta.task_ask(task["id"], "which sessions?")
     asked = alpha.receive(timeout=5, poll_interval=0.1)
     assert asked is not None and asked.notice is not None and asked.notice["kind"] == "task_question"
@@ -95,6 +105,8 @@ def test_two_sessions_exchange_a_message_with_receipts_and_a_delegated_task(brok
     assert alpha.tasks(role="requester")[0]["status"] == "working"
     beta.task_report(task["id"], "done", "there are two")
     finished = alpha.task_status(task["id"])
+    replay = delegate()
+    assert replay["id"] == task["id"] and replay["result"] == "there are two"
     assert (finished["status"], finished["outcome"], finished["result"]) == (
         "result_available",
         "done",
@@ -141,6 +153,18 @@ def test_a_service_posts_a_notice_and_a_request_a_session_answers(broker: Broker
     agent.send(inbound.conversation_id, "load is low", parent_id=inbound.message_id)
     done = service.wait_for_answer("sdk-r1", timeout=5, poll_interval=0.1)
     assert done.answered and done.answer_text == "load is low"
+    # A title works above but cannot stand in for an exact binding.
+    with pytest.raises(InvalidError):
+        service.request_binding("svc-target", "wrong address")
+    exact = service.request_binding(agent.registration.binding_id, "check", client_message_id="sdk-exact")
+    assert exact.created
+    assert not service.request_binding(
+        agent.registration.binding_id, "check", client_message_id="sdk-exact"
+    ).created
+    with pytest.raises(ConflictError):
+        service.request_binding("different", "check", client_message_id="sdk-exact")
+    assert agent.receive(timeout=5, poll_interval=0.1) is not None
+    assert agent.receive() is None
     with pytest.raises(NotFoundError):
         service.request_status("never-sent")
     with pytest.raises(UnauthenticatedError):

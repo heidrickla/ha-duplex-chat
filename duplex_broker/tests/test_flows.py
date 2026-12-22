@@ -16,7 +16,7 @@ from fastapi.testclient import TestClient
 
 from duplex_broker import flowdef, flows
 from duplex_broker.api import Settings, create_app
-from duplex_broker.store import Actor, Invalid, Store
+from duplex_broker.store import Actor, Invalid, NotFound, Store
 
 CODE = "pair-me"
 ENROLL = "enroll-me"
@@ -453,7 +453,8 @@ def test_a_new_version_needs_approval_and_retires_the_old_one(client: TestClient
     )
 
 
-def test_a_runner_refusal_fails_the_run_and_a_silent_runner_loses_its_claim(store: Store) -> None:
+@pytest.mark.parametrize("refuse", [False, True])
+def test_a_silent_runner_cannot_finish_or_refuse_its_replacement(refuse: bool) -> None:
     now = [1_800_000_000.0]
     timed = Store(":memory:", now=lambda: now[0])
     try:
@@ -467,11 +468,24 @@ def test_a_runner_refusal_fails_the_run_and_a_silent_runner_loses_its_claim(stor
         now[0] += 10 + flows.STALE_GRACE + 1
         flows.sweep(timed)
         again = flows.claim(timed, found)
-        assert again is not None and again["check_id"] == job["check_id"]
-        flows.refuse_check(timed, found, job["check_id"], "digest mismatch")
-        ended = flows.owner_run(timed, run["id"])
-        assert ended["status"] == "failed" and "refused" in ended["reason"]
-        assert [e["type"] for e in ended["events"]].count("flow.check_requeued") == 1
+        assert again is not None
+        assert (again["run_id"], again["step_id"], again["attempt"]) == (run["id"], "a", job["attempt"])
+        with pytest.raises(NotFound):
+            flows.finish_check(timed, found, job["check_id"], 0, "late success", False)
+        with pytest.raises(NotFound):
+            flows.refuse_check(timed, found, job["check_id"], "late refusal")
+        assert again["check_id"] != job["check_id"]
+        current = flows.owner_run(timed, run["id"])
+        assert current["status"] == "running" and current["checks"][0]["state"] == "running"
+        (handoff,) = [e["payload"] for e in current["events"] if e["type"] == "flow.check_requeued"]
+        assert handoff["check_id"] == job["check_id"] and handoff["replacement_check_id"] == again["check_id"]
+        if refuse:
+            flows.refuse_check(timed, found, again["check_id"], "digest mismatch")
+            ended = flows.owner_run(timed, run["id"])
+            assert ended["status"] == "failed" and "refused" in ended["reason"]
+        else:
+            flows.finish_check(timed, found, again["check_id"], 0, "current success", False)
+            assert flows.owner_run(timed, run["id"])["status"] == "done"
     finally:
         timed.close()
 

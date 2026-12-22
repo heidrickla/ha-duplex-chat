@@ -14,6 +14,7 @@ import json
 import sqlite3
 import uuid
 from collections.abc import Callable
+from hashlib import sha256
 from typing import Any, cast
 
 from .ids import match_sessions, reply_id, stored_id
@@ -425,11 +426,44 @@ def create_task(
     parent_task_id: str | None,
     mode: str,
 ) -> dict[str, Any]:
-    """Delegate a task: its conversation, its row and the assigned notice, in one transaction. A send mode
-    the assignee cannot take refuses the whole task."""
+    view, _ = post_task(store, requester, to, task, done_when, parent_task_id, mode)
+    return view
+
+
+def post_task(
+    store: Store,
+    requester: Binding,
+    to: str,
+    task: str,
+    done_when: str,
+    parent_task_id: str | None,
+    mode: str,
+    idempotency_key: str | None = None,
+) -> tuple[dict[str, Any], bool]:
+    """Store the task, conversation, assignment notice and optional retry key in one transaction."""
     if requester.provider not in ADAPTER_PROVIDERS:
         raise Forbidden("only an agent session (an adapter provider) delegates a task")
     with store._write() as db:
+        request_digest = None
+        if idempotency_key is not None:
+            store._require_lease(db, requester.id, requester.lease_generation)
+            request_digest = sha256(
+                json.dumps((to, task, done_when, parent_task_id, mode)).encode()
+            ).hexdigest()
+            prior = db.execute(
+                "SELECT request_digest, task_id FROM task_delegations"
+                " WHERE requester_id = ? AND idempotency_key = ?",
+                (requester.id, idempotency_key),
+            ).fetchone()
+            if prior is not None:
+                row = _task(db, prior["task_id"])
+                if row["requester_id"] != requester.id:
+                    raise Forbidden("only the current requester can retry its task delegation")
+                _require_task_access(store, db, row, "requester")
+                if prior["request_digest"] != request_digest:
+                    raise Conflict("idempotency_key already names a different task delegation")
+                return _view(db, row, reply_id), False
+
         assignee = _resolve_assignee(store, db, requester, to)
         # The result and every answer come back to the requester, so it must take task notices too.
         store.admit(db, (requester.id,), "auto", "task_result")
@@ -485,7 +519,13 @@ def create_task(
             Actor.binding(requester.id),
             {"assignee_id": assignee.id, "parent_id": parent_id, "mode": mode, "notice": message_id},
         )
-        return _view(db, row, reply_id)
+        if request_digest is not None:
+            db.execute(
+                "INSERT INTO task_delegations (requester_id, idempotency_key, request_digest, task_id)"
+                " VALUES (?, ?, ?, ?)",
+                (requester.id, idempotency_key, request_digest, task_id),
+            )
+        return _view(db, row, reply_id), True
 
 
 def create_for_flow(

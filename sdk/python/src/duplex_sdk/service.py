@@ -75,7 +75,16 @@ class ServiceClient:
         """Ask a session to act: `to` is its id or its title as typed, `text` up to 500 characters. The same
         `client_message_id` and text answers with the first request instead of waking the session again.
         A name no live session has, or two share, is an `InvalidError` with code `no_recipient`."""
-        body = {"to": to, "client_message_id": client_message_id or new_message_id(), "text": text}
+        return self._request({"to": to}, text, client_message_id)
+
+    def request_binding(
+        self, binding_id: str, text: str, *, client_message_id: str | None = None
+    ) -> RequestRecord:
+        """Send only to this exact binding. A missing ID never resolves to a session by title."""
+        return self._request({"binding_id": binding_id}, text, client_message_id)
+
+    def _request(self, address: dict[str, str], text: str, client_message_id: str | None) -> RequestRecord:
+        body = {**address, "client_message_id": client_message_id or new_message_id(), "text": text}
         answer = self._http.request("POST", f"{self._root}/requests", body=body, idempotent=True)
         return _record(expect_doc(answer, "request"), answer.status == 201)
 

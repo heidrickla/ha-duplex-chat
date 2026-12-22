@@ -23,7 +23,9 @@ from duplex_broker.store import (
     REQUEST_STATE,
     REQUEST_WAKES,
     REQUEST_WINDOW,
+    SESSION_EXPIRY_SECONDS,
     Actor,
+    NoRecipient,
     Store,
     utc_iso,
 )
@@ -52,6 +54,11 @@ def store(clock: Clock) -> Iterator[Store]:
     s = Store(":memory:", now=clock)
     yield s
     s.close()
+
+
+def test_unrecognized_service_cannot_supply_a_sessions_path(store: Store) -> None:
+    with pytest.raises(NoRecipient, match="invalid service name"):
+        store.post_request("../other", "absent", "check-service", "check")
 
 
 @pytest.fixture
@@ -94,10 +101,13 @@ def request(
     cid: str | None = None,
     service: str = "forge-queue",
     token: str | None = None,
+    *,
+    exact: bool = False,
 ) -> Any:
+    address_field = "binding_id" if exact else "to"
     return client.post(
         f"/api/service/{service}/requests",
-        json={"to": to, "client_message_id": cid or uuid.uuid4().hex, "text": text},
+        json={address_field: to, "client_message_id": cid or uuid.uuid4().hex, "text": text},
         headers={"authorization": f"Bearer {token or SERVICES[service]}"},
     )
 
@@ -249,8 +259,9 @@ def all_deliveries(store: Store) -> int:
 # Delivery, wake and the sender's kind
 
 
+@pytest.mark.parametrize("exact", [False, True], ids=["legacy", "exact"])
 def test_a_request_is_delivered_once_from_a_service_and_wakes_its_session(
-    client: TestClient, store: Store
+    client: TestClient, store: Store, exact: bool
 ) -> None:
     binding, session = register(client)
     other, _ = register(client, "another session")
@@ -258,7 +269,7 @@ def test_a_request_is_delivered_once_from_a_service_and_wakes_its_session(
         assert ws.receive_json()["type"] == "ready"
         assert ws.receive_json() == {"type": "nudge"}  # on connect, for anything already waiting
         assert client.post("/api/adapter/claim", headers=session).status_code == 204
-        posted = request(client, binding, "subagent 7 requested: review the brief, then spawn")
+        posted = request(client, binding, "subagent 7 requested: review the brief, then spawn", exact=exact)
         assert posted.status_code == 201, posted.text
         assert ws.receive_json() == {"type": "nudge"}
         claimed = client.post("/api/adapter/claim", headers=session)
@@ -303,7 +314,7 @@ def test_a_session_whose_adapter_puts_text_into_turns_is_sent_requests(
     client: TestClient, store: Store
 ) -> None:
     # The Codex app-server adapter and `duplex opencode` declare no task tools: they put text into turns, and
-    # name the service as not the owner on the turn's first line (Lewis, 2026-11-28).
+    # name the service as not the owner on the turn's first line (2026-11-28).
     for title, provider in (("App server", "codex"), ("OpenCode", "opencode")):
         binding, _ = register(client, title, provider=provider, capabilities={"turn_state": True})
         assert request(client, title, "review 4 ready").status_code == 201
@@ -367,6 +378,88 @@ def test_a_request_addresses_a_session_by_title_or_either_id_form(client: TestCl
     for to in ("Builder", binding, reply_id(binding)):
         assert request(client, to, f"for {to}").json()["binding_id"] == binding
     assert len(deliveries_to(store, binding)) == 3
+
+
+def test_a_binding_id_uses_only_the_id_even_when_a_title_matches(client: TestClient, store: Store) -> None:
+    original, _ = register(client, "Original")
+    collision, _ = register(client, "Collision")
+    id_shaped_title = "0123456789abcdef0123456789abcdef"
+    title_only, _ = register(client, reply_id(id_shaped_title))
+    # A title left by a broker before it checked for matches against active IDs.
+    with store._write() as db:
+        db.execute("UPDATE session_bindings SET title = ? WHERE id = ?", (reply_id(original), collision))
+
+    legacy = request(client, reply_id(original), "ambiguous")
+    assert legacy.status_code == 422 and "names 2 active sessions" in legacy.json()["detail"]
+    for address in (original, reply_id(original)):
+        posted = request(client, address, "for the original", exact=True)
+        assert posted.status_code == 201 and posted.json()["binding_id"] == original
+    for address in ("Original", id_shaped_title, reply_id(id_shaped_title)):
+        missing = request(client, address, "no title lookup", exact=True)
+        assert missing.status_code == 422 and missing.json()["error"] == "no_recipient"
+    assert len(deliveries_to(store, original)) == 2
+    assert deliveries_to(store, collision) == deliveries_to(store, title_only) == []
+
+
+@pytest.mark.parametrize("session_end", ["expiry", "retirement"])
+def test_binding_retry_uses_the_original_id_after_a_session_leaves(
+    client: TestClient, store: Store, clock: Clock, session_end: str
+) -> None:
+    original, _ = register(client, "Original")
+    key = "retained"
+    first = request(client, reply_id(original), "recorded text", key, exact=True)
+    assert first.status_code == 201
+    if session_end == "expiry":
+        clock.now += SESSION_EXPIRY_SECONDS + 1
+    else:
+        assert client.post(f"/api/sessions/{original}/retire", headers=paired(client)).status_code == 200
+    replacement, _ = register(client, "Replacement")
+    with store._write() as db:
+        db.execute("UPDATE session_bindings SET title = ? WHERE id = ?", (reply_id(original), replacement))
+
+    repeat = request(client, original, "recorded   text", key, exact=True)
+    assert repeat.status_code == 200
+    assert (
+        repeat.json()["message_id"] == first.json()["message_id"] and repeat.json()["binding_id"] == original
+    )
+    assert request(client, original, "changed text", key, exact=True).status_code == 409
+    changed_target = request(client, replacement, "recorded text", key, exact=True)
+    assert changed_target.status_code == 409 and "different binding" in changed_target.json()["detail"]
+    assert request(client, reply_id(original), "new key", exact=True).status_code == 422
+    assert all_deliveries(store) == 1
+    legacy = request(client, reply_id(original), "legacy title lookup")
+    assert legacy.status_code == 201 and legacy.json()["binding_id"] == replacement
+
+
+def test_an_exact_retry_checks_the_binding_of_a_legacy_request(client: TestClient, store: Store) -> None:
+    original, _ = register(client, "Original")
+    other, _ = register(client, "Other")
+    sent = request(client, "Original", "one request", "shared").json()
+    repeat = request(client, reply_id(original), "one request", "shared", exact=True)
+    assert repeat.status_code == 200 and repeat.json() == sent
+    assert request(client, other, "one request", "shared", exact=True).status_code == 409
+    assert all_deliveries(store) == 1
+
+
+def test_a_service_request_requires_exactly_one_non_null_address(client: TestClient, store: Store) -> None:
+    binding, _ = register(client)
+    path = "/api/service/forge-queue/requests"
+    headers = {"authorization": f"Bearer {SERVICES['forge-queue']}"}
+    common = {"client_message_id": "key", "text": "work"}
+    for address in (
+        {},
+        {"to": None},
+        {"binding_id": None},
+        {"binding_id": ""},
+        {"to": binding, "binding_id": binding},
+        {"to": None, "binding_id": binding},
+        {"to": binding, "binding_id": None},
+    ):
+        assert client.post(path, json={**common, **address}, headers=headers).status_code == 422
+    assert request(client, binding, "work", token=SERVICES["forge-review"], exact=True).status_code == 401
+    mock, _ = register(client, "Mock", provider="mock")
+    assert request(client, mock, "work", exact=True).status_code == 422
+    assert all_deliveries(store) == 0
 
 
 def test_a_wrong_token_is_refused(client: TestClient, store: Store) -> None:
@@ -574,10 +667,13 @@ def test_an_answer_wakes_nobody_and_is_addressed_to_the_service(client: TestClie
 # The owner stops a service's requests
 
 
-def test_the_owner_stops_and_resumes_a_services_requests(client: TestClient, store: Store) -> None:
+@pytest.mark.parametrize("exact", [False, True], ids=["legacy", "exact"])
+def test_the_owner_stops_and_resumes_a_services_requests(
+    client: TestClient, store: Store, exact: bool
+) -> None:
     binding, session = register(client)
-    sent = request(client, binding, "review 2 ready", "review:2").json()
-    request(client, binding, "review 3 ready", "review:3")
+    sent = request(client, binding, "review 2 ready", "review:2", exact=exact).json()
+    request(client, binding, "review 3 ready", "review:3", exact=exact)
     take(client, session)
     csrf = paired(client)
     conversation = sent["conversation_id"]
@@ -593,7 +689,7 @@ def test_the_owner_stops_and_resumes_a_services_requests(client: TestClient, sto
         "reason": "Sam stopped forge-queue's requests",
     }
     assert read_request(client, "review:3")["state"] == "cancelled"
-    refused = request(client, binding, "review 4 ready", "review:4")
+    refused = request(client, binding, "review 4 ready", "review:4", exact=exact)
     assert refused.status_code == 409 and refused.json()["error"] == "stopped"
     answer = reply(client, session, reply_id(conversation), "done", sent["message_id"])
     assert answer.status_code == 409
@@ -607,7 +703,7 @@ def test_the_owner_stops_and_resumes_a_services_requests(client: TestClient, sto
         f"/api/conversations/{conversation}/control", json={"action": "resume"}, headers=csrf
     )
     assert resumed.status_code == 200 and resumed.json()["paused"] is False
-    assert request(client, binding, "review 4 ready", "review:4").status_code == 201
+    assert request(client, binding, "review 4 ready", "review:4", exact=exact).status_code == 201
     assert read_request(client, "review:4")["state"] == "queued"
 
 

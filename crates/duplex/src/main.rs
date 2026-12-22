@@ -17,6 +17,8 @@ const USAGE: &str = "\
 duplex: joins native coding-agent sessions to a duplex broker
 
 Usage:
+  duplex connect URL CODE  connect this computer; the panel's Computers page gives the command that runs it
+  duplex disconnect     take out what connecting this computer added
   duplex setup ...      write adapter.json and register the MCP server with Claude Code and Codex
   duplex owner ...      owner commands: enroll this machine, then sessions, groups, tasks and more
   duplex mcp            run the MCP server on stdin and stdout (what `duplex setup` registers)
@@ -31,6 +33,23 @@ Usage:
   duplex --version
 
 `duplex setup` and `duplex owner` with no arguments print their own usage.";
+
+fn run_connect(address: Option<(&str, &str)>) -> ExitCode {
+    use duplex_adapter::connect::{Computer, connect, disconnect};
+    let (computer, out) = (Computer::this(), &mut std::io::stdout());
+    let done = match address {
+        Some((url, code)) => connect(&computer, url, code, out),
+        None => disconnect(&computer, out),
+    };
+    match done {
+        Ok(true) => ExitCode::SUCCESS,
+        Ok(false) => ExitCode::FAILURE,
+        Err(why) => {
+            println!("{why}.");
+            ExitCode::FAILURE
+        }
+    }
+}
 
 fn run_setup(args: &[String]) -> ExitCode {
     let token = std::env::var("DUPLEX_ENROLLMENT_TOKEN").ok();
@@ -325,6 +344,8 @@ fn main() -> ExitCode {
             }
         },
         ["files", ..] => ExitCode::from(duplex_files::main(&args[1..])),
+        ["connect", url, code] => run_connect(Some((url, code))),
+        ["disconnect"] => run_connect(None),
         ["setup", ..] => run_setup(&args[1..]),
         ["owner", ..] => run_owner(&args[1..]),
         _ => {

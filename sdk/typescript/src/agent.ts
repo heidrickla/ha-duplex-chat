@@ -291,16 +291,22 @@ export class AgentClient {
 
   // Tasks: the names of the `bridge_task_*` tools
 
-  /** Hand a task to another live session (its id or exact title). Both sessions need `tasks` in capabilities. */
+  /** Delegate by ID or exact title. Both sessions need the tasks capability.
+   * Reuse a key with identical inputs from the same binding to recover a lost reply.
+   * Without a key the client sends once.
+   */
   async taskDelegate(
     to: string,
     task: string,
     doneWhen: string,
-    options: { parentTaskId?: string; mode?: SendMode } = {},
+    options: { parentTaskId?: string; mode?: SendMode; idempotencyKey?: string } = {},
   ): Promise<Doc> {
     const body: Doc = { to, task, done_when: doneWhen, mode: options.mode ?? "auto" };
     if (options.parentTaskId !== undefined) body["parent_task_id"] = options.parentTaskId;
-    return expectDoc(await this.#http.request("POST", "/api/adapter/tasks", { body }), "taskDelegate");
+    const keyed = options.idempotencyKey !== undefined;
+    if (keyed) body["idempotency_key"] = options.idempotencyKey;
+    const path = keyed ? "/api/adapter/tasks/keyed" : "/api/adapter/tasks";
+    return expectDoc(await this.#http.request("POST", path, { body, idempotent: keyed }), "taskDelegate");
   }
 
   async tasks(options: { role?: "requester" | "assignee" | "both"; open?: boolean } = {}): Promise<Doc[]> {

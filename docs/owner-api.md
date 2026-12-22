@@ -56,6 +56,9 @@ IDs are 32 hexadecimal characters.
 | `POST /api/spawns/{id}/release` | `{"reason"?}` releases a worker: one not yet started ends at once, a running one is stopped by its waker. |
 | `GET /api/subscriptions` | The ChatGPT connector's subscriptions. |
 | `GET /api/devices`, `POST /api/devices/{id}/enable`, `/disable` | Enrolled owner devices. |
+| `GET /api/computers` | `computers` (`id`, `name`, `connected_at`, `last_seen_at`, `sessions`), the suggested `address`, `port_off`, the `disconnect` commands, and while a code is out its `connect` commands and `until`. |
+| `POST /api/computers/command` | `{"address"}` makes a new one-time code for a computer that reaches the broker there and answers as above. The last code stops working. |
+| `DELETE /api/computers/{id}` | Ends one computer's access and that of its sessions. |
 | `/api/flows/...` | [Flows](#flows): definitions, runs, gates, runner tokens and the devices that decide gates. |
 
 ## Flows

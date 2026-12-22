@@ -555,7 +555,7 @@ def test_without_a_subscription_a_message_waits_queued_until_chatgpt_subscribes(
 def test_a_message_chatgpt_asks_for_without_a_subscription_is_handed_over_and_can_be_answered(
     client: TestClient, hooks: Hooks, pull: str
 ) -> None:
-    """Cody opening his inbox or a message himself is the handover: acknowledge and reply then work, as
+    """The ChatGPT member opening its inbox or a message is the handover: acknowledge and reply then work, as
     they do after a webhook (2026-11-28: acknowledge refused a manually read ping as not handed over)."""
     token = link(client)["access_token"]
     conversation, message = owner_dm_to_chatgpt(client, "manual")

@@ -31,8 +31,10 @@ class _Tracked(sqlite3.Connection):
 @pytest.fixture(autouse=True)
 def every_connection_is_closed(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     opened: list[tuple[list[bool], str, weakref.ref[sqlite3.Connection]]] = []
+    has_untracked_connection = False
 
     def connect(*args: Any, **kwargs: Any) -> sqlite3.Connection:
+        nonlocal has_untracked_connection
         kwargs.setdefault("factory", _Tracked)
         connection: sqlite3.Connection = _connect(*args, **kwargs)
         flag = [False]
@@ -40,12 +42,17 @@ def every_connection_is_closed(monkeypatch: pytest.MonkeyPatch) -> Iterator[None
             connection.closed_flag = flag
         else:
             flag[0] = True  # a caller's own factory: not tracked
+            has_untracked_connection = True
         opened.append((flag, "".join(traceback.format_stack(limit=6)[:-1]), weakref.ref(connection)))
         return connection
 
     monkeypatch.setattr(sqlite3, "connect", connect)
     yield
-    gc.collect()  # a dropped connection is collected here, so its warning lands on this test
+    if has_untracked_connection or any(not flag[0] for flag, _, _ in opened):
+        # Collect dropped connections here so their warnings land on the test that opened them.
+        gc.collect()
+    else:
+        gc.collect(0)
     leaked = [where for flag, where, _ in opened if not flag[0]]
     for flag, _, ref in opened:
         connection = ref()

@@ -301,7 +301,7 @@ def test_a_session_is_released_and_retired_from_the_sessions_view(client: TestCl
 def test_the_task_list_detail_and_cancel_the_panel_offers(client: TestClient) -> None:
     csrf = sign_in(client)
     _, boss = adapter(client, "boss", FULL, tasks=True)
-    adapter(client, "worker", FULL, tasks=True)
+    _, worker = adapter(client, "worker", FULL, tasks=True)
     made = client.post(
         "/api/adapter/tasks", json={"to": "worker", "task": "build it", "done_when": "built"}, headers=boss
     ).json()
@@ -315,12 +315,62 @@ def test_the_task_list_detail_and_cancel_the_panel_offers(client: TestClient) ->
     )
     assert listed[0]["done_when"] == "built" and listed[0]["result"] is None
     assert listed[0]["updated_at"].endswith("Z")
+    assert listed[0]["assignment_read_at"] is None
     detail = client.get(f"/api/tasks/{task}").json()
     assert detail["done_when"] == "built" and detail["events"] and detail["result"] is None
+    delivery = client.post("/api/adapter/claim", headers=worker).json()["delivery"]["id"]
+    for state in ("accepted", "consumed"):
+        marked = client.post(
+            f"/api/adapter/deliveries/{delivery}/state", headers=worker, json={"state": state}
+        )
+        assert marked.status_code == 200
+    read = client.get("/api/tasks", params={"open": 1}).json()[0]
+    assert read["assignment_read_at"].endswith("Z") and read["status"] == "working"
 
     cancelled = client.post(f"/api/tasks/{task}/cancel", json={}, headers=csrf).json()
     assert cancelled["ended_at"] is not None
     assert client.get("/api/tasks", params={"open": 0}).json()[0]["id"] == task
+
+
+def test_the_flow_panel_summary_receives_the_current_check_state(client: TestClient) -> None:
+    csrf = sign_in(client)
+    source = (
+        'name = "review"\n[[steps]]\nid = "verify"\nkind = "check"\nhost = "builder"\nargv = ["true"]\n'
+        '[[steps]]\nid = "decision"\nkind = "gate"\nneeds = ["verify"]\ntext = "Review the check?"'
+    )
+    proposal = client.post("/api/flows/definitions", headers=csrf, json={"source": source})
+    assert proposal.status_code == 201
+    definition = proposal.json()
+    approved = client.post(
+        f"/api/flows/definitions/{definition['id']}/approve",
+        headers=csrf,
+        json={"digest": definition["digest"]},
+    )
+    assert approved.status_code == 200
+    assert client.post("/api/flows/start", headers=csrf, json={"name": "review"}).status_code == 201
+
+    def summary() -> dict[str, Any]:
+        (run,) = client.get("/api/flows/runs", params={"open": 1}).json()
+        return dict(run)
+
+    queued = summary()
+    step, gate = queued["steps"]
+    (check,) = queued["checks"]
+    assert (step["state"], step["id"], step["attempt"]) == ("running", check["step_id"], check["attempt"])
+    assert (check["state"], check["host"], gate["state"]) == ("queued", "builder", "pending")
+    issued = client.post("/api/flows/runners", headers=csrf, json={"host": "builder"})
+    assert issued.status_code == 201
+    runner = {"authorization": f"Bearer {issued.json()['token']}"}
+    claim = client.post("/api/flow-runner/claim", headers=runner)
+    assert claim.status_code == 200 and claim.json()["check_id"] == check["id"]
+    assert summary()["checks"][0]["state"] == "running"
+    result = client.post(
+        f"/api/flow-runner/checks/{check['id']}/result", headers=runner, json={"exit_code": 0}
+    )
+    assert result.status_code == 200
+    passed = summary()
+    assert passed["checks"][0]["state"] == passed["steps"][0]["state"] == "passed"
+    assert passed["steps"][1]["state"] == "waiting"
 
 
 def test_the_system_lists_and_the_device_switch_answer_the_panel(client: TestClient) -> None:

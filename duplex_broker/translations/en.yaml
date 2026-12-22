@@ -1,10 +1,10 @@
 configuration:
   pairing_code:
     name: Pairing code
-    description: A chat client presents this once to enroll and receives its own token. Empty disables enrollment.
+    description: Only for the owner commands and other chat clients. A client presents it once and receives its own token. Empty disables enrollment.
   enrollment_token:
     name: Adapter enrollment token
-    description: Session adapters present this once to register a session. Empty disables registration.
+    description: Only for a computer set up by hand. Computers connected on the Computers tab have an access of their own and do not use it.
   owner_name:
     name: Owner display name
     description: How the panel and the members' prompts name you. Empty shows Owner.

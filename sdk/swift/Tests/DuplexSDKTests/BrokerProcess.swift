@@ -118,14 +118,23 @@ final class StubProcess {
         from http.server import BaseHTTPRequestHandler, HTTPServer
         flaky = {"n": 0}
         seen = []
+        delegations = []
         class H(BaseHTTPRequestHandler):
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers["content-length"])))
+                delegations.append([self.path, body])
+                status = 503 if len(delegations) == 1 or self.path == "/api/adapter/tasks" else 200
+                if body.get("idempotency_key") == "other": status = 404
+                raw = b'{"id":"first"}'
+                self.send_response(status); self.send_header("content-length", str(len(raw))); self.end_headers()
+                self.wfile.write(raw)
             def do_GET(self):
                 seen.append(self.headers.get("authorization"))
                 if self.path == "/redirect":
                     self.send_response(302); self.send_header("Location", "http://127.0.0.1:9/elsewhere")
                     self.send_header("content-length", "0"); self.end_headers(); return
                 if self.path == "/seen":
-                    raw = json.dumps({"count": len(seen)}).encode()
+                    raw = json.dumps({"count": len(seen), "delegations": delegations}).encode()
                 elif self.path == "/flaky":
                     flaky["n"] += 1
                     if flaky["n"] % 2 == 1:

@@ -71,7 +71,7 @@ Documentation: `https://pi.dev`, `https://docs.pi.dev/latest`, the package READM
 `duplex setup` registers the duplex MCP server with each runtime it finds on PATH, as well as with Claude Code and Codex:
 
 - Grok through its own command line: `grok mcp remove --scope user duplex`, then `grok mcp add --scope user duplex -- <duplex> mcp`, which writes `[mcp_servers.duplex]` in `~/.grok/config.toml`.
-- Gemini CLI, Cursor and Devin in their user MCP config files, as each documents them: `~/.gemini/settings.json`, `~/.cursor/mcp.json` and `~/.config/devin/mcp_config.json`. Setup sets `mcpServers.duplex` and changes nothing else: every other key and server stays as it was, in its order. A file that is not a plain JSON object (one with comments, say) is left alone, and setup prints its path for a hand edit.
+- Gemini CLI, Cursor and Devin in their user MCP config files, as each documents them: `~/.gemini/settings.json`, `~/.cursor/mcp.json` and `~/.config/devin/mcp_config.json`. Setup sets `mcpServers.duplex` and changes nothing else: every other byte of the file stays as it was. A file that is not a plain JSON object (one with comments, say) is left alone, and setup prints its path for a hand edit.
 - For Pi, setup prints that Pi has no MCP client and registers nothing.
 
 `--no-grok`, `--no-gemini`, `--no-cursor`, `--no-devin` and `--no-pi` skip one. Cursor then needs `cursor-agent mcp enable duplex` in each project, or `--approve-mcps` on a run.

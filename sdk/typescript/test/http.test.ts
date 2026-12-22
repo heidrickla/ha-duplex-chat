@@ -121,6 +121,29 @@ describe("errors", () => {
 });
 
 describe("transport", () => {
+  it("replays a keyed task with identical inputs and never falls back to unkeyed creation", async () => {
+    const agent = new AgentClient(url, TOKEN, { retries: 1, backoffMs: 5 });
+    queue(503, { detail: "restarting" });
+    queue(200, { id: "first" });
+    const replay = await agent.taskDelegate("worker", "task", "done", {
+      parentTaskId: "parent", mode: "queue", idempotencyKey: "job",
+    });
+    assert.equal(replay["id"], "first");
+    assert.equal(seen.length, 2);
+    assert.deepEqual(seen[0], seen[1]);
+    assert.equal(seen[0]?.path, "/api/adapter/tasks/keyed");
+    assert.deepEqual(seen[0]?.body, {
+      to: "worker", task: "task", done_when: "done", parent_task_id: "parent", mode: "queue", idempotency_key: "job",
+    });
+    queue(404, { detail: "old broker" });
+    await assert.rejects(agent.taskDelegate("worker", "task", "done", { idempotencyKey: "other" }), NotFoundError);
+    queue(503, { detail: "restarting" });
+    await assert.rejects(agent.taskDelegate("worker", "task", "done"), ServerError);
+    assert.equal(seen.length, 4);
+    assert.equal(seen[3]?.path, "/api/adapter/tasks");
+    assert.ok(!("idempotency_key" in seen[3]?.body));
+  });
+
   it("retries reads and keyed writes, never an unkeyed write", async () => {
     const http = new Transport(url, TOKEN, { retries: 2, backoffMs: 5 });
     queue(503, { detail: "restarting" });

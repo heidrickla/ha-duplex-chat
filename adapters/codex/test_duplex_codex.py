@@ -1063,7 +1063,7 @@ def test_a_broker_notice_goes_in_as_sent_and_a_peer_message_names_the_peer(tmp_p
 
 
 def test_a_service_request_becomes_a_turn_that_names_the_service_as_not_the_owner(tmp_path: Path) -> None:
-    """Lewis, 2026-11-28: a service's request reaches this adapter, its first line naming the sender; a user
+    """A service's request reaches this adapter, its first line naming the sender; a user
     other than the owner, known by id, is still refused."""
 
     async def scenario(r: Rig) -> None:

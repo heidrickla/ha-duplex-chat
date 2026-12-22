@@ -330,12 +330,21 @@ class AgentClient:
         *,
         parent_task_id: str | None = None,
         mode: SendMode = "auto",
+        idempotency_key: str | None = None,
     ) -> Doc:
-        """Hand a task to another live session (its id or exact title). Needs `tasks` in both sessions' capabilities."""
+        """Delegate by ID or exact title. Both sessions need the tasks capability.
+        Reuse a key with identical inputs from the same binding to recover a lost reply.
+        Without a key the client sends once.
+        """
         body: dict[str, Any] = {"to": to, "task": task, "done_when": done_when, "mode": mode}
         if parent_task_id is not None:
             body["parent_task_id"] = parent_task_id
-        return expect_doc(self._http.request("POST", "/api/adapter/tasks", body=body), "task_delegate")
+        path = "/api/adapter/tasks"
+        if idempotency_key is not None:
+            path += "/keyed"
+            body["idempotency_key"] = idempotency_key
+        answer = self._http.request("POST", path, body=body, idempotent=idempotency_key is not None)
+        return expect_doc(answer, "task_delegate")
 
     def tasks(
         self, *, role: Literal["requester", "assignee", "both"] = "both", open: bool = True

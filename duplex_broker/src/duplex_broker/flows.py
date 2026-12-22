@@ -1154,9 +1154,13 @@ def sweep(store: Store) -> int:
             "SELECT * FROM flow_checks WHERE state = 'running' AND claimed_at + timeout + ? < ?",
             (STALE_GRACE, now),
         ).fetchall():
+            # The same runner can reclaim this attempt. Its old process must not be
+            # able to finish the replacement with a late result or refusal.
+            replacement = _new_id()
             db.execute(
-                "UPDATE flow_checks SET state = 'queued', runner_id = NULL, claimed_at = NULL WHERE id = ?",
-                (check["id"],),
+                "UPDATE flow_checks SET id = ?, state = 'queued', runner_id = NULL, claimed_at = NULL"
+                " WHERE id = ?",
+                (replacement, check["id"]),
             )
             _event(
                 store,
@@ -1167,6 +1171,7 @@ def sweep(store: Store) -> int:
                 {
                     "check_id": check["id"],
                     "step_id": check["step_id"],
+                    "replacement_check_id": replacement,
                     "why": "its runner did not report in time",
                 },
             )

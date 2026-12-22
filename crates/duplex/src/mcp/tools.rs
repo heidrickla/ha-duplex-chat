@@ -552,12 +552,13 @@ fn echo(key: &str, view: &Value) -> Result {
 }
 
 fn bridge_task_delegate(server: &Server, args: &Map<String, Value>) -> Result {
-    let created = server.adapter()?.delegate(
+    let created = server.adapter()?.delegate_with_key(
         &text(args, "to"),
         &text(args, "task"),
         &text(args, "done_when"),
         opt(args, "parent_task_id").as_deref(),
         opt(args, "mode").as_deref(),
+        opt(args, "idempotency_key").as_deref(),
     )?;
     echo("task", &created)
 }
@@ -859,13 +860,14 @@ pub fn tools() -> Vec<Tool> {
             "bridge_task_delegate",
             "Hand a task to another session (`to`: its title or id) and say when it is done. It reports back with a \
              result you read through bridge_task_status. Pass parent_task_id when you are working a task yourself and \
-             split it.",
+             split it. Set idempotency_key once for this delegation and reuse it with the same arguments if the reply is lost.",
             vec![
                 ("to", string(500, true)),
                 ("task", string(20_000, true)),
                 ("done_when", string(2_000, true)),
                 ("parent_task_id", string(100, false)),
                 ("mode", choice(SEND_MODES, false)),
+                ("idempotency_key", string(200, false)),
             ],
             bridge_task_delegate,
             false,

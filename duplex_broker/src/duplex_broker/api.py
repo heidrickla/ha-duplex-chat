@@ -25,14 +25,14 @@ from contextlib import asynccontextmanager
 from dataclasses import asdict, dataclass, field
 from importlib import resources
 from pathlib import Path
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, Self
 
 from fastapi import Depends, FastAPI, Query, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from . import __version__, flows, flows_api, handoffs, resume, runtime, search, spawns, tasks, waker
+from . import __version__, connect, flows, flows_api, handoffs, resume, runtime, search, spawns, tasks, waker
 from .assist import DEFAULT_URL as ASSIST_URL
 from .assist import AssistClient
 from .connector import Connector, Resolve, Send, Unauthorized, admit, foreign_origin
@@ -158,6 +158,10 @@ class Settings:
     connector_send: Send | None = None  # test doubles for the webhook POST, its challenge and DNS
     connector_challenge: Any = None
     connector_resolve: Resolve | None = None
+    # Connecting a computer (connect.py): where the duplex program's releases are, and a test double for the
+    # Supervisor, which knows the published port and Home Assistant's addresses.
+    releases_url: str = "https://github.com/heidrickla/ha-duplex-chat/releases/download"
+    supervisor: connect.Supervisor | None = None
     # Runtime breaches (runtime.py): the workspace folder of each provider's orchestrator sessions, which a
     # breach of the other runtime is flagged to first, and where the adapter's source is named in a flag.
     breach_orchestrators: dict[str, str] = field(default_factory=dict)
@@ -269,11 +273,19 @@ class ServiceNoticeIn(BaseModel):
 
 
 class ServiceRequestIn(BaseModel):
-    """A request a service needs a session to act on: `to` is the session's id or its title as typed."""
+    """A service request addressed by an exact binding ID or by the legacy name lookup."""
 
-    to: str = Field(min_length=1, max_length=200)
+    to: str | None = Field(default=None, min_length=1, max_length=200)
+    binding_id: str | None = Field(default=None, min_length=1, max_length=100)
     client_message_id: str = Field(min_length=1, max_length=200)
     text: str = Field(min_length=1, max_length=500)
+
+    @model_validator(mode="after")
+    def one_address(self) -> Self:
+        fields = self.model_fields_set & {"to", "binding_id"}
+        if len(fields) != 1 or (self.to is None and self.binding_id is None):
+            raise ValueError("supply exactly one of to or binding_id")
+        return self
 
 
 class RecoverIn(BaseModel):
@@ -389,6 +401,10 @@ class TaskIn(BaseModel):
     done_when: str = Field(min_length=1, max_length=2000)
     parent_task_id: str | None = Field(default=None, max_length=100)
     mode: SendMode = "auto"
+
+
+class KeyedTaskIn(TaskIn):
+    idempotency_key: str = Field(min_length=1, max_length=200, pattern=r"\S")
 
 
 class CancelIn(BaseModel):
@@ -528,6 +544,16 @@ class Hub:
 
     def watching(self, binding_id: str) -> bool:
         return bool(self._nudges.get(binding_id))
+
+    def wake(self, binding_ids: Sequence[str]) -> None:
+        """Has each open stream of these sessions look again, from any thread."""
+
+        def nudge() -> None:
+            for binding_id in binding_ids:
+                for stream in self._nudges.get(binding_id, ()):
+                    stream.set()
+
+        self._loop.call_soon_threadsafe(nudge)
 
     def on_events(self, events: Sequence[Event]) -> None:
         self._loop.call_soon_threadsafe(self._fanout, list(events))
@@ -1006,8 +1032,14 @@ def create_app(store: Store, settings: Settings) -> FastAPI:
         with it, delivered and woken for like any message. The session's reply there is the answer. A repeated
         client_message_id wakes nobody again and answers with the first request, its state and its answer."""
         require_service(name, request)
+        address = body.binding_id if body.binding_id is not None else body.to
+        assert address is not None
         record, created = store.post_request(
-            name, body.to, body.client_message_id, f"[{name} request] " + " ".join(body.text.split())
+            name,
+            address,
+            body.client_message_id,
+            f"[{name} request] " + " ".join(body.text.split()),
+            exact_binding=body.binding_id is not None,
         )
         response.status_code = 201 if created else 200
         return record
@@ -1360,22 +1392,35 @@ def create_app(store: Store, settings: Settings) -> FastAPI:
             while True:
                 polled_at[binding.id] = time.time()
                 binding = await run_in_threadpool(store.note_binding_contact, binding)
+                kind = "nudge"
                 try:
                     await asyncio.wait_for(nudge.wait(), timeout=settings.stream_ping)
                 except TimeoutError:
-                    await ws.send_json({"type": "ping"})
-                    continue
+                    kind = "ping"
                 nudge.clear()
-                await ws.send_json({"type": "nudge"})
+                if await run_in_threadpool(store.is_released, binding.id):
+                    await ws.send_json({"type": "error", "error": "forbidden", "detail": "access ended"})
+                    await ws.close(code=4401)
+                    return
+                await ws.send_json({"type": kind})
         except (WebSocketDisconnect, RuntimeError):
             pass
         finally:
             hub.unwatch(binding.id, nudge)
 
-    def require_enrollment(request: Request) -> None:
+    def connected_computer(request: Request) -> str | None:
+        """The id of the connected computer whose token the request carries."""
+        return store.computer_of(request.headers.get("authorization", "").removeprefix("Bearer "))
+
+    def require_enrollment(request: Request) -> str | None:
+        """The option's token, or a connected computer's own; answers that computer's id."""
         header = request.headers.get("authorization", "")
-        if not settings.enrollment_token or not _same(header, f"Bearer {settings.enrollment_token}"):
+        if settings.enrollment_token and _same(header, f"Bearer {settings.enrollment_token}"):
+            return None
+        computer = connected_computer(request)
+        if computer is None:
             raise Unauthenticated("enrollment token required")
+        return computer
 
     @app.post("/api/adapter/register", status_code=201)
     def register(body: RegisterIn, request: Request) -> dict[str, Any]:
@@ -1384,8 +1429,9 @@ def create_app(store: Store, settings: Settings) -> FastAPI:
         spawn = (
             spawns.for_token(store, header.removeprefix("Bearer ")) if header.startswith("Bearer ") else None
         )
+        computer = None
         if spawn is None:
-            require_enrollment(request)
+            computer = require_enrollment(request)
         else:
             spawns.check_registration(spawn, body.provider, body.native_id)
         contract = body.adapter.contract if body.adapter else {}
@@ -1401,6 +1447,7 @@ def create_app(store: Store, settings: Settings) -> FastAPI:
             if body.adapter
             else None,
             identity=declared(request.headers),
+            computer_id=computer,
             then=lambda db, previous, new: breaches.registered(db, previous, new, contract),
         )
         tasks.sync_observed(store, binding.id)  # registration resets the turn state a wait was read from
@@ -1639,6 +1686,22 @@ def create_app(store: Store, settings: Settings) -> FastAPI:
             store, binding, body.to, body.task, body.done_when, body.parent_task_id, body.mode
         )
 
+    @app.post("/api/adapter/tasks/keyed", status_code=201)
+    def adapter_task_create_keyed(body: KeyedTaskIn, binding: Adapter, response: Response) -> dict[str, Any]:
+        task, created = tasks.post_task(
+            store,
+            binding,
+            body.to,
+            body.task,
+            body.done_when,
+            body.parent_task_id,
+            body.mode,
+            body.idempotency_key,
+        )
+        if not created:
+            response.status_code = 200
+        return task
+
     @app.get("/api/adapter/tasks")
     def adapter_tasks(
         binding: Adapter,
@@ -1784,6 +1847,19 @@ def create_app(store: Store, settings: Settings) -> FastAPI:
         device_bearer=_device_bearer,
         declared=declared,
         same=_same,
+    )
+    get = settings.supervisor
+    if get is None and settings.model_assist_token:
+        get = connect.supervisor(settings.model_assist_token)
+    connect.mount(
+        app,
+        store,
+        user=user,
+        computer=connected_computer,
+        network=connect.Network(get),
+        releases=settings.releases_url.rstrip("/"),
+        polled_at=polled_at.get,
+        wake=lambda sessions: app.state.hub.wake(sessions),
     )
     app.state.readiness = readiness
     app.state.connector = connector

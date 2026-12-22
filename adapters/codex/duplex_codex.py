@@ -248,7 +248,7 @@ class Broker:
         self.enrollment_token = enrollment_token
 
     def _call(self, method: str, path: str, body: Any, bearer: str, orch: str) -> Any:
-        # The declared identity (ha-management docs/identity-checkout.md): this process runs outside the
+        # The declared identity (`Estate-*` headers): this process runs outside the
         # agent's process tree, so it names its client and the thread a call is for itself.
         declared = {"estate-client": "codex", **({"estate-orch": orch} if orch else {})}
         request = urllib.request.Request(
@@ -636,7 +636,7 @@ class CodexAdapter:
     def _turn_text(thread: ManagedThread, message: dict[str, Any], conversation: dict[str, Any]) -> str:
         """The text a message becomes in a turn, or Refused. The owner's messages, known by the owner's id,
         and the broker's own notices go in as sent. A service's request and a peer session's message go in
-        after a first line naming the sender as not the owner (Lewis, 2026-11-28: duplex working matters
+        after a first line naming the sender as not the owner (2026-11-28: duplex working matters
         more than the proper fix for now); the turn still runs with workspace-write and no approvals.
         Another user's text never becomes a turn, and no request is taken from a broker below SERVICE_FLOOR
         or one that names no owner."""

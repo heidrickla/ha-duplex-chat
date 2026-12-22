@@ -1288,6 +1288,81 @@ fn an_archive_notice_and_other_mail_have_separate_reply_rules() {
 
 #[test]
 #[ignore = "needs the real broker: DUPLEX_BROKER_PYTHON"]
+fn a_keyed_mcp_delegation_retries_a_lost_reply_without_a_second_assignment() {
+    use duplex_adapter::mcp::{
+        handle,
+        tools::{Server, tools},
+    };
+
+    let h = harness("keyed-delegation", claude());
+    h.adapter.register().unwrap();
+    call(
+        "POST",
+        &h.url("/api/adapter/register"),
+        ENROLL,
+        Some(json!({
+            "provider": "claude",
+            "native_id": "bbfe1f29-64cc-4afc-b9c1-dd5f52f1a000",
+            "title": "Worker",
+            "workspace": "/work",
+            "endpoint_ref": "test",
+            "capabilities": {"receive_messages": "verified", "send_modes": ["auto"], "tasks": true},
+        })),
+    );
+    let server = Server::new(json!({"host": "claude"}));
+    server.set(Arc::clone(&h.adapter));
+    let listed = tools();
+    let invoke = |id, method, params| {
+        handle(
+            &server,
+            &listed,
+            &json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}),
+        )
+        .unwrap()
+    };
+    let schema = invoke(1, "tools/list", json!({}));
+    let delegation = schema["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["name"] == "bridge_task_delegate")
+        .unwrap();
+    assert_eq!(
+        delegation["inputSchema"]["properties"]["idempotency_key"]["type"],
+        "string"
+    );
+
+    let arguments = json!({
+        "to": "Worker", "task": "Find the result", "done_when": "Result found", "idempotency_key": "result-1",
+    });
+    let send = |id, arguments| {
+        invoke(
+            id,
+            "tools/call",
+            json!({"name": "bridge_task_delegate", "arguments": arguments}),
+        )
+    };
+    assert_eq!(send(2, arguments.clone())["result"]["isError"], false);
+    let before = call("GET", &h.url("/api/tasks?open=0"), &h.owner, None);
+
+    let replay = send(3, arguments.clone());
+    assert_eq!(replay["result"]["isError"], false, "{replay}");
+    let answer: Value =
+        serde_json::from_str(replay["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        answer["task"]["id"].as_str().unwrap().replace('-', ""),
+        before[0]["id"]
+    );
+    let mut conflict = arguments;
+    conflict["done_when"] = json!("Different result");
+    assert_eq!(send(4, conflict)["result"]["isError"], true);
+    let after = call("GET", &h.url("/api/tasks?open=0"), &h.owner, None);
+    assert_eq!(before, after);
+    assert_eq!(after.as_array().unwrap().len(), 1);
+}
+
+#[test]
+#[ignore = "needs the real broker: DUPLEX_BROKER_PYTHON"]
 fn a_live_codex_listener_can_read_and_reply_without_a_desktop_queue_turn() {
     use duplex_adapter::mcp::{
         handle,

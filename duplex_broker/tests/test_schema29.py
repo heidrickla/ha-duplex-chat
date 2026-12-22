@@ -33,8 +33,8 @@ def test_the_schema_22_list_is_frozen_and_the_registry_is_widened() -> None:
     assert store_module.WIDEN[22] == (store_module.V14_PROVIDERS, V22)
     assert store_module.WIDEN[29] == (V22, PROVIDER_SQL)
     assert all(repr(n) in PROVIDER_SQL for n in (*OLD, *NEW, "model", "broker", "chatgpt"))
-    assert store_module.SCHEMA_VERSION == 29
-    assert {27, 28, 29} <= set(store_module.MIGRATIONS)
+    assert store_module.SCHEMA_VERSION == 31
+    assert {27, 28, 29, 30, 31} <= set(store_module.MIGRATIONS)
     assert set(NEW) <= set(ADAPTER_PROVIDERS) and set(NEW) <= set(get_args(Provider))
     assert {"antigravity", *NEW} == PULL_PROVIDERS
     assert {"claude", "codex"} == store_module.ORCHESTRATOR_PROVIDERS
@@ -64,7 +64,7 @@ def test_a_schema_26_database_migrates_keeps_its_rows_and_takes_each_new_provide
             with pytest.raises(Exception, match=r"CHECK|provider|constraint"):
                 store.register_binding(provider("grok"), "n-grok", "grok", "/w", "e", {})
     with closing(Store(path, owner="owner")) as upgraded:
-        assert upgraded.schema == 29
+        assert upgraded.schema == store_module.SCHEMA_VERSION
         with upgraded._read() as db:
             rows = {r["provider"]: r["id"] for r in db.execute("SELECT id, provider FROM session_bindings")}
             assert rows == ids
@@ -80,7 +80,7 @@ def test_a_schema_26_database_migrates_keeps_its_rows_and_takes_each_new_provide
 
 def test_a_fresh_database_takes_each_new_provider() -> None:
     with closing(Store(":memory:")) as store:
-        assert store.schema == 29
+        assert store.schema == store_module.SCHEMA_VERSION
         for name in NEW:
             binding, _ = store.register_binding(provider(name), f"n-{name}", f"new {name}", "/w", "e", {})
             assert binding.provider == name

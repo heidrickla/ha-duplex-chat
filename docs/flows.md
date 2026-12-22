@@ -79,6 +79,8 @@ Starting a run checks its inputs, creates the group `Flow: <name>` owned by the 
 
 A step is `pending`, `running`, `checking` (a task reported done whose checks run), `waiting` (a gate), `passed`, `failed` or `cancelled`. The first step that fails ends the run `failed` with that step's reason; the run is `done` when every step has passed. The owner can cancel a run, which cancels its live tasks and queued checks.
 
+The Flows panel shows the current check attempt as `Queued for` its host until a runner claims it, then as `Running on` that host. The summary shows a task's initial assignee when the assignment is recorded in the step. Details retain the check history.
+
 A task step is a delegated task (Delegated tasks in duplex_broker/DOCS.md) whose requester is the broker. The assignee gets the ordinary `task_assigned` notice and works with the task tools, but no session can cancel a flow's task; only the owner can, which fails the step. When the assignee reports done, the task's checks are queued. If one fails and attempts remain, the task goes back to `working` and the assignee gets a `task_rework` notice with the check, its exit and the end of its output, and the next attempt's checks run on the next report. On the last attempt a failed check fails the step. A task reported failed fails its step at once.
 
 A gate waits, and the owner is told in the broker's notices to the owner. The owner approves or rejects it with an optional note; a rejection fails the run.

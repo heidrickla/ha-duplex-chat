@@ -172,6 +172,35 @@ def test_reads_and_keyed_writes_retry_but_an_unkeyed_write_does_not(stub: Stub) 
     assert len(stub.seen) == 5
 
 
+def test_task_retries_preserve_the_key_and_never_downgrade(stub: Stub) -> None:
+    agent = AgentClient(stub.url, TOKEN, retries=1)
+    stub.queue(503, {"detail": "restarting"})
+    stub.queue(200, {"id": "first"})
+    replay = agent.task_delegate(
+        "worker", "task", "done", parent_task_id="parent", mode="queue", idempotency_key="job"
+    )
+    assert replay["id"] == "first"
+    assert len(stub.seen) == 2 and stub.seen[0] == stub.seen[1]
+    assert stub.seen[0]["path"] == "/api/adapter/tasks/keyed"
+    assert stub.seen[0]["body"] == {
+        "to": "worker",
+        "task": "task",
+        "done_when": "done",
+        "parent_task_id": "parent",
+        "mode": "queue",
+        "idempotency_key": "job",
+    }
+    stub.queue(404, {"detail": "old broker"})
+    with pytest.raises(NotFoundError):
+        agent.task_delegate("worker", "task", "done", idempotency_key="other")
+    stub.queue(503, {"detail": "restarting"})
+    with pytest.raises(ServerError):
+        agent.task_delegate("worker", "task", "done")
+    assert len(stub.seen) == 4
+    assert stub.seen[-1]["path"] == "/api/adapter/tasks"
+    assert "idempotency_key" not in stub.seen[-1]["body"]
+
+
 def test_a_redirect_is_not_followed_so_the_token_stays_put(stub: Stub) -> None:
     stub.queue(302, None, Location="http://127.0.0.1:9/elsewhere")
     with pytest.raises(DuplexError) as caught:

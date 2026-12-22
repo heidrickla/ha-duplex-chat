@@ -67,7 +67,16 @@ export class ServiceClient {
    * session has, or two share, is an `InvalidError` with code `no_recipient`.
    */
   async request(to: string, text: string, options: { clientMessageId?: string } = {}): Promise<RequestRecord> {
-    const body = { to, client_message_id: options.clientMessageId ?? newMessageId(), text };
+    return this.#request({ to }, text, options.clientMessageId);
+  }
+
+  /** Send only to this exact binding. A missing ID never resolves to a session by title. */
+  async requestBinding(bindingId: string, text: string, options: { clientMessageId?: string } = {}): Promise<RequestRecord> {
+    return this.#request({ binding_id: bindingId }, text, options.clientMessageId);
+  }
+
+  async #request(address: { to: string } | { binding_id: string }, text: string, clientMessageId?: string): Promise<RequestRecord> {
+    const body = { ...address, client_message_id: clientMessageId ?? newMessageId(), text };
     const answer = await this.#http.request("POST", `${this.#root}/requests`, { body, idempotent: true });
     return record(expectDoc(answer, "request"), answer.status === 201);
   }

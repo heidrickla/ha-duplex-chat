@@ -98,6 +98,9 @@ button.small { padding: 2px var(--sp-2); }
 #chat-conv { display: grid; gap: var(--sp-2); }
 .filter-bar, .thread-nav, .page-nav { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-2); }
 .filter-bar input[type="search"], .thread-nav input[type="search"] { flex: 1 1 170px; width: auto; min-width: 0; }
+.command { display: grid; grid-template-columns: 1fr auto; gap: var(--sp-1) var(--sp-2); margin: var(--sp-3) 0; }
+.command label { grid-column: 1 / -1; color: var(--faint); font-size: var(--fs-md); }
+.command input { min-width: 0; width: 100%; font-family: var(--mono); }
 .filter-bar select, .thread-nav select { width: auto; max-width: 100%; }
 .date-field { display: inline-flex; flex-wrap: wrap; align-items: center; gap: var(--sp-1); font-size: var(--fs-md); color: var(--dim); }
 .date-field input { width: auto; min-width: 0; }
@@ -138,6 +141,7 @@ button.small { padding: 2px var(--sp-2); }
 mark { color: var(--text); background: rgba(var(--cyan-rgb), .22); border-radius: 2px; }
 .handoff-summary { display: flex; flex-wrap: wrap; gap: var(--sp-2); margin-block: var(--sp-2); }
 .status-label { letter-spacing: normal; text-transform: none; white-space: normal; }
+#flow-run-list .status-label { min-width: 0; overflow-wrap: anywhere; }
 .badge.skipped { color: var(--dim); background: repeating-linear-gradient(135deg, transparent 0 3px, rgba(var(--dim-rgb), .12) 3px 6px); }
 .bubble .to { color: var(--faint); font-size: var(--fs-md); margin-top: var(--sp-1); }
 .dels .badge, .cm .badge { display: inline-flex; gap: 5px; align-items: center; flex-wrap: wrap; white-space: normal; max-width: 100%; }
@@ -218,6 +222,7 @@ mark { color: var(--text); background: rgba(var(--cyan-rgb), .22); border-radius
     <button type="button" id="tab-tasks" role="tab" aria-controls="view-tasks" data-tab="tasks">Tasks</button>
     <button type="button" id="tab-flows" role="tab" aria-controls="view-flows" data-tab="flows">Flows</button>
     <button type="button" id="tab-status" role="tab" aria-controls="view-status" data-tab="status">Activity</button>
+    <button type="button" id="tab-computers" role="tab" aria-controls="view-computers" data-tab="computers">Computers</button>
     <button type="button" id="tab-system" role="tab" aria-controls="view-system" data-tab="system">System</button>
   </div>
 
@@ -425,6 +430,30 @@ mark { color: var(--text); background: rgba(var(--cyan-rgb), .22); border-radius
       </section>
     </div>
 
+    <div class="view" id="view-computers" role="tabpanel" aria-labelledby="tab-computers" hidden>
+      <section class="card" aria-labelledby="con-title">
+        <h2 id="con-title"><i></i>Connect a computer</h2>
+        <p id="con-port-off" class="t-bad" hidden>Port 8790 is turned off, so no computer can reach Duplex. Give it a port on the app's Configuration tab, under Network, then restart the app.</p>
+        <p id="con-step"></p>
+        <div id="con-commands"></div>
+        <form class="command" id="con-form">
+          <label for="con-address">Home Assistant's address on your network</label>
+          <input id="con-address" autocomplete="off" spellcheck="false" maxlength="300" required>
+          <button type="submit" id="con-new">Get the command</button>
+        </form>
+      </section>
+      <section class="card" aria-labelledby="com-title">
+        <h2 id="com-title"><i></i>Computers</h2>
+        <div class="tw tablewrap"><table id="com-table"></table></div>
+        <p class="sub">Disconnect ends the access of that computer and its sessions at once. No conversation is deleted. A computer set up by hand with the enrollment token is not listed.</p>
+      </section>
+      <section class="card" aria-labelledby="dis-title">
+        <h2 id="dis-title"><i></i>Disconnect on the computer</h2>
+        <p>This ends the computer's access and takes out of its settings exactly what was added.</p>
+        <div id="dis-commands"></div>
+      </section>
+    </div>
+
     <div class="view" id="view-sessions" role="tabpanel" aria-labelledby="tab-sessions" hidden>
       <section class="card" aria-labelledby="sess-title">
         <h2 id="sess-title"><i></i>Sessions</h2>
@@ -591,6 +620,9 @@ const ROUTES = {
   approveSpawn: ["POST", "api/spawns/{id}/approve"],
   releaseSpawn: ["POST", "api/spawns/{id}/release"],
   subscriptions: ["GET", "api/subscriptions"],
+  computers: ["GET", "api/computers"],
+  computerCommand: ["POST", "api/computers/command"],
+  disconnectComputer: ["DELETE", "api/computers/{id}"],
   devices: ["GET", "api/devices"],
   device: ["POST", "api/devices/{id}/{switch}"],
   orchestratorRole: ["GET", "api/roles/ha-management-orchestrator"],
@@ -1339,7 +1371,7 @@ async function loadSession() {
 }
 
 // ---------------------------------------------------------------- tabs
-const TABS = ["chat", "sessions", "tasks", "flows", "status", "system"];
+const TABS = ["chat", "sessions", "tasks", "flows", "status", "computers", "system"];
 function applyTab() {
   for (const t of TABS) $("view-" + t).hidden = t !== state.tab;
   for (const b of $("tabs").querySelectorAll("button")) {
@@ -1360,6 +1392,7 @@ async function refreshTab(quiet) {
   else if (state.tab === "sessions") renderSessions();
   else if (state.tab === "tasks") await refreshTasks(quiet);
   else if (state.tab === "flows") await refreshFlows(quiet);
+  else if (state.tab === "computers") await refreshComputers(quiet);
   else if (state.tab === "system") await refreshSystem(quiet);
   else renderAll();
 }
@@ -2250,6 +2283,14 @@ const FLOW_STATE = {
   approved: ["Approved", "ok"], rejected: ["Rejected", "bad"], retired: ["Retired", "unk"], revoked: ["Revoked", "bad"],
 };
 function flowState(s) { return FLOW_STATE[s] || [s, "unk"]; }
+function flowStepState(step, checks) {
+  if (step.kind === "check" && step.state === "running") {
+    const check = checks?.find((check) => check.step_id === step.id && check.attempt === step.attempt);
+    if (check?.state === "queued") return ["Queued for " + check.host, "dependency"];
+    if (check?.state === "running") return ["Running on " + check.host, "in-progress"];
+  }
+  return flowState(step.state);
+}
 const flowsView = { open: 1, runs: [], defs: [], runners: [], devices: [], shown: new Map(), sources: new Map(), request: 0, signature: "" };
 async function refreshFlows(quiet) {
   const request = ++flowsView.request;
@@ -2277,8 +2318,11 @@ function flowRunNode(r) {
   box.appendChild(head);
   const steps = html("div", null, "tm");
   for (const s of r.steps) {
-    const [sl, sc] = flowState(s.state);
-    steps.appendChild(statusLabel(s.id + ": " + sl + (s.attempt > 1 ? " (attempt " + s.attempt + ")" : ""), sc));
+    const [sl, sc] = flowStepState(s, r.checks);
+    const attempt = s.attempt > 1 ? " (attempt " + s.attempt + ")" : "";
+    const assignment = s.kind === "task" && s.state === "running" && s.detail?.startsWith("to ")
+      ? " · initially assigned to " + s.detail.slice(3) : "";
+    steps.appendChild(statusLabel(s.id + ": " + sl + attempt + assignment, sc));
     if (s.kind === "gate" && s.state === "waiting") {
       steps.appendChild(keyed(button("Approve " + s.id, () => flowAction(() => call("flowGate", { id: r.id, step: s.id, body: { decision: "approve" } }), "Gate approved"), "small primary"), r.id + "-gate-yes"));
       steps.appendChild(keyed(button("Reject", () => {
@@ -2406,12 +2450,16 @@ $("flow-runner-form").addEventListener("submit", async (ev) => {
 
 // ---------------------------------------------------------------- tasks
 const TASK_STATUS = {
-  working: ["In progress", "in-progress"],
+  assignment_unread: ["Assignment unread", "dependency"],
+  working: ["Open", "in-progress"],
   waiting_for_children: ["Waiting for child tasks", "dependency"],
   result_available: ["Completed", "ok"],
   failed: ["Failed", "bad"],
   cancelled: ["Cancelled", "unk"],
 };
+function taskStatus(t) {
+  return t.status === "working" && t.assignment_read_at === null ? "assignment_unread" : t.status;
+}
 function taskState(status) { return TASK_STATUS[status] || [status.replace(/_/g, " "), "unk"]; }
 const tasks = { open: 1, list: [], shown: new Map(), request: 0, signature: "" };
 async function refreshTasks(quiet) {
@@ -2432,12 +2480,13 @@ function taskNode(t) {
   const head = html("div", null, "row");
   const title = t.task.split(/\s+/).join(" ").trim();
   head.appendChild(html("div", title.length > 190 ? title.slice(0, 187) + "…" : title, "grow tt"));
-  const [label, color] = taskState(t.status);
+  const [label, color] = taskState(taskStatus(t));
   head.appendChild(statusLabel(label, color));
   box.appendChild(head);
   const meta = html("div", null, "tm");
   meta.appendChild(html("span", "Assigned to " + t.assignee.title + " · Requester " + t.requester.title));
   meta.appendChild(html("span", "Updated " + whenIso(t.updated_at || t.ended_at || t.created_at)));
+  if (!t.ended_at && t.assignment_read_at) meta.appendChild(html("span", "Assignment read " + whenIso(t.assignment_read_at)));
   if (t.outcome && t.outcome !== "done") meta.appendChild(html("span", t.outcome));
   if (t.ended_at && !t.delivered_at && t.status !== "cancelled") meta.appendChild(statusLabel("Result unread", "working"));
   if (t.questions.length) meta.appendChild(html("span", t.questions.length + " open " + (t.questions.length === 1 ? "question" : "questions")));
@@ -2476,11 +2525,11 @@ function taskNode(t) {
 function renderTasks() {
   const box = $("task-list"), input = $("tasks-search"), filter = $("tasks-state");
   for (const b of $("tasks-scope").querySelectorAll("button")) b.setAttribute("aria-pressed", String(+b.dataset.open === tasks.open));
-  const statuses = new Set([...Object.keys(TASK_STATUS), ...tasks.list.map((t) => t.status)]);
+  const statuses = new Set([...Object.keys(TASK_STATUS), ...tasks.list.map(taskStatus)]);
   fillOptions(filter, [["", "All statuses"], ...[...statuses].map((status) => [status, taskState(status)[0]])]);
   const terms = searchTerms(input.value);
-  const list = tasks.list.filter((t) => (!filter.value || t.status === filter.value) && matchesTerms(terms, t.task, t.done_when,
-    t.requester.title, t.assignee.title, t.id, t.result, t.outcome, taskState(t.status)[0], ...t.questions.map((q) => q.text)));
+  const list = tasks.list.filter((t) => (!filter.value || taskStatus(t) === filter.value) && matchesTerms(terms, t.task, t.done_when,
+    t.requester.title, t.assignee.title, t.id, t.result, t.outcome, taskState(taskStatus(t))[0], ...t.questions.map((q) => q.text)));
   list.sort((a, b) => Date.parse(b.updated_at || b.created_at) - Date.parse(a.updated_at || a.created_at));
   updateText($("tasks-count"), list.length ? list.length + " tasks by last activity" : "No matching tasks");
   renderHandoffs();
@@ -2587,6 +2636,56 @@ $("spw-form").addEventListener("submit", async (event) => {
     notify("Worker requested", true);
     refreshSpawns();
   }
+});
+
+// ---------------------------------------------------------------- computers
+// One command to paste. Without a secure page there is no clipboard, so the text is selected and copied the old way.
+function commandLine(id, label, value) {
+  const box = html("div", null, "command"), name = html("label", label), field = document.createElement("input");
+  field.id = name.htmlFor = id;
+  field.readOnly = true;
+  field.value = value;
+  keyed(field, id);
+  field.addEventListener("focus", () => field.select());
+  const copy = keyed(button("Copy", async () => {
+    try { await navigator.clipboard.writeText(value); } catch (e) { field.select(); document.execCommand("copy"); copy.focus(); }
+    copy.textContent = "Copied";
+    setTimeout(() => { copy.textContent = "Copy"; }, 2000);
+  }), id + "-copy");
+  box.append(name, field, copy);
+  return box;
+}
+function fillCommands(box, id, lines) {
+  const key = JSON.stringify(lines);
+  if (box.dataset.lines === key) return;
+  box.dataset.lines = key;
+  box.replaceChildren(...(lines ? [commandLine(id + "-shell", "Linux", lines.shell), commandLine(id + "-powershell", "Windows, in PowerShell", lines.powershell)] : []));
+}
+function renderComputers(page) {
+  $("con-port-off").hidden = !page.port_off;
+  updateText($("con-step"), page.connect
+    ? "Paste this on the computer. It shows what it will change and asks first. It works once, until " + new Date(page.until * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) + "."
+    : "One command connects Claude Code, Codex and the other agents on a computer to Duplex. Get it here, then paste it on that computer.");
+  fillCommands($("con-commands"), "con", page.connect);
+  fillCommands($("dis-commands"), "dis", page.disconnect);
+  updateText($("con-new"), page.connect ? "Get a new command" : "Get the command");
+  $("con-new").className = page.connect ? "" : "primary";
+  if (!$("con-address").value) $("con-address").value = page.address;
+  fillTable($("com-table"), ["Computer", "Connected", "Last seen", "Sessions", ""], page.computers.map((c) => [c.name, whenEpoch(c.connected_at), whenEpoch(c.last_seen_at), c.sessions, keyed(button("Disconnect", async () => {
+    if (!confirm("Disconnect " + c.name + "? Its sessions lose their access at once.")) return;
+    if (await act(async () => { await call("disconnectComputer", { id: c.id }); return true; })) refreshComputers();
+  }, "small"), "com-" + c.id)]), "No computer is connected with a command yet.");
+}
+async function refreshComputers(quiet) {
+  await act(async () => renderComputers(await call("computers")), quiet);
+}
+$("con-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  act(async () => {
+    const page = await call("computerCommand", { body: { address: $("con-address").value } });
+    $("con-address").value = page.address;
+    renderComputers(page);
+  });
 });
 
 async function refreshSystem(quiet) {

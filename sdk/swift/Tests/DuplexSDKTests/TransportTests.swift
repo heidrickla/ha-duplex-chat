@@ -77,6 +77,31 @@ struct TransportTests {
     }
 
     @Test(.enabled(if: brokerPython != nil || requireBroker))
+    func keyedTasksRetryWithTheSameInputsAndNeverDowngrade() async throws {
+        let stub = try StubProcess(python: #require(brokerPython))
+        defer { stub.stop() }
+        let options = ClientOptions(timeout: 5, retries: 1, backoff: 0.01)
+        let agent = try AgentClient(baseURL: stub.url, token: token, options: options)
+        let replay = try await agent.taskDelegate(
+            to: "worker", task: "task", doneWhen: "done", parentTaskId: "parent", mode: .queue, idempotencyKey: "job")
+        #expect(replay["id"].string == "first")
+        await expectError(.notFound) {
+            _ = try await agent.taskDelegate(to: "worker", task: "task", doneWhen: "done", idempotencyKey: "other")
+        }
+        await expectError(.server) { _ = try await agent.taskDelegate(to: "worker", task: "task", doneWhen: "done") }
+        let transport = try Transport(baseURL: stub.url, options: options)
+        let seen = try await transport.request("GET", "/seen", token: token)
+        let calls = try #require(seen.data["delegations"].array)
+        try #require(calls.count == 4)
+        let keyed: JSONValue = ["/api/adapter/tasks/keyed", [
+            "to": "worker", "task": "task", "done_when": "done", "parent_task_id": "parent",
+            "mode": "queue", "idempotency_key": "job",
+        ]]
+        #expect(calls[0] == keyed && calls[1] == keyed)
+        #expect(calls[3] == ["/api/adapter/tasks", ["to": "worker", "task": "task", "done_when": "done", "mode": "auto"]])
+    }
+
+    @Test(.enabled(if: brokerPython != nil || requireBroker))
     func redirectsAreNotFollowedRetriesRepeatSafeCallsAndEchoedTokensAreCut() async throws {
         let python = try #require(brokerPython)
         let stub = try StubProcess(python: python)

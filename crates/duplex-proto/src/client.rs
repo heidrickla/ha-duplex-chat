@@ -87,7 +87,7 @@ impl BrokerClient {
     }
 
     /// This client with the declared identity every call sends as `Estate-Client` and
-    /// `Estate-Orch` (ha-management docs/identity-checkout.md): the client (claude, codex,
+    /// `Estate-Orch`: the client (claude, codex,
     /// opencode, antigravity, host:<unit>) and the session it serves. The broker records it and
     /// checks nothing, so a value is only made header-safe, never refused.
     #[must_use]

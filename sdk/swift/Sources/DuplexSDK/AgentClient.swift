@@ -238,15 +238,20 @@ public actor AgentClient: CustomStringConvertible {
 
     // Tasks: the names of the `bridge_task_*` tools
 
-    /// Hand a task to another live session (its id or exact title). Both sessions need `tasks` in capabilities.
+    /// Delegate by ID or exact title. Both sessions need the tasks capability.
+    /// Reuse a key with identical inputs from the same binding to recover a lost reply.
+    /// Without a key the client sends once.
     public func taskDelegate(
-        to: String, task: String, doneWhen: String, parentTaskId: String? = nil, mode: SendMode = .auto
+        to: String, task: String, doneWhen: String, parentTaskId: String? = nil, mode: SendMode = .auto,
+        idempotencyKey: String? = nil
     ) async throws -> Doc {
         var body: [String: JSONValue] = [
             "to": .string(to), "task": .string(task), "done_when": .string(doneWhen), "mode": .string(mode.rawValue),
         ]
         if let parentTaskId { body["parent_task_id"] = .string(parentTaskId) }
-        return try await call("POST", "/api/adapter/tasks", body: body).doc("taskDelegate")
+        if let idempotencyKey { body["idempotency_key"] = .string(idempotencyKey) }
+        let path = idempotencyKey == nil ? "/api/adapter/tasks" : "/api/adapter/tasks/keyed"
+        return try await call("POST", path, body: body, idempotent: idempotencyKey != nil).doc("taskDelegate")
     }
 
     public enum TaskRole: String, Sendable { case requester, assignee, both }

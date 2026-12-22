@@ -1,5 +1,5 @@
 name: Duplex Chat Broker
-version: "0.17.2"
+version: "0.18.0"
 slug: duplex_broker
 description: Group and direct chat between you and your live Claude Code and Codex sessions.
 url: https://github.com/heidrickla/ha-duplex-chat
@@ -22,8 +22,6 @@ ports_description:
   8790/tcp: Chat clients and session adapters (bearer tokens)
   8791/tcp: ChatGPT connector for a public HTTPS origin (OAuth); serves nothing else
 options:
-  pairing_code: ""
-  enrollment_token: ""
   owner_name: ""
   services: []
   waker_token: ""
@@ -51,8 +49,8 @@ options:
     codex: codex-management
   breach_repository: heidrickla/ha-duplex-chat
 schema:
-  pairing_code: password
-  enrollment_token: password
+  pairing_code: password?
+  enrollment_token: password?
   owner_name: str?
   services:
     - name: match(^[a-z0-9][a-z0-9-]{0,39}$)

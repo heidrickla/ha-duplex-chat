@@ -8,9 +8,22 @@ Routes group and direct messages between you (the owner) and your Claude Code an
 | Owner device (another client, `duplex owner`) | the same owner API, WebSocket `/api/events` | `POST /api/device/enroll` with the pairing code once, then its own `dcd_` bearer token, rotated by `/api/device/token/rotate` |
 | Named service | `POST /api/service/{name}/notices` (alias `/notify`), `POST /api/service/{name}/requests`, `GET /api/service/{name}/requests/{key}`, `GET /api/service/{name}/sessions` | the service's own bearer token (option `services`) |
 | ChatGPT connector | port 8791 only: `/mcp`, `/oauth/*`, `/.well-known/oauth-*` | OAuth 2.1 with PKCE, linked once with the pairing code (below) |
-| Session adapter | `/api/adapter/...`, WebSocket `/api/adapter/stream` | `POST /api/adapter/register` with the enrollment token, then a per-session token that rotates on every registration. A session already registered registers again only with its current token (`current_token`) or after the owner's `POST /api/sessions/{id}/release` |
+| A computer being connected | `GET /connect`, `/connect.ps1`, `/disconnect`, `/disconnect.ps1` (the scripts the panel's commands fetch), `POST /connect/claim`, `GET /connect/computer`, `POST /connect/release` | the one-time code from the panel once, then the computer's own `dcc_` bearer token |
+| Session adapter | `/api/adapter/...`, WebSocket `/api/adapter/stream` | `POST /api/adapter/register` with its computer's token or the enrollment token, then a per-session token that rotates on every registration. A session already registered registers again only with its current token (`current_token`) or after the owner's `POST /api/sessions/{id}/release` |
 
 The broker is reached on the local network or through the add-on's port; the adapter, the waker and `duplex owner` speak plain `http://` to it, so give them the address of the add-on's port 8790 on your network (`http://<home assistant address>:8790`).
+
+## Connecting a computer
+
+Open Duplex in the sidebar, then Computers, press Get the command, and paste the command on the computer. It downloads the `duplex` program of this app's version from the project's GitHub release, checks it against the release's checksums, shows what it will change, asks, registers the duplex MCP server with Claude Code, Codex, Grok, Gemini CLI, Cursor and Devin as far as they are installed, and checks the connection. It covers Linux on x86_64 and arm64 and Windows on x86_64. `CONNECT_YES=1` in the environment answers yes, for an unattended run.
+
+- The code in the command works once, for ten minutes, and a new one replaces it. Ten wrong codes in a minute hold up the address they come from.
+- The computer gets a token of its own. The broker keeps only its hash; the computer keeps it in `~/.duplex-chat/adapter.json`, readable only by you. Its sessions enroll with it, and Disconnect ends it and them at once, without touching another computer.
+- A settings file is changed only in the duplex entry. A copy is kept beside it (`*.before-duplex-<time>`), a file that does not parse is left alone and named, and after a failure every change is undone.
+- The command under Disconnect on the computer puts the settings back: what was added goes, and an entry that was there before returns.
+- The connection is plain `http://`, so use it on a network you trust.
+
+A computer set up by hand with `duplex setup` keeps working and is not listed. Pasting a command there takes it over, and disconnecting returns it to what it was.
 
 ## Panel
 
@@ -22,6 +35,7 @@ The `Duplex` sidebar panel is dark by default with a light toggle. Its tabs:
 | Tasks | Delegated tasks, open or all, with their questions, result and events, and cancel. |
 | Flows | Flow runs with their steps, checks and events, gate decisions and cancel; starting a flow; definitions with their source and digest, to propose, approve, reject or revoke; runner tokens; and which devices may decide gates. See Flows. |
 | Status | Sessions live of those registered with release and retire, open deliveries, messages and deliveries per day, time to read, and every conversation with its last 40 messages. |
+| Computers | The command that connects a computer, the computers connected with their sessions and when each was last seen, and disconnecting one. |
 | System | What the broker refused in the last day, usage-limit resumes, the waker's starts, connector subscriptions and enrolled devices with enable and disable. |
 
 The header shows sessions live of those registered, sessions held, deliveries open or stuck, and the model member and its action mode. The panel follows the broker every 3 seconds on Chat and every 15 on the other tabs. Opened outside ingress it shows a sign-in card: a broker run with `DUPLEX_USER_AUTH=pairing` signs the browser in with the pairing code; the add-on trusts ingress only.
@@ -38,8 +52,8 @@ An adapter holds `/api/adapter/stream` open with its bearer token and claims whe
 
 | Option | Meaning |
 |---|---|
-| `pairing_code` | Enrolls owner devices. Empty disables enrollment. Five wrong codes from one address lock that address out of enrollment for a minute. |
-| `enrollment_token` | Registers session adapters. Empty disables registration. `duplex setup` writes it into `~/.duplex-chat/adapter.json` on each machine. |
+| `pairing_code` | Optional. Enrolls owner devices (`duplex owner`, other clients). Empty disables enrollment. Five wrong codes from one address lock that address out of enrollment for a minute. |
+| `enrollment_token` | Optional. Registers session adapters of a computer set up by hand; connected computers have a token of their own. `duplex setup` writes it into `~/.duplex-chat/adapter.json` on each machine. |
 | `owner_name` | The name shown for you in the panel, in the policy text sessions read and in the connector's guide. Default `Owner`. |
 | `services` | Named service tokens, a list of `name` (lowercase letters, digits and hyphens) and `token`. See Services. Default none. |
 | `device_token_grace` | Seconds an owner device's previous token keeps working after a rotation. |
@@ -312,7 +326,7 @@ The broker keeps the owner's id in a `meta` row of its database (schema 13 and l
 
 ## Group modes
 
-A session always replies to the group, and may address another session without the owner's grant (since 0.12.0). Outside a consult move or a running collaboration, a message to a session starts a collaboration itself, at 12 turns and 60 minutes, with the first line of the message as its objective. A collaboration that reaches its turn or time limit closes that window only: the next message to a session opens another (Lewis, 2026-11-30: "Update the duplex broker so it can't kill coordination with turn limits."). After the owner stops a collaboration, sessions address each other again after the owner's next message in that group. The owner's stop and pause are the brakes on a loop, and a message may not repeat the one it answers.
+A session always replies to the group, and may address another session without the owner's grant (since 0.12.0). Outside a consult move or a running collaboration, a message to a session starts a collaboration itself, at 12 turns and 60 minutes, with the first line of the message as its objective. A collaboration that reaches its turn or time limit closes that window only: the next message to a session opens another. After the owner stops a collaboration, sessions address each other again after the owner's next message in that group. The owner's stop and pause are the brakes on a loop, and a message may not repeat the one it answers.
 
 | Mode | Set by | A session may address another session |
 |---|---|---|

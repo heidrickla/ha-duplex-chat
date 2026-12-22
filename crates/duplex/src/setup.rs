@@ -5,13 +5,17 @@
 //! MCP client, so it is only reported.
 
 use crate::identity::{default_codex_argv, default_home};
+use crate::settings;
 use duplex_proto::BrokerClient;
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
+
+/// What Cursor still needs after its file names the server.
+pub const CURSOR_NOTE: &str = "; Cursor loads it once approved: run `cursor-agent mcp enable duplex` in the project, or start with --approve-mcps";
 
 pub const USAGE: &str = "\
 duplex setup --broker <url> [--enrollment-token <token>] [--poll-seconds <n>] [--no-claude] [--no-codex]
@@ -253,50 +257,21 @@ pub fn mcp_entry(runtime: &str, exe: &Path) -> Value {
 }
 
 /// Puts `entry` as `mcpServers.duplex` in the JSON file at `path`, replacing only an earlier
-/// `duplex` entry: every other key and server stays as it was, in its order. A file that is
-/// not a JSON object (one with comments, say) is left alone and named, for a hand edit. The
-/// file is replaced whole through a temporary file beside it, keeping its permissions.
+/// `duplex` entry: every other byte stays as it was. A file that is not a plain JSON object (one
+/// with comments, say) is left alone and named, for a hand edit.
 pub fn merge_mcp_entry(path: &Path, entry: &Value) -> Result<(), String> {
-    let mut doc: Map<String, Value> = match std::fs::read_to_string(path) {
-        Ok(text) if text.trim().is_empty() => Map::new(),
-        Ok(text) => match serde_json::from_str::<Value>(&text) {
-            Ok(Value::Object(doc)) => doc,
-            _ => {
-                return Err(format!(
-                    "{} is not a plain JSON object; add mcpServers.duplex = {entry} by hand",
-                    path.display()
-                ));
-            }
-        },
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Map::new(),
-        Err(e) => return Err(format!("cannot read {}: {}", path.display(), e.kind())),
+    let text = settings::read(path)?;
+    let file = settings::JsonFile {
+        path,
+        comments: false,
     };
-    let servers = doc
-        .entry("mcpServers")
-        .or_insert_with(|| Value::Object(Map::new()));
-    let Value::Object(servers) = servers else {
-        return Err(format!(
-            "{}: mcpServers is not an object; add the duplex entry by hand",
-            path.display()
-        ));
-    };
-    servers.insert("duplex".to_owned(), entry.clone());
-    let text = serde_json::to_string_pretty(&Value::Object(doc)).map_err(|e| e.to_string())? + "\n";
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)
-            .map_err(|e| format!("cannot create {}: {}", dir.display(), e.kind()))?;
+    let after = file
+        .set(text.as_deref(), &["mcpServers", "duplex"], entry)
+        .map_err(|e| format!("{e}; add mcpServers.duplex = {entry} by hand"))?;
+    if text.as_deref() == Some(after.as_str()) {
+        return Ok(());
     }
-    let fresh = path.with_extension("duplex-setup.tmp");
-    let written = std::fs::write(&fresh, text).and_then(|()| {
-        if let Ok(meta) = std::fs::metadata(path) {
-            std::fs::set_permissions(&fresh, meta.permissions())?;
-        }
-        std::fs::rename(&fresh, path)
-    });
-    written.map_err(|e| {
-        let _ = std::fs::remove_file(&fresh);
-        format!("cannot write {}: {}", path.display(), e.kind())
-    })
+    settings::write(path, &after, false)
 }
 
 /// Registers `duplex mcp` in the MCP config file of runtime `name`, run as `program`, when it
@@ -389,7 +364,7 @@ pub fn run(
             "cursor-agent",
             &options.files.cursor,
             exe,
-            "; Cursor loads it once approved: run `cursor-agent mcp enable duplex` in the project, or start with --approve-mcps",
+            CURSOR_NOTE,
         )?;
     }
     if options.devin {

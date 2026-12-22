@@ -55,9 +55,19 @@ public struct ServiceClient: Sendable, CustomStringConvertible {
     /// `clientMessageId` and text answers with the first request instead of waking the session again. A name no live
     /// session has, or two share, is a `.invalid` error with code `no_recipient`.
     public func request(to: String, text: String, clientMessageId: String? = nil) async throws -> RequestRecord {
-        let body: JSONValue = [
-            "to": .string(to), "client_message_id": .string(clientMessageId ?? newMessageId()), "text": .string(text),
-        ]
+        try await postRequest(["to": .string(to)], text: text, clientMessageId: clientMessageId)
+    }
+
+    /// Send only to this exact binding. A missing ID never resolves to a session by title.
+    public func request(bindingId: String, text: String, clientMessageId: String? = nil) async throws -> RequestRecord {
+        try await postRequest(["binding_id": .string(bindingId)], text: text, clientMessageId: clientMessageId)
+    }
+
+    private func postRequest(_ address: [String: JSONValue], text: String, clientMessageId: String?) async throws -> RequestRecord {
+        var fields = address
+        fields["client_message_id"] = .string(clientMessageId ?? newMessageId())
+        fields["text"] = .string(text)
+        let body = JSONValue.object(fields)
         let answer = try await http.request("POST", "\(root)/requests", body: body, token: token, idempotent: true)
         return RequestRecord(try answer.doc("request"), created: answer.status == 201)
     }

@@ -1,7 +1,9 @@
 name: Release
 
 # A tag v<version> builds the duplex binary for Windows and for Linux on x86_64 and aarch64 (musl, one
-# static file), and duplex-opencode and duplex-waker for Windows, and attaches them to the release with their checksums.
+# static file), and duplex-opencode and duplex-waker for Windows, and publishes the release with them, their
+# checksums and the changelog section. The add-on's connect command downloads from the release of its own version,
+# so the tag goes out before main moves to the commit (docs/contribution-guide.md, Release).
 on:
   push:
     tags: ["v*"]
@@ -49,6 +51,7 @@ jobs:
         run: |
           version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
           test "v$version" = "$GITHUB_REF_NAME" || { echo "tag $GITHUB_REF_NAME is not v$version" >&2; exit 1; }
+          grep -qxF "version: \"$version\"" duplex_broker/config.yaml || { echo "the add-on is not at $version" >&2; exit 1; }
       # Bundled SQLite needs the target C compiler and musl headers.
       - name: Install the pinned Linux toolchain
         if: runner.os == 'Linux'
@@ -112,6 +115,7 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
           path: dist
@@ -120,10 +124,24 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          version="${GITHUB_REF_NAME#v}"
+          awk -v v="$version" '/^## /{p=($2==v); next} p' duplex_broker/CHANGELOG.md > notes.md
+          grep -q '^- ' notes.md || { echo "no changelog section for $version" >&2; exit 1; }
+          # shellcheck disable=SC2016 # the backquotes are Markdown
+          printf '\n%s\n' \
+            'The command on the Computers tab downloads and checks the right file by itself. For setting up by hand: `duplex` is the program for each computer, `duplex-opencode` and `duplex-waker` are the windowless Windows programs, and `SHA256SUMS` holds the checksums.' >> notes.md
           cd dist
-          sha256sum * > SHA256SUMS
+          # What the connect scripts and docs/manual-setup.md download, by name.
+          for file in \
+            duplex-x86_64-unknown-linux-musl.tar.gz duplex-aarch64-unknown-linux-musl.tar.gz \
+            duplex-x86_64-pc-windows-msvc.zip duplex-opencode-x86_64-pc-windows-msvc.zip \
+            duplex-waker-x86_64-pc-windows-msvc.zip
+          do
+            test -s "$file" || { echo "$file is missing" >&2; exit 1; }
+          done
+          sha256sum -- * > SHA256SUMS
           ls -l
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
             --title "$GITHUB_REF_NAME" \
-            --notes "Binaries for the duplex adapter, the Windows OpenCode adapter and the Windows waker. Changes: duplex_broker/CHANGELOG.md." \
-            *
+            --notes-file ../notes.md \
+            ./*

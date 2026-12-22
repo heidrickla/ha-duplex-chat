@@ -122,13 +122,15 @@ def test_requester_and_assignee_work_move_in_place_even_if_the_source_returns(
         root["id"],
         child["id"],
     }
-    assert tasks.get_task(store, successor, root["id"])["assignee"]["id"] == successor.id
+    inherited = tasks.get_task(store, successor, root["id"])
+    assert inherited["assignee"]["id"] == successor.id and inherited["assignment_read_at"] is None
     assert tasks.get_task(store, successor, child["id"])["requester"]["id"] == successor.id
 
     offers = receive(store, successor)
     assert sum("original owner mail" in offer.text for offer in offers) == 1
     assert len(offers) == 3
     assert counts(store) == {"queued": 0, "transferred": 0, "acknowledged": 3}
+    assert tasks.get_task(store, successor, root["id"])["assignment_read_at"] is not None
     assert receive(store, successor) == []
     assert store.deliveries_for(mail.message.id)[0].id == mail.deliveries[0].id
     assert store.deliveries_for(mail.message.id)[0].state == "queued"
@@ -510,6 +512,30 @@ def test_returning_requester_owns_new_work_after_expiry(store: Store, clock: Clo
     assert not store.binding_expired(store.get_binding(requester.id))
     assert handoffs.sweep(store) == 0
     assert tasks.get_task(store, requester, task["id"])["requester"]["id"] == requester.id
+
+
+def test_a_delegation_key_never_reveals_or_recreates_a_transferred_task(store: Store, clock: Clock) -> None:
+    _, requester_token = register(store, "requester")
+    worker, _ = register(store, "worker")
+    endpoint = "/api/adapter/tasks/keyed"
+    headers = {"authorization": f"Bearer {requester_token}"}
+    request = {"to": worker.id, "task": "work", "done_when": "done", "idempotency_key": "carry"}
+    with TestClient(create_app(store, Settings())) as client:
+        created = client.post(endpoint, json=request, headers=headers)
+        assert created.status_code == 201
+        tid = created.json()["id"]
+        clock.now += 6 * DAY
+        tasks.get_task(store, worker, tid)
+        clock.now += DAY + 1
+        assert client.post(endpoint, json=request, headers=headers).status_code == 409
+        target = elect(store, "target")
+        handoffs.sweep(store)
+        assert len(receive(store, target)) >= 1
+        assert tasks.get_task(store, target, tid)["requester"]["id"] == target.id
+        tasks.report(store, store.get_binding(worker.id), tid, "done", "successor's result")
+        replay = client.post(endpoint, json=request, headers=headers)
+        assert replay.status_code == 403 and "successor's result" not in replay.text
+        assert len(tasks.owner_tasks(store, False)) == 1
 
 
 def test_late_result_follows_the_current_offer_only(store: Store, clock: Clock) -> None:

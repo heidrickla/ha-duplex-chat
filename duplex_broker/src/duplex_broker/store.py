@@ -24,7 +24,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal, cast, get_args
 
-from .ids import match_sessions, reply_id, stored_id, title_problem, uses_name
+from .ids import SERVICE_NAME, match_sessions, reply_id, stored_id, title_problem, uses_name
 from .providers import ADAPTER_PROVIDERS as ADAPTER_PROVIDERS
 from .providers import PROVIDER_SQL, PULL_PROVIDERS
 from .providers import Provider as Provider
@@ -55,6 +55,7 @@ HOLDS_QUEUE = ("busy", "waiting")
 # reach one.
 WAITING_FOR = re.compile(r"[a-z][a-z0-9_]{0,39}\Z")
 DEVICE_TOKEN_PREFIX = "dcd_"
+COMPUTER_TOKEN_PREFIX = "dcc_"
 # Handed to an adapter and not yet read by the session. A consumed delivery is no longer in flight: the
 # session has the message, and a session that is still busy queues the next one itself (Claude Code reads
 # its inbox between tool calls). An adapter that must hold the session until a turn ends (Codex) keeps the
@@ -129,7 +130,7 @@ BROKER_TITLE = "Duplex broker"
 ORCHESTRATOR_ROLE = "ha-management-orchestrator"
 ORCHESTRATOR_PROVIDERS = frozenset({"claude", "codex"})
 
-SCHEMA_VERSION = 29
+SCHEMA_VERSION = 31
 SESSION_EXPIRY_SECONDS = 7 * 86400
 SCHEMA = """
 CREATE TABLE session_bindings (
@@ -573,7 +574,7 @@ ALTER TABLE session_bindings ADD COLUMN turn_request_began_at REAL
 # existing constraint-widening migration preserves every binding, conversation and delivery.
 SCHEMA_V22 = ""
 V22_PROVIDERS = "('claude', 'codex', 'opencode', 'antigravity', 'mock', 'model', 'broker', 'chatgpt')"
-# Schema 23: who each session's adapter says it is (ha-management docs/identity-checkout.md), from its
+# Schema 23: who each session's adapter says it is (`Estate-*` headers), from its
 # Estate-Client and Estate-Orch headers. Recorded for attribution and never checked; NULL is an adapter that
 # declares nothing, which every binding from before reads as.
 SCHEMA_V23 = """
@@ -730,6 +731,27 @@ ALTER TABLE devices ADD COLUMN decides_gates INTEGER NOT NULL DEFAULT 0 CHECK (d
 # Schema 29 enrolls native Grok, Gemini CLI, Cursor, Pi and Devin sessions through the shared provider
 # registry. The constraint-widening migration (WIDEN) preserves every binding, conversation and delivery.
 SCHEMA_V29 = ""
+SCHEMA_V30 = """
+CREATE TABLE task_delegations (
+  requester_id TEXT NOT NULL REFERENCES session_bindings (id),
+  idempotency_key TEXT NOT NULL,
+  request_digest TEXT NOT NULL,
+  task_id TEXT NOT NULL UNIQUE REFERENCES tasks (id),
+  PRIMARY KEY (requester_id, idempotency_key)
+)
+"""
+# Schema 31: computers connected with the panel's command (connect.py), each with an enrollment token of its
+# own, and the computer each session was registered from; none for one enrolled with the option's token.
+SCHEMA_V31 = """
+CREATE TABLE computers (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL UNIQUE,
+  token_sha TEXT NOT NULL UNIQUE,
+  created_at REAL NOT NULL,
+  last_seen_at REAL
+);
+ALTER TABLE session_bindings ADD COLUMN computer_id TEXT
+"""
 # A delivery `d` some path ended because it took the delivery for a request: the deadline sweep (failed or
 # uncertain), the delivery window's end of a read, unanswered one, or a retire's end of one (both failed).
 # Other ends, such as REREGISTERED, are any delivery's. Its arguments: REQUEST_EXPIRED, READ_UNANSWERED,
@@ -807,6 +829,8 @@ MIGRATIONS = {
     26: SCHEMA_V26,
     27: SCHEMA_V27,
     29: SCHEMA_V29,
+    30: SCHEMA_V30,
+    31: SCHEMA_V31,
 }
 # Schema 28: spawned workers (spawns.py), a session or the owner asking a host's waker to start a new headless
 # session, and the hosts whose wakers take such requests. Schema 27 is the flows feature's, on its own branch:
@@ -1760,6 +1784,7 @@ class Store:
         current_token: str | None = None,
         adapter: dict[str, Any] | None = None,
         identity: Declared | None = None,
+        computer_id: str | None = None,
         then: Callable[[sqlite3.Connection, Binding | None, Binding], None] | None = None,
     ) -> tuple[Binding, str]:
         """Attach a native session and return its binding with a fresh adapter token.
@@ -1875,6 +1900,16 @@ class Store:
                 db.execute(
                     "UPDATE session_bindings SET declared_client = ?, declared_orch = ? WHERE id = ?",
                     (*_declared_columns(identity), binding_id),
+                )
+            if (
+                computer_id is not None
+                and not db.execute("SELECT 1 FROM computers WHERE id = ?", (computer_id,)).fetchone()
+            ):
+                raise Forbidden("this computer's access has ended")  # while its session was registering
+            enrolled = row["computer_id"] if row and "computer_id" in row.keys() else None  # noqa: SIM118
+            if computer_id != enrolled:
+                db.execute(
+                    "UPDATE session_bindings SET computer_id = ? WHERE id = ?", (computer_id, binding_id)
                 )
             if then is not None:
                 binding = self._binding(db, binding_id)
@@ -2291,6 +2326,12 @@ class Store:
                 (*_declared_columns(declared), binding.id, binding.lease_generation),
             )
         return replace(binding, declared=declared)
+
+    def is_released(self, binding_id: str) -> bool:
+        """Whether the session's token was ended, by its owner or with its computer."""
+        with self._read() as db:
+            row = db.execute("SELECT token_sha FROM session_bindings WHERE id = ?", (binding_id,)).fetchone()
+        return row is not None and cast(str, row["token_sha"]).startswith(RELEASED)
 
     def note_binding_contact(self, binding: Binding) -> Binding:
         """Persist contact across restarts, with at most one write per interval."""
@@ -2860,6 +2901,91 @@ class Store:
             rows = db.execute("SELECT id FROM devices ORDER BY created_at, id").fetchall()
             return [self._device(db, row["id"]) for row in rows]
 
+    # Connected computers
+
+    def add_computer(self, asked: str) -> tuple[str, str]:
+        """(the name it is listed under, its token). Only the token's hash is kept."""
+        base = re.sub(r"[^A-Za-z0-9._-]+", "-", asked.split(".")[0]).strip("-.")[:60] or "computer"
+        token = COMPUTER_TOKEN_PREFIX + secrets.token_urlsafe(32)
+        with self._write() as db:
+            taken = {r["name"] for r in db.execute("SELECT name FROM computers")}
+            name, n = base, 1
+            while name in taken:
+                n += 1
+                name = f"{base}-{n}"
+            db.execute(
+                "INSERT INTO computers (id, name, token_sha, created_at, last_seen_at)"
+                " VALUES (?, ?, ?, ?, ?)",
+                (_new_id(), name, _token_sha(token), self._now(), self._now()),
+            )
+        return name, token
+
+    def computer_of(self, token: str) -> str | None:
+        """The id of the computer a token belongs to; its use is noted."""
+        if not token.startswith(COMPUTER_TOKEN_PREFIX):
+            return None
+        with self._write() as db:
+            row = db.execute("SELECT id FROM computers WHERE token_sha = ?", (_token_sha(token),)).fetchone()
+            if row is None:
+                return None
+            db.execute("UPDATE computers SET last_seen_at = ? WHERE id = ?", (self._now(), row["id"]))
+            return cast(str, row["id"])
+
+    def computer_name(self, computer_id: str) -> str:
+        with self._read() as db:
+            row = db.execute("SELECT name FROM computers WHERE id = ?", (computer_id,)).fetchone()
+        if row is None:
+            raise NotFound(f"no computer {computer_id}")
+        return cast(str, row["name"])
+
+    def list_computers(self, polled_at: Callable[[str], float | None]) -> list[dict[str, Any]]:
+        """Each connected computer, its live sessions, and when it or one of its sessions was last heard
+        from; `polled_at` is the API's exact time of a session's last call."""
+        with self._read() as db:
+            rows = db.execute(
+                "SELECT id, name, created_at, last_seen_at FROM computers ORDER BY name"
+            ).fetchall()
+            sessions = db.execute(
+                "SELECT id, computer_id, heartbeat_at FROM session_bindings"
+                " WHERE active = 1 AND computer_id IS NOT NULL"
+            ).fetchall()
+        listed = []
+        for row in rows:
+            own = [s for s in sessions if s["computer_id"] == row["id"]]
+            times = [
+                row["last_seen_at"],
+                *(s["heartbeat_at"] for s in own),
+                *(polled_at(s["id"]) for s in own),
+            ]
+            listed.append(
+                {
+                    "id": row["id"],
+                    "name": row["name"],
+                    "connected_at": row["created_at"],
+                    "last_seen_at": max(t for t in times if t is not None),
+                    "sessions": len(own),
+                }
+            )
+        return listed
+
+    def remove_computer(self, computer_id: str) -> tuple[str, list[str]]:
+        """Ends a computer's access: its token, and the adapter tokens of the sessions it enrolled, which
+        keep their conversations and wait to be registered again. Answers its name and those sessions."""
+        with self._write() as db:
+            row = db.execute("SELECT name FROM computers WHERE id = ?", (computer_id,)).fetchone()
+            if row is None:
+                raise NotFound(f"no computer {computer_id}")
+            sessions = db.execute(
+                "SELECT id FROM session_bindings WHERE computer_id = ?", (computer_id,)
+            ).fetchall()
+            for binding in sessions:
+                db.execute(
+                    "UPDATE session_bindings SET token_sha = ?, computer_id = NULL WHERE id = ?",
+                    (RELEASED + secrets.token_hex(16), binding["id"]),
+                )
+            db.execute("DELETE FROM computers WHERE id = ?", (computer_id,))
+        return cast(str, row["name"]), [cast(str, s["id"]) for s in sessions]
+
     def status(self, since: float) -> dict[str, Any]:
         """Counts and timings for the owner's status page, with no message text: every binding ever
         registered, every conversation, and the messages and deliveries posted since `since`."""
@@ -3110,12 +3236,11 @@ class Store:
         return conversation.kind == "direct" and conversation.owner != self.owner
 
     def post_request(
-        self, sender: str, to: str, client_message_id: str, text: str
+        self, sender: str, to: str, client_message_id: str, text: str, *, exact_binding: bool = False
     ) -> tuple[dict[str, Any], bool]:
-        """One request from a named service to the session `to` names (its id or title), in the service's
-        direct conversation with it: one queued delivery, one wake. A request is identified by (service,
-        client_message_id): a repeat is looked up by that first and answers with the original, wherever `to`
-        points now, and wakes nobody. Returns (the request's record, created)."""
+        """Post one request and wake one session. A replay with the same service, key and text returns
+        the original before resolving availability. An exact binding replay must also match the original ID.
+        Returns (the request's record, created)."""
         with self._write() as db:
             existing = db.execute(
                 "SELECT * FROM messages"
@@ -3128,8 +3253,10 @@ class Store:
                     raise Conflict(f"client_message_id {client_message_id} was used for a notice")
                 if existing["text"] != text:
                     raise Conflict(f"client_message_id {client_message_id} was used for different content")
+                if exact_binding and conversation.dm_binding_id != stored_id(to):
+                    raise Conflict(f"client_message_id {client_message_id} was used for a different binding")
                 return self._request_record(db, self._message_row(existing)), False
-            binding = self._addressed(db, sender, to)
+            binding = self._addressed(db, sender, to, exact_binding=exact_binding)
             conversation = self._open_direct(db, sender, binding.id)
             if conversation.paused:
                 raise Stopped(
@@ -3193,13 +3320,25 @@ class Store:
             },
         }
 
-    def _addressed(self, db: sqlite3.Connection, sender: str, to: str) -> Binding:
-        """The one active session a request names, by id in either form or by title as typed."""
+    def _addressed(self, db: sqlite3.Connection, sender: str, to: str, *, exact_binding: bool) -> Binding:
+        """Resolve within the request transaction, using only the ID for an exact address."""
+        if not SERVICE_NAME.fullmatch(sender):
+            raise NoRecipient("invalid service name")
+        listed = f"GET /api/service/{sender}/sessions lists the sessions"
+        if exact_binding:
+            row = db.execute(
+                "SELECT * FROM session_bindings WHERE id = ? AND active = 1", (stored_id(to),)
+            ).fetchone()
+            if row is not None:
+                binding = self._binding_row(row)
+                if binding.provider in ADAPTER_PROVIDERS and not self.binding_expired(binding):
+                    return binding
+            raise NoRecipient(f"no active adapter session has binding_id {to!r}; {listed}")
+
         sessions = [
             b for b in self._active_bindings(db, state="available") if b.provider in ADAPTER_PROVIDERS
         ]
         found = match_sessions(sessions, to)
-        listed = f"GET /api/service/{sender}/sessions lists the sessions"
         if not found:
             raise NoRecipient(
                 f"no active session is named {to!r}, so this request would reach nobody; {listed}"
@@ -4109,15 +4248,15 @@ class Store:
         depth: int,
         text: str,
     ) -> None:
-        """A session addressing other sessions. No grant from the owner is needed (Lewis, 2026-11-15).
+        """A session addressing other sessions. No grant from the owner is needed (2026-11-15).
 
         consult: one question per session per owner message (depth 1), and one answer to it, to the
         asker only (depth 2), spending nothing. collaborate: while the collaboration is active, within its
         turn budget and deadline; a message may not repeat the one it answers. Any other peer message
         starts a collaboration itself, at the largest limits, unless the owner stopped the last one and
         has not written since. A turn or time limit only closes a window and the next peer message opens
-        another (Lewis, 2026-11-30: "Update the duplex broker so it can't kill coordination with turn
-        limits."); the owner's stop and pause are the brakes, and the no-repeat rule catches an echo.
+        another, so a limit never ends coordination; the owner's stop and pause are the brakes, and the
+        no-repeat rule catches an echo.
         """
         if conversation.mode == "consult" and self._consult_move(db, actor, targets, parent, root_id, depth):
             return

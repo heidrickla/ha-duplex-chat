@@ -83,10 +83,16 @@ describe("against a real broker", { skip }, () => {
     assert.deepEqual(texts.slice(-2), ["hello beta", "hello alpha"]);
     assert.equal(await beta.receive(), undefined);
 
-    const task = await alpha.taskDelegate("msg-beta", "count the sessions", "a number is reported");
+    const delegate = (criteria = "a number is reported") =>
+      alpha.taskDelegate("msg-beta", "count the sessions", criteria, { idempotencyKey: "count-1" });
+    const task = await delegate();
+    assert.equal((await delegate())["id"], task["id"]);
+    await assert.rejects(delegate("a list is reported"), ConflictError);
+    await assert.rejects(alpha.taskDelegate("msg-beta", "count", "done", { idempotencyKey: " " }), InvalidError);
     const assignment = await beta.receive(wait);
     assert.equal(assignment?.notice?.["kind"], "task_assigned");
     assert.equal(assignment?.notice?.["task_id"], task["id"]);
+    assert.equal(await beta.receive(), undefined);
     const question = await beta.taskAsk(task["id"], "which sessions?");
     const asked = await alpha.receive(wait);
     assert.equal(asked?.notice?.["kind"], "task_question");
@@ -96,6 +102,9 @@ describe("against a real broker", { skip }, () => {
     assert.equal((await alpha.tasks({ role: "requester" }))[0]?.["status"], "working");
     await beta.taskReport(task["id"], "done", "there are two");
     const finished = await alpha.taskStatus(task["id"]);
+    const replay = await delegate();
+    assert.equal(replay["id"], task["id"]);
+    assert.equal(replay["result"], "there are two");
     assert.deepEqual([finished["status"], finished["outcome"], finished["result"]], ["result_available", "done", "there are two"]);
     await assert.rejects(beta.taskReport(task["id"], "done", "again"), ConflictError);
     assert.ok((await o.tasks({ open: false })).some((t) => compact(t["id"]) === compact(task["id"])));
@@ -134,6 +143,13 @@ describe("against a real broker", { skip }, () => {
     const done = await service.waitForAnswer("sdk-r1", wait);
     assert.ok(done.answered);
     assert.equal(done.answer?.["text"], "load is low");
+    await assert.rejects(service.requestBinding("svc-target", "wrong address"), InvalidError);
+    const exact = { clientMessageId: "sdk-exact" };
+    assert.ok((await service.requestBinding(id, "check", exact)).created);
+    assert.ok(!(await service.requestBinding(id, "check", exact)).created);
+    await assert.rejects(service.requestBinding("different", "check", exact), ConflictError);
+    assert.ok(await target.receive(wait));
+    assert.equal(await target.receive(), undefined);
     await assert.rejects(service.requestStatus("never-sent"), NotFoundError);
     await assert.rejects(new ServiceClient(broker.url, SERVICE_NAME, "wrong").sessions(), UnauthenticatedError);
     await assert.rejects(new ServiceClient(broker.url, "other-name", SERVICE_TOKEN).sessions(), UnauthenticatedError);

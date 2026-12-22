@@ -1,4 +1,4 @@
-"""The declared identity (ha-management docs/identity-checkout.md): an adapter sends Estate-Client and
+"""The declared identity (`Estate-*` headers): an adapter sends Estate-Client and
 Estate-Orch, the broker records them on the binding, and members and messages show them. It is recorded,
 never checked: a request without it is served as before and reads as undeclared."""
 

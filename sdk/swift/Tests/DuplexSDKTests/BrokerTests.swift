@@ -78,10 +78,19 @@ struct BrokerTests {
         #expect(Array(texts.suffix(2)) == ["hello beta", "hello alpha"])
         #expect(try await beta.receive() == nil)
 
-        let task = try await alpha.taskDelegate(to: "msg-beta", task: "count the sessions", doneWhen: "a number is reported")
+        func delegate(_ criteria: String = "a number is reported") async throws -> Doc {
+            try await alpha.taskDelegate(to: "msg-beta", task: "count the sessions", doneWhen: criteria, idempotencyKey: "count-1")
+        }
+        let task = try await delegate()
+        #expect(try await delegate()["id"].string == task["id"].string)
+        await expectError(.conflict) { _ = try await delegate("a list is reported") }
+        await expectError(.invalid) {
+            _ = try await alpha.taskDelegate(to: "msg-beta", task: "count", doneWhen: "done", idempotencyKey: " ")
+        }
         let taskId = try #require(task["id"].string)
         let assignment = try #require(try await beta.receive(timeout: wait.timeout, pollInterval: wait.pollInterval))
         #expect(assignment.notice["kind"].string == "task_assigned" && assignment.notice["task_id"].string == taskId)
+        #expect(try await beta.receive() == nil)
         let question = try await beta.taskAsk(taskId, question: "which sessions?")
         let asked = try #require(try await alpha.receive(timeout: wait.timeout, pollInterval: wait.pollInterval))
         #expect(asked.notice["kind"].string == "task_question")
@@ -91,6 +100,8 @@ struct BrokerTests {
         #expect(try await alpha.tasks(role: .requester).first?["status"].string == "working")
         _ = try await beta.taskReport(taskId, outcome: .done, result: "there are two")
         let finished = try await alpha.taskStatus(taskId)
+        let replay = try await delegate()
+        #expect(replay["id"].string == taskId && replay["result"].string == "there are two")
         #expect(
             [finished["status"].string, finished["outcome"].string, finished["result"].string]
                 == ["result_available", "done", "there are two"])
@@ -135,6 +146,14 @@ struct BrokerTests {
         _ = try await target.send(inbound.conversationId, "load is low", parentId: inbound.messageId)
         let done = try await service.waitForAnswer("sdk-r1", timeout: wait.timeout, pollInterval: wait.pollInterval)
         #expect(done.answered && done.answerText == "load is low")
+        await expectError(.invalid) { _ = try await service.request(bindingId: "svc-target", text: "wrong address") }
+        #expect(try await service.request(bindingId: id, text: "check", clientMessageId: "sdk-exact").created)
+        #expect(try await !service.request(bindingId: id, text: "check", clientMessageId: "sdk-exact").created)
+        await expectError(.conflict) {
+            _ = try await service.request(bindingId: "different", text: "check", clientMessageId: "sdk-exact")
+        }
+        #expect(try await target.receive(timeout: wait.timeout, pollInterval: wait.pollInterval) != nil)
+        #expect(try await target.receive() == nil)
         await expectError(.notFound) { _ = try await service.requestStatus("never-sent") }
         await expectError(.unauthenticated) {
             _ = try await ServiceClient(baseURL: broker.url, name: serviceName, token: "wrong").sessions()
