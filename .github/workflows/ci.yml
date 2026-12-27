@@ -50,6 +50,23 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      # The tests that run against the real broker need a Python holding its dependencies. It is
+      # installed in the background while the toolchain and the kept build arrive.
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: "3.14"
+      - name: Start installing the broker
+        shell: bash
+        run: |
+          {
+            code=0
+            python -m venv "$RUNNER_TEMP/broker" || code=$?
+            if [ -x "$RUNNER_TEMP/broker/bin/python" ]; then py="$RUNNER_TEMP/broker/bin/python"; else py="$RUNNER_TEMP/broker/Scripts/python.exe"; fi
+            [ "$code" != 0 ] || "$py" -m pip install --quiet ./duplex_broker || code=$?
+            echo "DUPLEX_BROKER_PYTHON=$py" > "$RUNNER_TEMP/broker.env"
+            echo "$code" > "$RUNNER_TEMP/broker.part"
+            mv "$RUNNER_TEMP/broker.part" "$RUNNER_TEMP/broker.code"
+          } > "$RUNNER_TEMP/broker.log" 2>&1 &
       # The runner images carry rustup; the toolchain is pinned here.
       - name: Rust 1.98.1
         shell: bash
@@ -60,24 +77,39 @@ jobs:
       - uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
         with:
           tool: cargo-nextest@0.9.146,cargo-deny@0.20.2
-      # The tests that run against the real broker need a Python holding its dependencies.
-      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
-        with:
-          python-version: "3.14"
+      # Windows is linted by the job below, beside its tests: they are the longest of the run.
+      - if: runner.os == 'Linux'
+        run: cargo fmt --all --check
+      - if: runner.os == 'Linux'
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Broker for the integration tests
         shell: bash
         run: |
-          python -m venv "$RUNNER_TEMP/broker"
-          if [ -x "$RUNNER_TEMP/broker/bin/python" ]; then py="$RUNNER_TEMP/broker/bin/python"; else py="$RUNNER_TEMP/broker/Scripts/python.exe"; fi
-          "$py" -m pip install --quiet ./duplex_broker
-          echo "DUPLEX_BROKER_PYTHON=$py" >> "$GITHUB_ENV"
-      - run: cargo fmt --all --check
-      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+          until [ -f "$RUNNER_TEMP/broker.code" ]; do sleep 0.2; done
+          cat "$RUNNER_TEMP/broker.log"
+          cat "$RUNNER_TEMP/broker.env" >> "$GITHUB_ENV"
+          exit "$(cat "$RUNNER_TEMP/broker.code")"
       - name: Tests, with the ones that need the real broker
         run: cargo nextest run --workspace --locked --no-fail-fast --run-ignored all
       - name: Licenses, advisories and sources
         if: runner.os == 'Linux'
         run: cargo deny check
+
+  rust-lint-windows:
+    name: Rust lint (windows-2025)
+    if: github.server_url == 'https://github.com'
+    runs-on: windows-2025
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - name: Rust 1.98.1
+        shell: bash
+        run: |
+          rustup toolchain install 1.98.1 --profile minimal --component clippy
+          rustup default 1.98.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      # The code only Windows compiles is linted nowhere else.
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
   sdk-python:
     name: SDK gates (Python)
