@@ -67,6 +67,14 @@ jobs:
             echo "$code" > "$RUNNER_TEMP/broker.part"
             mv "$RUNNER_TEMP/broker.part" "$RUNNER_TEMP/broker.code"
           } > "$RUNNER_TEMP/broker.log" 2>&1 &
+      # Windows runners write to D: far faster than to C:, where the toolchain and the crates go by default.
+      - name: Keep Rust on the fast disk
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          echo 'CARGO_HOME=D:\cargo' >> "$GITHUB_ENV"
+          echo 'RUSTUP_HOME=D:\rustup' >> "$GITHUB_ENV"
+          echo 'D:\cargo\bin' >> "$GITHUB_PATH"
       # The runner images carry rustup; the toolchain is pinned here.
       - name: Rust 1.98.1
         shell: bash
@@ -103,6 +111,13 @@ jobs:
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      # Windows runners write to D: far faster than to C:, where the toolchain and the crates go by default.
+      - name: Keep Rust on the fast disk
+        shell: bash
+        run: |
+          echo 'CARGO_HOME=D:\cargo' >> "$GITHUB_ENV"
+          echo 'RUSTUP_HOME=D:\rustup' >> "$GITHUB_ENV"
+          echo 'D:\cargo\bin' >> "$GITHUB_PATH"
       - name: Rust 1.98.1
         shell: bash
         run: |
