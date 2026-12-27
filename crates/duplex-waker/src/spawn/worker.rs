@@ -434,6 +434,30 @@ mod tests {
         assert!(plan_err(&bad).contains("model"));
     }
 
+    #[test]
+    fn a_model_name_reaches_either_command_line_as_it_was_asked_for() {
+        let (dir, ws, duplex) = (
+            Path::new("/d/s1"),
+            Path::new("/w"),
+            Path::new("/bin/duplex"),
+        );
+        for model in [
+            "claude-opus-5-6",
+            "claude-sonnet-5-6",
+            "claude-opus-5-6[1m]",
+        ] {
+            for (runtime, flag) in [("claude", "--model"), ("codex", "-m")] {
+                let mut asked = spec(runtime, dir, ws, duplex);
+                asked.model = Some(model);
+                let args = plan(&asked).unwrap().args;
+                assert!(
+                    args.windows(2).any(|pair| pair == [flag, model]),
+                    "{runtime}: {args:?}"
+                );
+            }
+        }
+    }
+
     fn plan_err(spec: &WorkerSpec<'_>) -> String {
         plan(spec).unwrap_err()
     }

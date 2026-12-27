@@ -1,3 +1,7 @@
+## 0.18.1 - 2026-12-27
+
+- The app image installs its Python packages from published wheels, so it builds faster, most of all for a machine of another processor type. Nothing changes in how Duplex works.
+
 ## 0.18.0 - 2026-12-22
 
 - Connect a computer with one command from the panel's new Computers tab. It registers Duplex with Claude Code, Codex, Grok, Gemini CLI, Cursor and Devin, shows every change and asks first. Each computer gets an access of its own that you can end alone. Computers set up by hand keep working. The broker migrates to schema 31 with the `computers` table.

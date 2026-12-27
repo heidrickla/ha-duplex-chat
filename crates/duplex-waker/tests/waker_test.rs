@@ -3,8 +3,11 @@
 mod common;
 
 use common::*;
+use duplex_proto::claude_desktop;
 use duplex_waker::broker::HttpBroker;
-use duplex_waker::launch::{CLAUDE_ROUTE, CODEX_ROUTE, Ended, OPENED_ELSEWHERE, Settle};
+use duplex_waker::launch::{
+    CLAUDE_ROUTE, CODEX_ROUTE, Ended, OPENED_ELSEWHERE, Settle, Tools, plan,
+};
 use duplex_waker::log::Log;
 #[cfg(target_os = "linux")]
 use duplex_waker::registry::LinuxProcesses as NativeProcesses;
@@ -13,7 +16,7 @@ use duplex_waker::registry::WinProcesses as NativeProcesses;
 use duplex_waker::registry::{ProcState, ProcessTable};
 use duplex_waker::waker::{Waker, report_id};
 use serde_json::json;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 struct Rig {
     scratch: Scratch,
@@ -92,6 +95,46 @@ fn listed_request_is_started_once_and_reported() {
         log.contains("request d1") && log.contains("started by claude-print-resume"),
         "{log}"
     );
+}
+
+/// The fake tools, with the session's model read from a desktop app data folder.
+struct DesktopTools<'a>(&'a Path);
+
+impl Tools for DesktopTools<'_> {
+    fn claude(&self) -> Option<PathBuf> {
+        FakeTools.claude()
+    }
+    fn codex(&self) -> Option<PathBuf> {
+        FakeTools.codex()
+    }
+    fn claude_model(&self, session: &str) -> Option<String> {
+        claude_desktop::records(self.0)
+            .find(|record| record.cli_id.as_deref() == Some(session))
+            .and_then(|record| record.model)
+    }
+}
+
+#[test]
+fn a_resume_runs_the_model_the_desktop_app_recorded() {
+    let scratch = Scratch::new("desktop-model");
+    let workspace = scratch.dir("workspace");
+    let record = scratch
+        .dir("claude-code-sessions/account/org")
+        .join("local_a.json");
+    for model in [
+        "claude-opus-5-6",
+        "claude-sonnet-5-6",
+        "claude-opus-5-6[1m]",
+    ] {
+        let recorded = json!({"sessionId": "local_a", "cliSessionId": SESSION, "model": model});
+        std::fs::write(&record, recorded.to_string()).unwrap();
+        let listed = request(&claude_request("d1", &workspace));
+        let plan = plan(&listed, &DesktopTools(scratch.path())).unwrap();
+        assert_eq!(
+            plan.args[..5],
+            ["-p", "--resume", SESSION, "--model", model]
+        );
+    }
 }
 
 #[test]

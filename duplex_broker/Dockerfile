@@ -1,3 +1,19 @@
+# The Python packages are put together on the build machine's own platform, from the wheels published for the
+# target, so nothing is installed under emulation. Dependencies come first: a source change keeps their layer.
+FROM --platform=$BUILDPLATFORM python:3.14.11-alpine3.24@sha256:648478d95d4e8bc6962522ad90027fbef3ffce2cfe17f964138dfab8f2c5b6c7 AS site
+
+SHELL ["/bin/ash", "-o", "pipefail", "-c"]
+WORKDIR /src
+COPY pyproject.toml ./
+ARG BUILD_ARCH=amd64
+RUN python3 -c "import tomllib; print(*tomllib.load(open('pyproject.toml', 'rb'))['project']['dependencies'], sep='\n')" > /deps.txt \
+ && arch="$([ "$BUILD_ARCH" = aarch64 ] && echo aarch64 || echo x86_64)" \
+ && pip install --no-cache-dir --root-user-action ignore --only-binary=:all: --target /site \
+      --platform "musllinux_1_2_$arch" --platform "musllinux_1_1_$arch" -r /deps.txt
+COPY src ./src
+RUN pip install --no-cache-dir --root-user-action ignore --no-deps --target /site . \
+ && rm -rf /site/bin
+
 # Home Assistant's base image is published for amd64 and arm64 under one tag; the build's
 # platform picks the matching one. Tag and index digest pinned.
 FROM ghcr.io/home-assistant/base:3.24@sha256:5021aac8a4b7f2a1397e23a9749dfe9f736463ffa471df6b200216c68d530fe6
@@ -11,12 +27,9 @@ ARG BUILD_ARCH=amd64
 RUN apk add --no-cache python3 py3-pip jq
 
 WORKDIR /opt/duplex_broker
-COPY pyproject.toml ./
-COPY src ./src
-RUN python3 -m venv /opt/venv \
- && /opt/venv/bin/pip install --no-cache-dir --upgrade pip \
- && /opt/venv/bin/pip install --no-cache-dir . \
- && /opt/venv/bin/python -c "import duplex_broker; print(duplex_broker.__version__)"
+COPY --from=site /site /opt/venv/lib/python3.14/site-packages
+RUN python3 -m venv --without-pip /opt/venv \
+ && /opt/venv/bin/python -c "import duplex_broker, duplex_broker.__main__; print(duplex_broker.__version__)"
 
 COPY run.sh /run.sh
 RUN chmod +x /run.sh

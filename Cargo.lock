@@ -152,7 +152,7 @@ dependencies = [
 
 [[package]]
 name = "duplex"
-version = "0.18.0"
+version = "0.18.1"
 dependencies = [
  "duplex-files",
  "duplex-proto",
@@ -174,7 +174,7 @@ dependencies = [
 
 [[package]]
 name = "duplex-files"
-version = "0.18.0"
+version = "0.18.1"
 dependencies = [
  "duplex-proto",
  "jiff",
@@ -186,7 +186,7 @@ dependencies = [
 
 [[package]]
 name = "duplex-proto"
-version = "0.18.0"
+version = "0.18.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -195,7 +195,7 @@ dependencies = [
 
 [[package]]
 name = "duplex-waker"
-version = "0.18.0"
+version = "0.18.1"
 dependencies = [
  "duplex-proto",
  "libc",

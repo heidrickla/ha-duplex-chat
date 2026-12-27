@@ -1,6 +1,6 @@
 name: CI
 
-# The forge's copy of .github/workflows/ci.yml: the same jobs on the forge runner (label ubuntu-latest,
+# The forge's copy of .github/workflows/ci.yml: the same gates on the forge runner (label ubuntu-latest,
 # the only label the forge's runner offers). There is no Windows runner on the forge: the Windows leg
 # of the Rust gates runs on GitHub. The add-on image builds are in image.yml, which a docs-only change
 # skips; every gate here runs on every change, since the contract coverage check reads the docs.
@@ -22,15 +22,23 @@ jobs:
         timeout-minutes: 15
         with:
           python-version: "3.14"
-      # A venv of the job's own: the image's Python is externally managed.
+      # A venv of the job's own: the image's Python is externally managed. uv installs the same packages as pip in a
+      # fraction of the time.
       - name: Install
         timeout-minutes: 15
         run: |
           python -m venv "$RUNNER_TEMP/venv"
-          "$RUNNER_TEMP/venv/bin/python" -m pip install --quiet -e "duplex_broker[test]"
+          "$RUNNER_TEMP/venv/bin/python" -m pip install --quiet uv==0.13.12
+          "$RUNNER_TEMP/venv/bin/python" -m uv pip install --quiet --python "$RUNNER_TEMP/venv/bin/python" -e "duplex_broker[test]" pytest-xdist==3.8.0
+      # mypy's record of the standard library and the dependencies. It checks a file again when its contents changed.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        timeout-minutes: 5
+        with:
+          path: .mypy_cache
+          key: mypy-broker-${{ hashFiles('duplex_broker/pyproject.toml') }}
       - name: pytest
         timeout-minutes: 15
-        run: '"$RUNNER_TEMP/venv/bin/python" -m pytest -c duplex_broker/pyproject.toml duplex_broker/tests adapters/codex -q -p no:cacheprovider'
+        run: '"$RUNNER_TEMP/venv/bin/python" -m pytest -n 4 -c duplex_broker/pyproject.toml duplex_broker/tests adapters/codex -q -p no:cacheprovider'
       - name: ruff
         timeout-minutes: 15
         run: |
@@ -46,6 +54,10 @@ jobs:
   rust:
     name: Rust gates
     runs-on: rust-1.98
+    env:
+      # Line numbers are all a test's backtrace needs; full debug information is most of the target folder.
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      CARGO_INCREMENTAL: 0
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         timeout-minutes: 15
@@ -56,6 +68,17 @@ jobs:
         run: |
           rustc --version | grep -F ' 1.98.1 '
           cargo deny --version | grep -F ' 0.20.2'
+          cargo nextest --version | grep -F ' 0.9.146'
+      # The built dependencies, for as long as the lock file stands. Relative and home paths only: the forge's
+      # workspace path changes every run and is hashed into the cache version.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        timeout-minutes: 10
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            target
+          key: ${{ runner.os }}-cargo-1.98.1-${{ hashFiles('Cargo.lock') }}
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         timeout-minutes: 15
         with:
@@ -64,7 +87,8 @@ jobs:
         timeout-minutes: 15
         run: |
           python -m venv "$RUNNER_TEMP/broker"
-          "$RUNNER_TEMP/broker/bin/python" -m pip install --quiet ./duplex_broker
+          "$RUNNER_TEMP/broker/bin/python" -m pip install --quiet uv==0.13.12
+          "$RUNNER_TEMP/broker/bin/python" -m uv pip install --quiet --python "$RUNNER_TEMP/broker/bin/python" ./duplex_broker
           echo "DUPLEX_BROKER_PYTHON=$RUNNER_TEMP/broker/bin/python" >> "$GITHUB_ENV"
       - run: cargo fmt --all --check
         timeout-minutes: 15
@@ -72,13 +96,15 @@ jobs:
         timeout-minutes: 30
       - name: Tests, with the ones that need the real broker
         timeout-minutes: 30
-        run: cargo test --workspace --locked -- --include-ignored
+        run: cargo nextest run --workspace --locked --no-fail-fast --run-ignored all
       - name: Licenses, advisories and sources
         timeout-minutes: 30
         run: cargo deny check
 
-  sdk-python:
-    name: SDK gates (Python)
+  # Both SDKs in one job: they test against the same broker, and the forge runs four jobs at a time, so a job of its own
+  # for each kept the Swift one waiting. The TypeScript gates run even when a Python one failed.
+  sdk:
+    name: SDK gates (Python, TypeScript)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -87,12 +113,18 @@ jobs:
         timeout-minutes: 15
         with:
           python-version: "3.14"
-      # One venv holds the broker the client tests start and the SDK's own tools.
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        timeout-minutes: 15
+        with:
+          node-version: "22"
+      # One venv holds the broker the client tests start and the Python SDK's own tools.
       - name: Install
+        id: venv
         timeout-minutes: 15
         run: |
           python -m venv "$RUNNER_TEMP/venv"
-          "$RUNNER_TEMP/venv/bin/python" -m pip install --quiet -e duplex_broker -e "sdk/python[dev]"
+          "$RUNNER_TEMP/venv/bin/python" -m pip install --quiet uv==0.13.12
+          "$RUNNER_TEMP/venv/bin/python" -m uv pip install --quiet --python "$RUNNER_TEMP/venv/bin/python" -e duplex_broker -e "sdk/python[dev]"
       - name: pytest, against a real broker
         timeout-minutes: 15
         working-directory: sdk/python
@@ -111,37 +143,20 @@ jobs:
         timeout-minutes: 15
         working-directory: sdk/python
         run: '"$RUNNER_TEMP/venv/bin/python" -m mypy --config-file pyproject.toml'
-
-  sdk-ts:
-    name: SDK gates (TypeScript)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        timeout-minutes: 15
-      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
-        timeout-minutes: 15
-        with:
-          python-version: "3.14"
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        timeout-minutes: 15
-        with:
-          node-version: "22"
-      - name: Broker for the end-to-end tests
-        timeout-minutes: 15
-        run: |
-          python -m venv "$RUNNER_TEMP/broker"
-          "$RUNNER_TEMP/broker/bin/python" -m pip install --quiet ./duplex_broker
-          echo "DUPLEX_BROKER_PYTHON=$RUNNER_TEMP/broker/bin/python" >> "$GITHUB_ENV"
-      - name: Install
+      - name: Install for TypeScript
+        if: ${{ !cancelled() && steps.venv.outcome == 'success' }}
         timeout-minutes: 15
         working-directory: sdk/typescript
         run: npm ci --ignore-scripts --no-audit --no-fund
       - name: tsc and tests, against a real broker
+        if: ${{ !cancelled() && steps.venv.outcome == 'success' }}
         timeout-minutes: 15
         working-directory: sdk/typescript
         env:
           DUPLEX_SDK_REQUIRE_BROKER: "1"
-        run: npm test
+        run: |
+          export DUPLEX_BROKER_PYTHON="$RUNNER_TEMP/venv/bin/python"
+          npm test
 
   sdk-swift:
     name: SDK gates (Swift)
@@ -149,19 +164,28 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         timeout-minutes: 15
-      # The official Swift image, by digest (6.4.4 on Ubuntu 26.04); the tests start the broker inside it.
+      # The official Swift image, by digest (6.4.4 on Ubuntu 26.04), with Python and the broker's dependencies. Docker keeps
+      # these layers until the dependencies change; the broker itself runs from the mounted checkout.
+      - name: Swift with the broker's dependencies
+        timeout-minutes: 15
+        run: |
+          docker build --quiet -t "swift-broker-ci:$GITHUB_RUN_ID" -f - . <<'EOF'
+          FROM swift:6.4.4-resolute@sha256:59c13ac6d7906b5e6ce9a8c2173c561ff8e21b9a0da3273a4953d880b3c89b1e
+          RUN apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq python3-venv > /dev/null \
+           && python3 -c "import sys; assert sys.version_info >= (3, 14), sys.version" \
+           && python3 -m venv /tmp/broker
+          COPY duplex_broker/pyproject.toml /broker/
+          RUN python3 -c "import tomllib; print(*tomllib.load(open('/broker/pyproject.toml', 'rb'))['project']['dependencies'], sep='\n')" > /broker/deps.txt \
+           && /tmp/broker/bin/python -m pip install --quiet -r /broker/deps.txt
+          EOF
       - name: swift test, against a real broker
         timeout-minutes: 30
         run: |
-          docker run --rm -v "$PWD:/src" -w /src -e DUPLEX_SDK_REQUIRE_BROKER=1 -e DEBIAN_FRONTEND=noninteractive swift:6.4.4-resolute@sha256:59c13ac6d7906b5e6ce9a8c2173c561ff8e21b9a0da3273a4953d880b3c89b1e bash -euxc '
-            apt-get update -qq
-            apt-get install -y -qq python3-venv > /dev/null
-            python3 -c "import sys; assert sys.version_info >= (3, 14), sys.version"
-            python3 -m venv /tmp/broker
-            /tmp/broker/bin/python -m pip install --quiet ./duplex_broker
-            cd sdk/swift
-            DUPLEX_BROKER_PYTHON=/tmp/broker/bin/python swift test
-          '
+          docker run --rm -v "$PWD:/src" -w /src/sdk/swift -e DUPLEX_SDK_REQUIRE_BROKER=1 \
+            -e DUPLEX_BROKER_PYTHON=/tmp/broker/bin/python -e PYTHONPATH=/src/duplex_broker/src "swift-broker-ci:$GITHUB_RUN_ID" swift test
+      - name: Remove the image
+        if: always()
+        run: docker image rm -f "swift-broker-ci:$GITHUB_RUN_ID" > /dev/null 2>&1 || true
 
   addon:
     name: Add-on lint

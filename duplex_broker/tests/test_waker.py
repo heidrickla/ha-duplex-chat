@@ -324,7 +324,7 @@ def test_a_start_report_is_validated(store: Store, client: TestClient, clock: Cl
 
 @pytest.mark.parametrize(
     "report_id",
-    [None, "", f"{uuid.uuid4().hex}:1:1", "1:1", "{id}", "{id}:", "{id}x:1", "{id}:1 2", "{id}:" + "9" * 120],
+    [None, "", f"{'0' * 32}:1:1", "1:1", "{id}", "{id}:", "{id}x:1", "{id}:1 2", "{id}:" + "9" * 120],
 )
 def test_a_start_report_needs_a_report_id_that_begins_with_its_request(
     store: Store, client: TestClient, clock: Clock, report_id: str | None

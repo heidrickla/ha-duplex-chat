@@ -330,6 +330,19 @@ def test_an_owner_spawn_sends_its_task_as_a_direct_message(client: TestClient) -
     )
 
 
+@pytest.mark.parametrize("model", ["claude-opus-5-6", "claude-sonnet-5-6", "claude-opus-5-6[1m]"])
+def test_a_spawn_keeps_the_model_name_it_was_asked_for(client: TestClient, model: str) -> None:
+    _, boss_h = register(client, "boss")
+    h = owner(client)
+    poll(client)
+    body = {"host": HOST, "runtime": "claude", "workspace": "/w", "task": "t", "model": model}
+    asked = [ask(client, boss_h, model=model), client.post("/api/spawns", headers=h, json=body)]
+    assert [(r.status_code, r.json()["model"]) for r in asked] == [(201, model)] * 2
+    assert [r["model"] for r in poll(client)["requests"]] == [model] * 2
+    assert [claim(client, r.json()["id"]).json()["model"] for r in asked] == [model] * 2
+    assert [s["model"] for s in client.get("/api/spawns", headers=h).json()] == [model] * 2
+
+
 def test_only_the_requester_or_the_owner_reads_or_releases_a_spawn(client: TestClient) -> None:
     _, boss_h = register(client, "boss")
     _, other_h = register(client, "other")

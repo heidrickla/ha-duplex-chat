@@ -36,9 +36,10 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         timeout-minutes: 15
+      # No setup-buildx: its builder is a new container each run, so every layer was built again. The daemon's
+      # own builder keeps them between runs on the same host. Only the aarch64 image needs QEMU.
       - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
-        timeout-minutes: 10
-      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        if: matrix.arch == 'aarch64'
         timeout-minutes: 10
       - name: Build
         timeout-minutes: 20
