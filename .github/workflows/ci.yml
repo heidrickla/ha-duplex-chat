@@ -76,7 +76,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
         with:
-          tool: cargo-nextest@0.9.146,cargo-deny@0.20.2
+          tool: cargo-nextest@0.9.146${{ matrix.os == 'ubuntu-26.04' && ',cargo-deny@0.20.2' || '' }}
       # Windows is linted by the job below, beside its tests: they are the longest of the run.
       - if: runner.os == 'Linux'
         run: cargo fmt --all --check
@@ -90,7 +90,8 @@ jobs:
           cat "$RUNNER_TEMP/broker.env" >> "$GITHUB_ENV"
           exit "$(cat "$RUNNER_TEMP/broker.code")"
       - name: Tests, with the ones that need the real broker
-        run: cargo nextest run --workspace --locked --no-fail-fast --run-ignored all
+        # Most of these tests' time is waiting on a broker or a timer, so two run for each CPU.
+        run: cargo nextest run --workspace --locked --no-fail-fast --run-ignored all --test-threads 8
       - name: Licenses, advisories and sources
         if: runner.os == 'Linux'
         run: cargo deny check
